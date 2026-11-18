@@ -28,7 +28,7 @@ from reviewforge.review_v42.integration import (
 from reviewforge.review_v42.snapshot_diff import pinned_regions
 from reviewforge.tools.workspace import PRHeadWorkspace
 
-from .contracts import CORRECTION_VERDICTS, PUBLIC_TEXT_CONTRACT, PUBLIC_TEXT_ENV, Binding
+from .contracts import CORRECTION_VERDICTS, PUBLIC_TEXT_CONTRACTS, PUBLIC_TEXT_ENV, Binding
 from .providers import conversation_protocols
 from .providers import raw_models as _raw_models
 from .publication import FindingPublisher
@@ -175,7 +175,7 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
     root.mkdir(parents=True, exist_ok=True)
     try:
         verdict_text = os.environ.get(PUBLIC_TEXT_ENV)
-        if verdict_text not in {None, "", PUBLIC_TEXT_CONTRACT}:
+        if verdict_text and verdict_text not in PUBLIC_TEXT_CONTRACTS:
             raise ValueError(f"unsupported {PUBLIC_TEXT_ENV} profile")
         evidence_receipts = os.environ.get(EVIDENCE_RECEIPT_ENV)
         if evidence_receipts not in {None, "", PAGED_EVIDENCE}:

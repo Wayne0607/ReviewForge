@@ -3,7 +3,12 @@ import json
 import pytest
 from langchain_core.messages import ToolMessage
 
-from reviewforge.review_delivery.contracts import PUBLIC_TEXT_CONTRACT, PUBLIC_TEXT_ENV, Binding
+from reviewforge.review_delivery.contracts import (
+    GROUNDED_PUBLIC_TEXT_CONTRACT,
+    PUBLIC_TEXT_CONTRACT,
+    PUBLIC_TEXT_ENV,
+    Binding,
+)
 from reviewforge.review_delivery.publication import FindingPublisher
 from reviewforge.review_delivery.store import DeliveryStore
 from tests.test_review_delivery_entry import NativeModel, call, product, source_id, state
@@ -39,14 +44,25 @@ def last_result(messages):
     return json.loads(next(message.content for message in reversed(messages) if isinstance(message, ToolMessage)))
 
 
-@pytest.mark.parametrize("exact", [False, True])
+def approval_basis(sid):
+    return {
+        "reachable_trigger": "Reading the exported result uses the pinned assignment directly.",
+        "trigger_source_ids": [sid],
+        "limiting_case": "The separate value declared alongside result has no effect on this assignment.",
+        "limiting_source_ids": [sid],
+        "compatibility": "The proposed wording specifies the single affected value and outcome.",
+    }
+
+
+@pytest.mark.parametrize("profile", [None, PUBLIC_TEXT_CONTRACT, GROUNDED_PUBLIC_TEXT_CONTRACT])
 @pytest.mark.parametrize(
     ("broad", "narrow", "disposition"),
     [(BROAD, NARROW, "accept"), (FIPS_BROAD, FIPS_NARROW, "needs_evidence")],
 )
-async def test_public_text_contract_at_product_entry(tmp_path, monkeypatch, exact, broad, narrow, disposition):
-    if exact:
-        monkeypatch.setenv(PUBLIC_TEXT_ENV, PUBLIC_TEXT_CONTRACT)
+async def test_public_text_contract_at_product_entry(tmp_path, monkeypatch, profile, broad, narrow, disposition):
+    exact = profile is not None
+    if profile:
+        monkeypatch.setenv(PUBLIC_TEXT_ENV, profile)
     else:
         monkeypatch.delenv(PUBLIC_TEXT_ENV, raising=False)
 
@@ -94,6 +110,15 @@ async def test_public_text_contract_at_product_entry(tmp_path, monkeypatch, exac
         if task["revision"] == 1:
             return call("request_finding_revision", {**evidence, **revision_fields(broad)}, turn)
         if disposition == "accept":
+            if profile == GROUNDED_PUBLIC_TEXT_CONTRACT:
+                sid = evidence["source_ids"][0]
+                evidence["approval_basis"] = {
+                    "reachable_trigger": "Supported mixed discovery compares an older provider with another provider.",
+                    "trigger_source_ids": [sid],
+                    "limiting_case": "A sole provider avoids the comparator.",
+                    "limiting_source_ids": [sid],
+                    "compatibility": "The public text explicitly excludes the sole-provider case.",
+                }
             return call(
                 "approve_public_text",
                 {**evidence, "reason": "The public text already excludes the sole-provider case."},
@@ -132,6 +157,7 @@ async def test_public_text_contract_at_product_entry(tmp_path, monkeypatch, exac
             if exact:
                 assert report["verdicts"][-1]["approved_text"] == text
                 assert broad["body"] not in remote["comments"][0]["body"]
+                assert ("approval_basis" in report["verdicts"][-1]) == (profile == GROUNDED_PUBLIC_TEXT_CONTRACT)
         lead._forbidden = independent._forbidden = True
         again = await entry.run(state())
         assert again["status"] == report["status"], again
@@ -141,8 +167,8 @@ async def test_public_text_contract_at_product_entry(tmp_path, monkeypatch, exac
         await github.close()
 
 
-def exact_store(tmp_path):
-    binding = Binding("run", "owner/repo", 3, BASE, HEAD, {}, {"verdict_text_contract": PUBLIC_TEXT_CONTRACT})
+def exact_store(tmp_path, profile=PUBLIC_TEXT_CONTRACT):
+    binding = Binding("run", "owner/repo", 3, BASE, HEAD, {}, {"verdict_text_contract": profile})
     store = DeliveryStore(tmp_path / "store.sqlite", binding)
     store.create_session("lead", "lead")
     source = store.put_source("original", "head", b"code", {"path": "src/a.py", "revision": HEAD, "start_line": 4})
@@ -375,3 +401,111 @@ async def test_publisher_blocks_text_that_does_not_match_the_frozen_approval(tmp
         await FindingPublisher(store, github, 123).publish(finding_id)
     assert not github.calls and not github.comments
     store.close()
+
+
+async def test_grounded_public_text_requires_basis_and_accepts_a_pure_local_regression(tmp_path, monkeypatch):
+    monkeypatch.setenv(PUBLIC_TEXT_ENV, GROUNDED_PUBLIC_TEXT_CONTRACT)
+    claim = {
+        "title": "The default result changed to zero",
+        "body": "Reading the default result now gives 0 instead of 1. The independent `other` value is outside scope.",
+    }
+    base_sid = None
+
+    def reviewer(messages, turn):
+        if turn == 1:
+            return call("read_source", {"path": "logic.py"}, turn)
+        if turn == 2:
+            return call("submit_finding", {"claim": claim, "source_ids": [source_id(messages)]}, turn)
+        receipt = last_result(messages)
+        assert "verification" in receipt, receipt
+        verified = receipt["verification"]
+        assert verified["approved_text"] == public_text(claim)
+        assert verified["approval_basis"] == {
+            **approval_basis(verified["source_ids"][0]),
+            "trigger_source_ids": verified["source_ids"],
+        }
+        return call("finish_review", {"summary": "Reviewed the local assignment", "gaps": []}, turn)
+
+    def verifier(messages, turn):
+        nonlocal base_sid
+        task = json.loads(messages[1].content)
+        assert task["public_text"] == public_text(claim)
+        assert "an allowed input and the original code" in messages[0].content
+        sid = task["lead_source_ids"][0]
+        if turn == 1:
+            return call("read_saved_source", {"source_id": sid}, turn)
+        if turn == 2:
+            assert any("result = 0" in str(message.content) for message in messages)
+            return call("read_source", {"path": "logic.py", "side": "base"}, turn)
+        if turn == 3:
+            assert any("result = 1" in str(message.content) for message in messages)
+            base_sid = source_id(messages)
+        args = {"source_ids": [sid, base_sid], "reason": "Checked the separate assignments.", "absence_claims": []}
+        if turn == 4:
+            assert "approval_basis" in last_result(messages)["error"]
+            args["approval_basis"] = {**approval_basis(sid), "trigger_source_ids": [sid, base_sid]}
+        return call("approve_public_text", args, turn)
+
+    lead, independent = NativeModel(reviewer), NativeModel(verifier)
+    entry, remote, github = product(tmp_path, monkeypatch, lead, independent)
+    try:
+        report = await entry.run(state())
+        assert report["status"] == "completed", report["runtime"]
+        assert len(report["verdicts"]) == len(remote["comments"]) == remote["posts"] == 1
+        assert remote["comments"][0]["body"].startswith(public_text(claim) + "\n\n")
+        lead._forbidden = independent._forbidden = True
+        again = await entry.run(state())
+        assert again["verdicts"] == report["verdicts"] and remote["posts"] == 1
+    finally:
+        await github.close()
+
+
+async def test_grounded_basis_is_cited_delivered_immutable_and_required_at_publication(tmp_path):
+    store, finding_id, sid = exact_store(tmp_path, GROUNDED_PUBLIC_TEXT_CONTRACT)
+    task_id = start_verification(store, finding_id, sid)
+    other = store.put_source(
+        "original", "head", b"contract", {"path": "docs/contract.md", "revision": HEAD, "kind": "documentation"}
+    )["id"]
+    basis = approval_basis(sid)
+    with pytest.raises(ValueError, match="requires the reachable trigger"):
+        approve(store, task_id, sid)
+    with pytest.raises(ValueError, match="must cite evidence in this verdict"):
+        approve(store, task_id, sid, approval_basis={**basis, "limiting_source_ids": [other]})
+    with pytest.raises(ValueError, match="requires a concrete explanation"):
+        approve(store, task_id, sid, approval_basis={**basis, "compatibility": " "})
+    fields = {
+        "approved_text": public_text(BROAD),
+        "reason": "Original code and contract reviewed independently.",
+        "approval_basis": {**basis, "limiting_source_ids": [other]},
+    }
+    with pytest.raises(ValueError, match="not delivered to verifier"):
+        store.record_verdict(task_id, "accept", [sid, other], **fields)
+    store.record_delivery(store.get_verification(task_id)["session_id"], [other])
+    with pytest.raises(ValueError, match="must include pinned original triggering code"):
+        store.record_verdict(task_id, "accept", [sid, other], **{**fields, "approval_basis": approval_basis(other)})
+    assert not store.list_verdicts() and not store.list_outbox()
+    approved = store.record_verdict(task_id, "accept", [sid, other], **fields)
+    assert store.get_outbox(finding_id)["verdict_id"] == approved["id"]
+    store.close()
+    reopened = DeliveryStore.reopen(tmp_path / "store.sqlite")
+    assert reopened.get_verdict(approved["id"])["approval_basis"] == fields["approval_basis"]
+    assert reopened.record_verdict(task_id, "accept", [sid, other], **fields) == approved
+    with pytest.raises(ValueError, match="different approval basis"):
+        reopened.record_verdict(task_id, "accept", [sid, other], **{**fields, "approval_basis": basis})
+    reopened.db.execute("DELETE FROM verdict_approval_basis WHERE verdict_id=?", (approved["id"],))
+    github = Github()
+    with pytest.raises(ValueError, match="no persisted approval basis"):
+        await FindingPublisher(reopened, github, 123).publish(finding_id)
+    assert not github.calls and not github.comments
+    reopened.close()
+
+
+def test_v1_approval_does_not_require_the_v2_ledger_table(tmp_path):
+    store, finding_id, sid = exact_store(tmp_path)
+    approved = approve(store, start_verification(store, finding_id, sid), sid)
+    store.db.execute("DROP TABLE verdict_approval_basis")
+    store.close()
+    reopened = DeliveryStore.reopen(tmp_path / "store.sqlite")
+    assert reopened.binding.verdict_text_contract == PUBLIC_TEXT_CONTRACT
+    assert reopened.get_verdict(approved["id"]) == approved
+    reopened.close()

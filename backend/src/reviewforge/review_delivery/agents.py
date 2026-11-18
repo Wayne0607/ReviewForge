@@ -73,3 +73,24 @@ For a revise disposition, use the original finding ID and address the verified
 counterexample with update_finding. Keep the supported trigger and outcome explicit in
 the revised comment. If a fact is still missing, report the concrete recovery condition.
 An unchanged comment remains pending revision; submit a different defect under its own ID."""
+
+GROUNDED_APPROVAL_PROMPT = """
+
+Before approving, establish a concrete trigger a maintainer or caller could actually reach
+under the conditions and context stated or implied by the public text. Trace the applicable
+entry point, inputs or configuration through to the behavior. When the impact depends on
+a product, integration or compatibility contract, cite the actual wiring or contract that makes
+the trigger applicable. Merely finding artifacts that coexist or could be combined does not
+establish that a runtime loads, enables or uses them together. For a local branch or pure API
+regression, an allowed input and the original code establishing the behavior can be sufficient.
+
+In approval_basis, describe this reachable trigger and cite its originals. Then state the
+strongest material limiting case or counterevidence you actually inspected, cite it, and
+explain why it is compatible with the title, conditions and consequences of the unchanged
+public text. Inspect the paths that can bypass, select, filter or constrain the claimed behavior
+when those paths matter. If no counterexample survives, describe the closest relevant
+constraint you checked and why it does not contradict the wording. The same original may
+support both parts. Address the published impact as well as the underlying mechanism.
+A narrower scenario found during verification does not establish the broader wording.
+Request revision if the wording needs a material qualification, or submit needs_evidence if
+the reachability or relevant contract depends on a specific fact you could not establish."""

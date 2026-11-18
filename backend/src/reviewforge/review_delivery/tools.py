@@ -217,3 +217,41 @@ VERIFY_PUBLIC_TEXT = [
         ["verdict", "source_ids", "reason", "absence_claims"],
     ),
 ]
+
+_APPROVAL_BASIS_PROPERTIES = {
+    "reachable_trigger": {
+        **STR,
+        "description": "A concrete reachable caller, allowed input, or actual runtime configuration and causal path. "
+        "Include the relevant product or compatibility contract when the public impact depends on it.",
+    },
+    "trigger_source_ids": {**REFS, "minItems": 1, "description": "Cited originals that establish this trigger."},
+    "limiting_case": {
+        **STR,
+        "description": "The strongest concrete limitation or counterevidence you inspected against the public claim.",
+    },
+    "limiting_source_ids": {**REFS, "minItems": 1, "description": "Cited evidence establishing the limiting case."},
+    "compatibility": {
+        **STR,
+        "description": "Why that limitation is compatible with the exact published title, trigger, and impact.",
+    },
+}
+VERIFY_GROUNDED_PUBLIC_TEXT = [
+    spec(
+        "approve_public_text",
+        "Approve the complete public Markdown only when its written context and impact follow from a concrete "
+        "reachable trigger and survive the strongest checked limiting evidence. If either part needs a narrower "
+        "claim or an unknown material fact, request a revision or record the missing fact instead.",
+        {
+            **_VERDICT_EVIDENCE,
+            "reason": STR,
+            "approval_basis": {
+                "type": "object",
+                "properties": _APPROVAL_BASIS_PROPERTIES,
+                "required": list(_APPROVAL_BASIS_PROPERTIES),
+                "additionalProperties": False,
+            },
+        },
+        ["source_ids", "reason", "absence_claims", "approval_basis"],
+    ),
+    *VERIFY_PUBLIC_TEXT[1:],
+]

@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 PUBLIC_TEXT_CONTRACT = "public-text-1"
+GROUNDED_PUBLIC_TEXT_CONTRACT = "public-text-2"
+PUBLIC_TEXT_CONTRACTS = frozenset({PUBLIC_TEXT_CONTRACT, GROUNDED_PUBLIC_TEXT_CONTRACT})
 PUBLIC_TEXT_ENV = "REVIEWFORGE_DELIVERY_VERDICT_TEXT"
 CORRECTION_VERDICTS = frozenset({"reject", "needs_evidence", "revise"})
 
@@ -38,8 +40,14 @@ class Binding:
         return asdict(self)
 
     @property
+    def verdict_text_contract(self) -> str | None:
+        profile = self.model_config.get("verdict_text_contract") if isinstance(self.model_config, dict) else None
+        return profile if isinstance(profile, str) else None
+
+    @property
     def exact_public_text(self) -> bool:
-        return (
-            isinstance(self.model_config, dict)
-            and self.model_config.get("verdict_text_contract") == PUBLIC_TEXT_CONTRACT
-        )
+        return self.verdict_text_contract in PUBLIC_TEXT_CONTRACTS
+
+    @property
+    def grounded_public_text(self) -> bool:
+        return self.verdict_text_contract == GROUNDED_PUBLIC_TEXT_CONTRACT

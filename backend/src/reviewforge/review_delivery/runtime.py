@@ -25,6 +25,7 @@ from reviewforge.review_v42.snapshot import snapshot_identity
 from reviewforge.tools.workspace import WorkspaceUnavailable
 
 from .agents import (
+    GROUNDED_APPROVAL_PROMPT,
     LEAD_PROMPT,
     PAGED_RECEIPTS_PROMPT,
     PUBLIC_TEXT_LEAD_PROMPT,
@@ -44,7 +45,7 @@ from .context import (
 from .evidence import IncompleteScopeError, check_text
 from .excerpts import original_ranges
 from .receipts import PAGED_EVIDENCE, ReceiptPageError, is_receipt_source, project_receipt, read_receipt_page
-from .tools import COMMON, LEAD, PAGED_COMMON, RESEARCH, VERIFY, VERIFY_PUBLIC_TEXT
+from .tools import COMMON, LEAD, PAGED_COMMON, RESEARCH, VERIFY, VERIFY_GROUNDED_PUBLIC_TEXT, VERIFY_PUBLIC_TEXT
 
 VERDICT_ACTIONS = {"submit_verdict", "approve_public_text", "request_finding_revision"}
 
@@ -115,6 +116,8 @@ class DeliveryRuntime:
             return LEAD
         if role == "research":
             return RESEARCH
+        if self.store.binding.grounded_public_text:
+            return VERIFY_GROUNDED_PUBLIC_TEXT
         return VERIFY_PUBLIC_TEXT if self.store.binding.exact_public_text else VERIFY
 
     def _finding_view(self, finding):
@@ -314,6 +317,8 @@ class DeliveryRuntime:
         if self.store.binding.exact_public_text:
             prompts["lead"] += PUBLIC_TEXT_LEAD_PROMPT
             prompts["verifier"] += PUBLIC_TEXT_VERIFY_PROMPT
+        if self.store.binding.grounded_public_text:
+            prompts["verifier"] += GROUNDED_APPROVAL_PROMPT
         schemas = [
             *self._gateway_specs(),
             *self._common_specs(),
@@ -795,6 +800,7 @@ class DeliveryRuntime:
                 absence_claims=args["absence_claims"],
                 approved_text=approved_text,
                 revision_request=revision_request,
+                approval_basis=args.get("approval_basis"),
             )
             if self.publisher:
                 await self.publisher()

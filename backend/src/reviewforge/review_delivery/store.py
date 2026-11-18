@@ -28,6 +28,31 @@ def _nonempty(value: Any, name: str) -> None:
         raise ValueError(f"{name} is required")
 
 
+def _validate_approval_basis(basis: Any, sources: dict[str, Any]) -> None:
+    explanations = ("reachable_trigger", "limiting_case", "compatibility")
+    citations = ("trigger_source_ids", "limiting_source_ids")
+    if not isinstance(basis, dict) or set(basis) != set(explanations + citations):
+        raise ValueError("approval_basis requires the reachable trigger, limiting case, compatibility and citations")
+    for key in explanations:
+        if not isinstance(basis[key], str) or not basis[key].strip():
+            raise ValueError(f"approval_basis.{key} requires a concrete explanation")
+    for key in citations:
+        refs = basis[key]
+        if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) or not ref for ref in refs):
+            raise ValueError(f"approval_basis.{key} requires source IDs")
+        if not set(refs).issubset(sources):
+            raise ValueError(f"approval_basis.{key} must cite evidence in this verdict's source_ids")
+    if not any(
+        source["kind"] == "original"
+        and source["snapshot_side"] in {"head", "base"}
+        and source["metadata"].get("path")
+        and source["metadata"].get("kind") in {None, "source"}
+        and source["metadata"].get("metadata", {}).get("check_type") != "closed-text-1"
+        for source in (sources[ref] for ref in basis["trigger_source_ids"])
+    ):
+        raise ValueError("approval_basis.trigger_source_ids must include pinned original triggering code")
+
+
 class DeliveryStore:
     """A run-bound durable ledger; navigation, evidence and semantic revisions stay separate."""
 
@@ -128,6 +153,8 @@ class DeliveryStore:
                 CREATE TABLE IF NOT EXISTS verdict_public_text (
                     verdict_id TEXT PRIMARY KEY REFERENCES verdicts(id), approved_text TEXT, revision_request TEXT,
                     CHECK((approved_text IS NULL) != (revision_request IS NULL)));
+                CREATE TABLE IF NOT EXISTS verdict_approval_basis (
+                    verdict_id TEXT PRIMARY KEY REFERENCES verdicts(id), basis TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS snapshot_manifests (side TEXT PRIMARY KEY, files TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS delivery_cooldowns (finding_id TEXT PRIMARY KEY REFERENCES findings(id),
                 retry_not_before REAL NOT NULL);
@@ -209,6 +236,8 @@ class DeliveryStore:
         binding = Binding(**value)
         if binding.exact_public_text and not {"verification_public_text", "verdict_public_text"}.issubset(tables):
             raise ValueError("existing delivery public-text schema is incomplete")
+        if binding.grounded_public_text and "verdict_approval_basis" not in tables:
+            raise ValueError("existing delivery approval-basis schema is incomplete")
         return cls(database_path, binding, _must_exist=True)
 
     def close(self) -> None:
@@ -656,6 +685,13 @@ class DeliveryStore:
                 verdict["approved_text"] = row["approved_text"]
             if row["revision_request"] is not None:
                 verdict["revision_request"] = json.loads(row["revision_request"])
+        if self.binding.grounded_public_text and verdict["verdict"] == "accept":
+            row = self.db.execute(
+                "SELECT basis FROM verdict_approval_basis WHERE verdict_id=?", (verdict_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("verdict has no persisted approval basis")
+            verdict["approval_basis"] = json.loads(row[0])
         return verdict
 
     def list_verdicts(self) -> list[dict[str, Any]]:
@@ -701,6 +737,7 @@ class DeliveryStore:
         *,
         approved_text: str | None = None,
         revision_request: dict[str, str] | None = None,
+        approval_basis: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         exact = self.binding.exact_public_text
         if verdict not in {"accept", "reject", "needs_evidence"} and (verdict != "revise" or not exact):
@@ -713,6 +750,9 @@ class DeliveryStore:
             revision_request is not None and verdict != "revise"
         ):
             raise ValueError("text approval and revision request are distinct dispositions")
+        requires_basis = self.binding.grounded_public_text and verdict == "accept"
+        if not requires_basis and approval_basis is not None:
+            raise ValueError("approval_basis is only accepted for a grounded public-text approval")
         if exact:
             if approved_payload is not None:
                 raise ValueError("public-text approval cannot submit replacement payload")
@@ -759,19 +799,21 @@ class DeliveryStore:
             if verdict == "accept" and not ids:
                 raise ValueError("accept requires delivered original evidence")
             if verdict == "accept":
-                sources = [self.get_source(sid) for sid in ids]
-                if any(source["kind"] == "machine_check" for source in sources):
+                sources = {sid: self.get_source(sid) for sid in ids}
+                if requires_basis:
+                    _validate_approval_basis(approval_basis, sources)
+                if any(source["kind"] == "machine_check" for source in sources.values()):
                     has_triggering_source = any(
                         source["kind"] == "original"
                         and source["snapshot_side"] in {"head", "base"}
                         and source["metadata"].get("kind") == "source"
                         and source["metadata"].get("path")
-                        for source in sources
+                        for source in sources.values()
                     )
                 else:
                     has_triggering_source = any(
                         source["metadata"].get("metadata", {}).get("check_type") != "closed-text-1"
-                        for source in sources
+                        for source in sources.values()
                     )
                 if not has_triggering_source:
                     raise ValueError(
@@ -816,6 +858,8 @@ class DeliveryStore:
                 if exact:
                     if prior.get("approved_text") != approved_text or prior.get("revision_request") != revision_request:
                         raise ValueError("verification already decided with a different public-text disposition")
+                    if prior.get("approval_basis") != approval_basis:
+                        raise ValueError("verification already decided with a different approval basis")
                     return prior
                 return self._decode(previous)
             decisive = self.db.execute(
@@ -839,6 +883,8 @@ class DeliveryStore:
                 self.db.execute(
                     "INSERT INTO verdict_public_text VALUES (?,?,?)", (verdict_id, approved_text, revision_json)
                 )
+            if requires_basis:
+                self.db.execute("INSERT INTO verdict_approval_basis VALUES (?,?)", (verdict_id, _json(approval_basis)))
             self.db.execute("UPDATE verifications SET status=? WHERE id=?", (verdict, task_id))
             self.db.execute("UPDATE findings SET state=? WHERE id=?", (verdict, finding["id"]))
             if verdict == "accept":

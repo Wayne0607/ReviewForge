@@ -26,6 +26,7 @@ READ_TOOLS = {
     "list_findings",
     "read_research",
     "check_text",
+    "read_receipt_page",
 }
 
 

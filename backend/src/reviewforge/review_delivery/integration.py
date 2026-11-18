@@ -28,10 +28,11 @@ from reviewforge.review_v42.integration import (
 from reviewforge.review_v42.snapshot_diff import pinned_regions
 from reviewforge.tools.workspace import PRHeadWorkspace
 
-from .contracts import Binding
+from .contracts import CORRECTION_VERDICTS, PUBLIC_TEXT_CONTRACT, PUBLIC_TEXT_ENV, Binding
 from .providers import conversation_protocols
 from .providers import raw_models as _raw_models
 from .publication import FindingPublisher
+from .receipts import EVIDENCE_RECEIPT_ENV, PAGED_EVIDENCE
 from .runtime import DeliveryRuntime
 from .store import DeliveryStore
 
@@ -154,7 +155,7 @@ async def _recover_corrections(
         results = []
         for item in existing.list_outbox():
             verdict = existing.get_verdict(item["verdict_id"])
-            if not item["remote_id"] or verdict["verdict"] not in {"reject", "needs_evidence"}:
+            if not item["remote_id"] or verdict["verdict"] not in CORRECTION_VERDICTS:
                 continue
             try:
                 results.append(await publisher.publish(item["finding_id"]))
@@ -173,6 +174,12 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
     root = directory / run_id
     root.mkdir(parents=True, exist_ok=True)
     try:
+        verdict_text = os.environ.get(PUBLIC_TEXT_ENV)
+        if verdict_text not in {None, "", PUBLIC_TEXT_CONTRACT}:
+            raise ValueError(f"unsupported {PUBLIC_TEXT_ENV} profile")
+        evidence_receipts = os.environ.get(EVIDENCE_RECEIPT_ENV)
+        if evidence_receipts not in {None, "", PAGED_EVIDENCE}:
+            raise ValueError(f"unsupported {EVIDENCE_RECEIPT_ENV} profile")
         actor_id = None
         if github is not None:
             # Identity and source checks precede every model call.
@@ -242,6 +249,8 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
                 "publication_actor": actor_id,
                 "schema": 1,
                 "verdict_scope_contract": "closed-scope-2",
+                **({"verdict_text_contract": verdict_text} if verdict_text else {}),
+                **({"evidence_receipt_contract": evidence_receipts} if evidence_receipts else {}),
                 "kernel_digest": _digest(
                     {
                         path.name: hashlib.sha256(path.read_bytes()).hexdigest()

@@ -11,6 +11,8 @@ from urllib.parse import quote
 from reviewforge.core.change_manifest import valid_path, valid_repo, valid_sha
 from reviewforge.tools.github_api import GitHubAPIError
 
+from .contracts import CORRECTION_VERDICTS, render_public_text
+
 
 class FindingPublisher:
     """Publish frozen claims; never repeat an ambiguous remote write."""
@@ -43,9 +45,11 @@ class FindingPublisher:
         verdict = self.store.get_verdict(item["verdict_id"])
         if verdict["finding_id"] != finding["id"] or verdict["finding_revision"] != item["finding_revision"]:
             raise ValueError("outbox verdict binding mismatch")
-        if finding["revision"] != item["finding_revision"]:
+        correction = verdict["verdict"] in CORRECTION_VERDICTS
+        may_correct_earlier = self.store.binding.exact_public_text and correction
+        if finding["revision"] != item["finding_revision"] and not may_correct_earlier:
             raise ValueError("finding revision changed")
-        if verdict["verdict"] in {"reject", "needs_evidence"}:
+        if correction:
             previous = item.get("last_delivered_body")
             if (
                 type(item.get("remote_id")) is not int
@@ -57,6 +61,21 @@ class FindingPublisher:
                 raise ValueError("correction is missing its original receipt or body")
             for source_id in verdict["source_ids"]:
                 self.store.get_source(source_id)
+            if verdict["verdict"] == "revise":
+                request = verdict["revision_request"]
+                affected, counterexample = request["affected_text"], request["counterexample"]
+                if any(
+                    not isinstance(value, str) or not value.strip() or marker in value
+                    for value in (affected, counterexample)
+                ):
+                    raise ValueError("revision notice is incomplete or cannot be rendered")
+                return (
+                    "**Revision pending / 待修订**\n\n"
+                    f"The prior finding for reviewed commit `{binding.head_sha}` overstates its scope. "
+                    "原评论的适用范围过宽，修订内容尚待独立核验。\n\n"
+                    f"Affected wording / 受影响的原文：{affected}\n\n"
+                    f"Counterexample / 反例：{counterexample}\n\n---\n\n{previous}"
+                )
             if verdict["verdict"] == "needs_evidence":
                 missing = verdict.get("missing_fact")
                 attempted = verdict.get("attempted")
@@ -92,22 +111,7 @@ class FindingPublisher:
             )
         if finding["revision"] != item["finding_revision"] or finding["claim"] != item["approved_payload"]:
             raise ValueError("approved finding revision changed")
-        payload = item["approved_payload"]
-        if (
-            not isinstance(payload, dict)
-            or not payload
-            or set(payload) - {"title", "body", "statement", "trigger", "impact"}
-        ):
-            raise ValueError("approved claim cannot be rendered without losing fields")
-        if any(not isinstance(value, str) or not value.strip() for value in payload.values()):
-            raise ValueError("approved claim contains an unrenderable field")
-        if not any(key in payload for key in ("body", "statement", "trigger", "impact")):
-            raise ValueError("approved claim has no description")
-        parts = []
-        if "title" in payload:
-            parts.append(f"**{payload['title']}**")
-        parts.extend(payload[key] for key in ("body", "statement", "trigger", "impact") if key in payload)
-        claim = "\n\n".join(parts)
+        claim = render_public_text(item["approved_payload"])
         if item["marker"] in claim:
             raise ValueError("claim contains delivery marker")
         links = []
@@ -118,6 +122,13 @@ class FindingPublisher:
             or verdict["approved_payload"] != item["approved_payload"]
         ):
             raise ValueError("outbox verdict binding mismatch")
+        if self.store.binding.exact_public_text:
+            if (
+                verdict.get("approved_text") != claim
+                or self.store.verification_public_text(verdict["task_id"]) != claim
+            ):
+                raise ValueError("outbox public text differs from the independent approval")
+            claim = verdict["approved_text"]
         for source_id in verdict["source_ids"]:
             source = self.store.get_source(source_id)  # verifies persisted content and provenance
             side, metadata = source["snapshot_side"], source["metadata"]
@@ -190,6 +201,7 @@ class FindingPublisher:
         if item is None:
             return {"finding_id": finding_id, "status": "absent"}
         revision = item["finding_revision"]
+        verdict_id = item["verdict_id"]
         if item["status"] in {"delivered", "head_changed"}:
             return item
         not_before = item.get("retry_not_before")
@@ -199,29 +211,36 @@ class FindingPublisher:
             if item["status"] == "intended" and time() < not_before:
                 return item
         body = self._body(item)
-        correction = self.store.get_verdict(item["verdict_id"])["verdict"] in {"reject", "needs_evidence"}
-        item = self.store.freeze_outbox(finding_id, revision, body)
+        correction = self.store.get_verdict(verdict_id)["verdict"] in CORRECTION_VERDICTS
+        item = self.store.freeze_outbox(finding_id, revision, body, verdict_id=verdict_id)
         existing = await self._lookup(item)
         if existing and item["remote_id"] and existing["id"] != item["remote_id"]:
             raise GitHubAPIError("Marker receipt ID changed", kind="delivery_uncertain")
         if existing and existing["body"] == body:
             if not await self._head_matches(correction=correction):
                 return self.store.transition_outbox(
-                    finding_id, revision, item["status"], "head_changed", existing["id"]
+                    finding_id, revision, item["status"], "head_changed", existing["id"], verdict_id=verdict_id
                 )
-            return self.store.transition_outbox(finding_id, revision, item["status"], "delivered", existing["id"])
+            return self.store.transition_outbox(
+                finding_id, revision, item["status"], "delivered", existing["id"], verdict_id=verdict_id
+            )
         if item["status"] == "uncertain":
             return item  # absence or a prior body does not prove the remote write failed
-        if correction and existing is not None and existing["body"] != item["last_delivered_body"]:
+        if (
+            (correction or self.store.binding.exact_public_text)
+            and item["remote_id"]
+            and existing is not None
+            and existing["body"] != item["last_delivered_body"]
+        ):
             raise GitHubAPIError("Original comment body changed", kind="delivery_uncertain")
         if item["remote_id"] and existing is None:
             raise GitHubAPIError("Original comment receipt not found", kind="delivery_uncertain")
         if existing and not item["remote_id"]:
             raise GitHubAPIError("Existing marker has a different body", kind="delivery_uncertain")
         if not await self._head_matches(correction=correction):
-            return self.store.transition_outbox(finding_id, revision, "intended", "head_changed")
+            return self.store.transition_outbox(finding_id, revision, "intended", "head_changed", verdict_id=verdict_id)
         # The durable CAS fences concurrent writers and prevents revision changes.
-        item = self.store.transition_outbox(finding_id, revision, "intended", "uncertain")
+        item = self.store.transition_outbox(finding_id, revision, "intended", "uncertain", verdict_id=verdict_id)
         binding = self.store.binding
         try:
             receipt = await self.github.write_delivery_issue_comment(
@@ -236,16 +255,25 @@ class FindingPublisher:
                 and exc.kind in {"validation", "rate_limit", "spam", "http"}
             ):
                 self.store.transition_outbox(
-                    finding_id, revision, "uncertain", "intended", retry_not_before=exc.retry_not_before
+                    finding_id,
+                    revision,
+                    "uncertain",
+                    "intended",
+                    retry_not_before=exc.retry_not_before,
+                    verdict_id=verdict_id,
                 )
             raise
         if not self._is_ours(receipt, item["marker"]) or receipt.get("body") != body:
             raise GitHubAPIError("Issue comment receipt mismatch", kind="delivery_uncertain")
         if item["remote_id"] and receipt["id"] != item["remote_id"]:
             raise GitHubAPIError("Issue comment receipt ID changed", kind="delivery_uncertain")
-        self.store.transition_outbox(finding_id, revision, "uncertain", "uncertain", receipt["id"])
+        self.store.transition_outbox(
+            finding_id, revision, "uncertain", "uncertain", receipt["id"], verdict_id=verdict_id
+        )
         status = "delivered" if await self._head_matches(correction=correction) else "head_changed"
-        return self.store.transition_outbox(finding_id, revision, "uncertain", status, receipt["id"])
+        return self.store.transition_outbox(
+            finding_id, revision, "uncertain", status, receipt["id"], verdict_id=verdict_id
+        )
 
     async def drain(self):
         results = []

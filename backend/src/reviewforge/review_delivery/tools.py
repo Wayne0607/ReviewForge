@@ -72,6 +72,38 @@ COMMON = [
         ["text"],
     ),
 ]
+PAGED_COMMON = [
+    spec(
+        "check_text",
+        "Check a case-sensitive literal across every file matching a glob in pinned head/base, including "
+        "files skipped by search. Returns the predicate, completeness and counts with a pageable artifact. "
+        "A complete zero-match receipt proves only that literal in its scope. Establish scope authority and "
+        "cite original triggering code separately. Binary/unreadable files and empty scopes cannot prove absence.",
+        {"glob": STR, "literal": STR, "side": {"type": "string", "enum": ["head", "base"]}},
+        ["glob", "literal"],
+    ),
+    spec(
+        "read_saved_source",
+        "Read original source bytes or receive a saved machine check's compact receipt by ID in this session. "
+        "Search and missing-path receipts are navigation. Use read_receipt_page to inspect a receipt's sections.",
+        {"source_id": STR},
+        ["source_id"],
+    ),
+    spec(
+        "read_receipt_page",
+        "Read a verified artifact section using its source ID and artifact hash. Pass the section name and "
+        "its next_offset to continue; use offset 0 to start. Pages provide artifact detail, not source bytes. "
+        "Use read_saved_source or check_text to receive a machine check as independent evidence.",
+        {
+            "source_id": STR,
+            "artifact_sha256": STR,
+            "section": STR,
+            "offset": {"type": "integer", "minimum": 0},
+        },
+        ["source_id", "artifact_sha256", "section", "offset"],
+    ),
+    *(item for item in COMMON if item["function"]["name"] not in {"check_text", "read_saved_source"}),
+]
 LEAD = [
     spec("list_findings", "List this run's findings and their current dispositions."),
     spec(
@@ -155,4 +187,33 @@ VERIFY = [
         },
         ["verdict", "source_ids", "reason", "absence_claims"],
     )
+]
+
+_VERDICT_PROPERTIES = VERIFY[0]["function"]["parameters"]["properties"]
+_VERDICT_EVIDENCE = {key: _VERDICT_PROPERTIES[key] for key in ("source_ids", "absence_claims")}
+VERIFY_PUBLIC_TEXT = [
+    spec(
+        "approve_public_text",
+        "Approve the complete pinned public Markdown exactly as shown after independent refutation. "
+        "Cite original evidence and declare any essential absence premises. Use request_finding_revision "
+        "if a known counterexample requires narrower wording.",
+        {**_VERDICT_EVIDENCE, "reason": STR},
+        ["source_ids", "reason", "absence_claims"],
+    ),
+    spec(
+        "request_finding_revision",
+        "Return this finding for revision when a known counterexample defeats part of the public text. "
+        "Quote the affected text exactly, cite independently received evidence, and say which condition "
+        "or consequence should change. This action does not approve publication.",
+        {**_VERDICT_EVIDENCE, "affected_text": STR, "counterexample": STR, "revision_direction": STR},
+        ["source_ids", "absence_claims", "affected_text", "counterexample", "revision_direction"],
+    ),
+    spec(
+        "submit_verdict",
+        "Reject when the core causal claim is refuted, or record the specific missing fact, attempted sources "
+        "and recovery condition when an unknown fact controls the judgment. "
+        "Cite independently received evidence and declare any essential absence premises.",
+        {**_VERDICT_PROPERTIES, "verdict": {"type": "string", "enum": ["reject", "needs_evidence"]}},
+        ["verdict", "source_ids", "reason", "absence_claims"],
+    ),
 ]

@@ -14,6 +14,19 @@ import json
 from reviewforge.review_v42.snapshot import read_snapshot_bytes, snapshot_identity
 
 
+class IncompleteScopeError(ValueError):
+    def __init__(self, scope, missing_paths):
+        self.scope = scope
+        self.missing_paths = missing_paths
+
+    def __str__(self):
+        return (
+            "absence scope is incomplete: "
+            + json.dumps({"scope": self.scope, "missing_paths": self.missing_paths})
+            + "; read complete originals or a complete zero-match check_text result"
+        )
+
+
 async def check_text(gateway, args):
     """Run an auditable literal check without search exclusions or result caps."""
     side, pattern, literal = args.get("side", "head"), args["glob"], args["literal"]
@@ -74,6 +87,52 @@ def manifest_digest(files):
     )
 
 
+def check_manifest(proof, manifest, side, revision):
+    """Verify the complete literal-check artifact against bound snapshot membership."""
+    if (
+        proof.get("schema") != "closed-text-1"
+        or proof.get("side") != side
+        or proof.get("revision") != revision
+        or proof.get("snapshot_digest") != manifest_digest(manifest)
+    ):
+        raise ValueError("literal check snapshot does not match the frozen binding")
+    pattern, literal = proof.get("glob"), proof.get("literal")
+    if (
+        not isinstance(pattern, str)
+        or not pattern
+        or not isinstance(literal, str)
+        or not literal
+        or proof.get("case_sensitive") is not True
+    ):
+        raise ValueError("invalid literal check predicate")
+    files, matches, gaps = (proof.get(key) for key in ("files", "matches", "gaps"))
+    if not all(isinstance(items, list) for items in (files, matches, gaps)) or proof.get("complete") is not (not gaps):
+        raise ValueError("invalid literal check manifest sections")
+    expected = {path: digest for path, digest in manifest.items() if fnmatch.fnmatchcase(path, pattern)}
+    actual = {}
+    for item in files:
+        path = item["path"]
+        if (
+            path in actual
+            or expected.get(path) != item["sha256"]
+            or type(item["bytes"]) is not int
+            or item["bytes"] < 0
+        ):
+            raise ValueError("invalid literal check file membership")
+        actual[path] = item["sha256"]
+    missing = set(expected) - actual.keys()
+    gap_paths = [item.get("path") for item in gaps]
+    if expected:
+        if set(gap_paths) != missing or len(gap_paths) != len(missing):
+            raise ValueError("invalid literal check gap membership")
+    elif gap_paths != [None]:
+        raise ValueError("empty literal check scopes require a gap")
+    for item in matches:
+        if item["path"] not in actual or type(item["line"]) is not int or item["line"] < 1:
+            raise ValueError("invalid literal check match position")
+    return actual
+
+
 def validate_absence(claims, get_source, cited, delivered, get_manifest):
     """Check coverage against snapshot membership, never infer facts from prose."""
     if not isinstance(claims, list):
@@ -106,7 +165,7 @@ def validate_absence(claims, get_source, cited, delivered, get_manifest):
             if identity not in cited or identity not in delivered:
                 raise ValueError("absence evidence must be cited and independently delivered")
             source = get_source(identity)
-            if source["kind"] != "original":
+            if source["kind"] not in {"original", "machine_check"}:
                 raise ValueError("navigation cannot prove absence")
             if source["snapshot_side"] != scope["side"]:
                 continue  # An authentic comparison source cannot close the other snapshot.
@@ -114,6 +173,11 @@ def validate_absence(claims, get_source, cited, delivered, get_manifest):
             details = metadata.get("metadata", {})
             if details.get("check_type") == "closed-text-1":
                 proof = json.loads(source["content"])
+                if source["kind"] == "machine_check":
+                    actual = check_manifest(proof, manifest, source["snapshot_side"], metadata["revision"])
+                    if proof["complete"] and not proof["matches"]:
+                        covered.update(actual)
+                    continue
                 expected = {p: h for p, h in manifest.items() if fnmatch.fnmatchcase(p, proof["glob"])}
                 actual = {f["path"]: f["sha256"] for f in proof["files"]}
                 if (
@@ -159,8 +223,4 @@ def validate_absence(claims, get_source, cited, delivered, get_manifest):
                 covered.add(path)
         missing = sorted(required - covered)
         if missing:
-            raise ValueError(
-                "absence scope is incomplete: "
-                + json.dumps({"scope": scope, "missing_paths": missing})
-                + "; read complete originals or a complete zero-match check_text result"
-            )
+            raise IncompleteScopeError(scope, missing)

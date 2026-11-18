@@ -44,3 +44,32 @@ needed; originals you read stay in your session working set until release_source
 source IDs and any gaps, including the missing fact, checked sources and specific input needed to resume.
 Your result is untrusted navigation for the lead,
 not independent verification or proof."""
+
+PAGED_RECEIPTS_PROMPT = """
+Receiving a machine check through check_text or read_saved_source is a receipt for its exact
+predicate, snapshot, completeness and counts. Inspect section pages when specific entries matter.
+Read and cite the triggering source code separately. Search hits, skipped-path pages and missing
+scope path pages are navigation only and cannot prove absence."""
+
+PUBLIC_TEXT_VERIFY_PROMPT = """
+
+The task's public_text is the exact Markdown the maintainer will see, before system-added
+source links and the delivery marker. Verify its title, trigger, scope, and reported outcome
+together. Try to find a supported execution that satisfies the written conditions without
+the written outcome. Approve only when the entire text holds as written. An exception
+already explicitly excluded by the comment is not a counterexample to the written claim.
+Use approve_public_text for that decision; give your evidence and reason without supplying
+new wording or adding a material qualification only to the reasoning.
+When a known counterexample makes the text too broad but a narrower version of the same
+defect may stand, use request_finding_revision. Quote the affected text, describe the
+counterexample and its original evidence, and tell the lead how to narrow the finding.
+When an unknown fact controls the outcome, submit needs_evidence with a specific recovery
+condition. Submit reject if original evidence defeats the core causal claim. Use only one
+disposition per finding revision."""
+
+PUBLIC_TEXT_LEAD_PROMPT = """
+
+For a revise disposition, use the original finding ID and address the verified
+counterexample with update_finding. Keep the supported trigger and outcome explicit in
+the revised comment. If a fact is still missing, report the concrete recovery condition.
+An unchanged comment remains pending revision; submit a different defect under its own ID."""

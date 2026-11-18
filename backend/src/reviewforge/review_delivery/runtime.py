@@ -22,8 +22,16 @@ from langchain_core.messages import (
 )
 
 from reviewforge.review_v42.snapshot import snapshot_identity
+from reviewforge.tools.workspace import WorkspaceUnavailable
 
-from .agents import LEAD_PROMPT, RESEARCH_PROMPT, VERIFY_PROMPT
+from .agents import (
+    LEAD_PROMPT,
+    PAGED_RECEIPTS_PROMPT,
+    PUBLIC_TEXT_LEAD_PROMPT,
+    PUBLIC_TEXT_VERIFY_PROMPT,
+    RESEARCH_PROMPT,
+    VERIFY_PROMPT,
+)
 from .context import (
     READ_TOOLS,
     native_context,
@@ -33,9 +41,12 @@ from .context import (
     reading_cycle,
     resident_sources,
 )
-from .evidence import check_text
+from .evidence import IncompleteScopeError, check_text
 from .excerpts import original_ranges
-from .tools import COMMON, LEAD, RESEARCH, VERIFY
+from .receipts import PAGED_EVIDENCE, ReceiptPageError, is_receipt_source, project_receipt, read_receipt_page
+from .tools import COMMON, LEAD, PAGED_COMMON, RESEARCH, VERIFY, VERIFY_PUBLIC_TEXT
+
+VERDICT_ACTIONS = {"submit_verdict", "approve_public_text", "request_finding_revision"}
 
 
 def _json(value: Any) -> str:
@@ -72,6 +83,10 @@ class DeliveryRuntime:
         self.publisher = publisher
         self.conversation_protocols = conversation_protocols or {}
         self.changed_regions = changed_regions
+        self.paged_evidence = store.binding.model_config.get("evidence_receipt_contract") == PAGED_EVIDENCE
+
+    def _common_specs(self):
+        return PAGED_COMMON if self.paged_evidence else COMMON
 
     def _gateway_specs(self):
         return [
@@ -94,6 +109,19 @@ class DeliveryRuntime:
 
     def _append(self, session, event, key):
         self.store.append_turn(session, event, turn_id=session + ":" + key)
+
+    def _role_specs(self, role):
+        if role == "lead":
+            return LEAD
+        if role == "research":
+            return RESEARCH
+        return VERIFY_PUBLIC_TEXT if self.store.binding.exact_public_text else VERIFY
+
+    def _finding_view(self, finding):
+        if finding["state"] == "revise":
+            request = self.store.revision_request(finding["id"], finding["revision"])
+            return {**finding, "revision_request": request}
+        return finding
 
     async def run(self, task: str):
         leads = [s for s in self.store.list_sessions() if s["role"] == "lead"]
@@ -129,9 +157,13 @@ class DeliveryRuntime:
             finding = self.store.get_finding(verification["finding_id"])
             if verification["finding_revision"] == finding["revision"]:
                 latest[finding["id"]] = verification
-        unresolved = [v for v in latest.values() if v["status"] in {"open", "needs_evidence"}]
+        unresolved = [v for v in latest.values() if v["status"] in {"open", "needs_evidence", "revise"}]
         unresolved_research = [r for r in self.store.list_research() if r["status"] == "open"]
-        unresolved_findings = [f for f in self.store.list_findings() if f["state"] in {"open", "needs_evidence"}]
+        unresolved_findings = [
+            self._finding_view(f)
+            for f in self.store.list_findings()
+            if f["state"] in {"open", "needs_evidence", "revise"}
+        ]
         if unresolved or unresolved_research or unresolved_findings:
             result = {
                 **result,
@@ -161,7 +193,15 @@ class DeliveryRuntime:
         sources = []
         for source_id in retained:
             item = self.store.get_source(source_id)
-            sources.append({**item, "content": item["content"].decode("utf-8")})
+            if self.paged_evidence and is_receipt_source(item):
+                sources.append(
+                    {
+                        **{k: v for k, v in item.items() if k != "content"},
+                        "receipt": project_receipt(item, self.store),
+                    }
+                )
+            else:
+                sources.append({**item, "content": item["content"].decode("utf-8")})
         projected = {
             "progress": progress,
             "retained_sources": sources,
@@ -185,7 +225,11 @@ class DeliveryRuntime:
             selected = set(progress.get("finding_ids", []))
             findings = self.store.list_findings()
             projected["finding_index"] = [
-                {"id": f["id"], "title": f["claim"].get("title", ""), "state": f["state"]} for f in findings
+                {
+                    **{key: f[key] for key in ("id", "state", "revision_request") if key in f},
+                    "title": f["claim"].get("title", ""),
+                }
+                for f in map(self._finding_view, findings)
             ]
             projected["findings"] = [
                 {k: f[k] for k in ("id", "revision", "state", "claim")} for f in findings if f["id"] in selected
@@ -246,24 +290,34 @@ class DeliveryRuntime:
         finding = self.store.get_finding(item["finding_id"])
         if finding["revision"] != item["finding_revision"]:
             return {"status": "stale", "finding_id": finding["id"]}
-        context = _json(
-            {
-                "finding_id": finding["id"],
-                "revision": finding["revision"],
-                "claim": finding["claim"],
-                "lead_source_ids": finding["source_ids"],
-                "revision_reason": self.store.get_finding_revision(finding["id"], finding["revision"])["reason"],
-            }
-        )
-        return await self._session(item["session_id"], "verifier", context, item["id"])
+        context = {
+            "finding_id": finding["id"],
+            "revision": finding["revision"],
+            "claim": finding["claim"],
+            "lead_source_ids": finding["source_ids"],
+            "revision_reason": self.store.get_finding_revision(finding["id"], finding["revision"])["reason"],
+        }
+        if self.store.binding.exact_public_text:
+            context["public_text"] = self.store.verification_public_text(item["id"])
+        return await self._session(item["session_id"], "verifier", _json(context), item["id"])
+
+    async def _verification_result(self, item):
+        if item["status"] == "open":
+            return await self._verify(item)
+        if self.store.binding.exact_public_text:
+            return self.store.verdict_for_task(item["id"])
+        return item
 
     async def _session(self, session, role, task, task_id=None):
         protocol = self.conversation_protocols.get(role, {})
         prompts = {"lead": LEAD_PROMPT, "verifier": VERIFY_PROMPT, "research": RESEARCH_PROMPT}
+        if self.store.binding.exact_public_text:
+            prompts["lead"] += PUBLIC_TEXT_LEAD_PROMPT
+            prompts["verifier"] += PUBLIC_TEXT_VERIFY_PROMPT
         schemas = [
             *self._gateway_specs(),
-            *COMMON,
-            *(LEAD if role == "lead" else VERIFY if role == "verifier" else RESEARCH),
+            *self._common_specs(),
+            *self._role_specs(role),
         ]
         model = self.models[role].bind_tools(schemas, tool_choice="auto")
         failed = None
@@ -302,7 +356,12 @@ class DeliveryRuntime:
                 if last and response_event:
                     previous += [projected_receipt(e, retained) for e in receipts]
                 delivered = list(dict.fromkeys([*delivered, *retained]))
-                chat = [SystemMessage(content=prompts[role]), HumanMessage(content=task)]
+                receipt_fields = {}
+                if self.paged_evidence:
+                    compact, delivered = self._partition_delivery(delivered)
+                    receipt_fields["receipt_source_ids"] = compact
+                prompt = prompts[role] + (PAGED_RECEIPTS_PROMPT if self.paged_evidence else "")
+                chat = [SystemMessage(content=prompt), HumanMessage(content=task)]
                 native_fields = {}
                 if protocol.get("native_history"):
                     state, delta = native_context(working_set, last.get("context_state") if last else None)
@@ -328,6 +387,7 @@ class DeliveryRuntime:
                     "messages": messages_to_dict(chat),
                     "source_ids": delivered,
                     "note_watermarks": note_watermarks,
+                    **receipt_fields,
                     **native_fields,
                 }
                 self._append(session, last, "request:" + request_id)
@@ -350,8 +410,8 @@ class DeliveryRuntime:
                     "raw_message": messages_to_dict([raw_response]),
                 }
                 self._append(session, response_event, "response:" + request_id)
-            # A persisted successful response proves the request and the included originals were delivered.
-            self.store.record_delivery(session, last.get("source_ids", []))
+            # Credit independent evidence only once a response to the actual request is durable.
+            self.store.record_delivery(session, [*last.get("source_ids", []), *last.get("receipt_source_ids", [])])
             if last.get("note_watermarks"):
                 self.store.record_note_reads(session, last["note_watermarks"])
             response = messages_from_dict(response_event["message"])[0]
@@ -372,6 +432,11 @@ class DeliveryRuntime:
                 all_failed = True
             else:
                 outcomes = []
+                conflicting_verdicts = (
+                    self.store.binding.exact_public_text
+                    and role == "verifier"
+                    and sum(call["name"] in VERDICT_ACTIONS for call in calls) > 1
+                )
                 for index, call in enumerate(calls):
                     existing = next(
                         (
@@ -389,10 +454,17 @@ class DeliveryRuntime:
                         outcomes.append(existing)
                         continue
                     try:
+                        if conflicting_verdicts and call["name"] in VERDICT_ACTIONS:
+                            raise ValueError("choose one public-text disposition for this finding")
                         result, source_ids, finished = await self._tool(
                             role, session, task_id, call["name"], call.get("args") or {}, f"{request_id}:{index}"
                         )
                         ok = not (isinstance(result, dict) and result.get("error"))
+                    except IncompleteScopeError as exc:
+                        result = self._scope_gap(exc) if self.paged_evidence else {"error": str(exc)}
+                        source_ids, finished, ok = [], False, False
+                    except ReceiptPageError as exc:
+                        result, source_ids, finished, ok = {"error": str(exc), "error_code": exc.code}, [], False, False
                     except (ValueError, KeyError, TypeError) as exc:
                         result, source_ids, finished, ok = {"error": str(exc)}, [], False, False
                     note_watermarks = {}
@@ -437,7 +509,33 @@ class DeliveryRuntime:
             else:
                 failures, failed = 0, None
 
-    def _capture_source(self, raw):
+    def _partition_delivery(self, ids):
+        compact, full = [], []
+        for identity in ids:
+            destination = compact if is_receipt_source(self.store.get_source(identity)) else full
+            destination.append(identity)
+        return compact, full
+
+    def _scope_gap(self, exc):
+        side = exc.scope["side"]
+        payload = {
+            "scope": exc.scope,
+            "missing_paths": exc.missing_paths,
+            "snapshot_digest": self.store.binding.source_environment[side],
+        }
+        source = self.store.put_source(
+            "navigation",
+            side,
+            _json(payload).encode("utf-8"),
+            {"revision": getattr(self.store.binding, side + "_sha"), "metadata": {"receipt_type": "scope_gap"}},
+        )
+        return {
+            **project_receipt(source, self.store),
+            "error": "absence scope is incomplete; read complete originals or a complete zero-match check_text result",
+            "error_code": "incomplete_absence_scope",
+        }
+
+    def _capture_source(self, raw, *, receipt_type=None):
         metadata = {k: v for k, v in raw.items() if k not in {"content", "kind", "side"}}
         side = raw["side"]
         if side in {"head", "base"} and raw.get("revision") != getattr(self.store.binding, side + "_sha"):
@@ -448,14 +546,19 @@ class DeliveryRuntime:
             and raw.get("metadata", {}).get("status") == "available"
         )
         provenance = {"kind": raw["kind"], **metadata}
+        if receipt_type == "search_navigation":
+            provenance["metadata"] = {**provenance["metadata"], "receipt_type": receipt_type}
         if side == "external" and original:
             external = self.store.binding.source_environment.get("external", {})
             if raw.get("path") not in external:
                 raise ValueError("external original is not in frozen binding")
             provenance["provenance"] = external[raw["path"]]
-        source = self.store.put_source(
-            "original" if original else "navigation", side, raw["content"].encode("utf-8"), provenance
-        )
+        source_kind = "original" if original else "navigation"
+        if receipt_type == "machine_check":
+            source_kind = "machine_check"
+        source = self.store.put_source(source_kind, side, raw["content"].encode("utf-8"), provenance)
+        if receipt_type:
+            return project_receipt(source, self.store), source
         result = {"source_id": source["id"], **raw}
         if raw.get("metadata", {}).get("status") == "unavailable":
             result["error"] = raw.get("metadata", {}).get("reason", "source unavailable")
@@ -506,8 +609,8 @@ class DeliveryRuntime:
     async def _tool(self, role, session, task_id, name, args, invocation):
         permitted = [
             *self._gateway_specs(),
-            *COMMON,
-            *(LEAD if role == "lead" else VERIFY if role == "verifier" else RESEARCH),
+            *self._common_specs(),
+            *self._role_specs(role),
         ]
         schema = next((item["function"]["parameters"] for item in permitted if item["function"]["name"] == name), None)
         if schema is None:
@@ -515,12 +618,34 @@ class DeliveryRuntime:
         errors = sorted(Draft202012Validator(schema).iter_errors(args), key=lambda error: str(list(error.path)))
         if errors:
             raise ValueError("invalid tool arguments: " + errors[0].message)
+        if name == "read_receipt_page":
+            return read_receipt_page(self.store, **args), [], False
         if name == "check_text":
-            result, source = self._capture_source(await check_text(self.gateway, args))
+            try:
+                raw = await check_text(self.gateway, args)
+            except WorkspaceUnavailable as exc:
+                if self.paged_evidence:
+                    raise ReceiptPageError("receipt_snapshot_mismatch", str(exc)) from exc
+                raise
+            receipt_type = None
+            if self.paged_evidence:
+                side = raw["side"]
+                workspace = self.gateway.workspace if side == "head" else self.gateway.base_workspace
+                try:
+                    self.store.register_snapshot(side, workspace._review_v42_body_manifest)
+                except ValueError as exc:
+                    raise ReceiptPageError("receipt_snapshot_mismatch", str(exc)) from exc
+                receipt_type = "machine_check"
+            result, source = self._capture_source(raw, receipt_type=receipt_type)
             return result, [source["id"]], False
         if name in {x["function"]["name"] for x in self.gateway.tool_specs}:
             raw = await self.gateway(name, args)
-            result, source = self._capture_source(raw)
+            receipt_type = (
+                "search_navigation"
+                if self.paged_evidence and name in {"search_code", "find_references"} and raw["kind"] == "search"
+                else None
+            )
+            result, source = self._capture_source(raw, receipt_type=receipt_type)
             identities = [source["id"]]
             if name == "read_diff" and self.changed_regions is not None:
                 originals, companions, gaps = await self._diff_originals(session, args["path"])
@@ -554,9 +679,11 @@ class DeliveryRuntime:
                 False,
             )
         if role == "lead" and name == "list_findings":
-            return {"findings": self.store.list_findings()}, [], False
+            return {"findings": [self._finding_view(item) for item in self.store.list_findings()]}, [], False
         if name == "read_saved_source":
             source = self.store.get_source(args["source_id"])
+            if self.paged_evidence and is_receipt_source(source):
+                return project_receipt(source, self.store), [source["id"]], False
             return {**source, "content": source["content"].decode("utf-8")}, [args["source_id"]], False
         if name == "read_notes":
             return {"notes": self.store.list_notes(args.get("task_id"))}, [], False
@@ -593,7 +720,7 @@ class DeliveryRuntime:
                 verification = self.store.create_verification(finding["id"], verifier_session["id"])
             else:
                 verification = existing[-1]
-            result = await self._verify(verification) if verification["status"] == "open" else verification
+            result = await self._verification_result(verification)
             return {"finding_id": finding["id"], "revision": finding["revision"], "verification": result}, [], False
         if role == "lead" and name == "challenge_finding":
             if not args["source_ids"] or not set(args["source_ids"]).issubset(self.store.delivered_sources(session)):
@@ -604,7 +731,7 @@ class DeliveryRuntime:
             finding = self.store.challenge_finding(args["finding_id"], args["reason"], all_sources, challenge_id=ident)
             verifier_session = self.store.create_session("verifier", session_id=ident + "_session")
             verification = self.store.create_verification(finding["id"], verifier_session["id"])
-            result = await self._verify(verification) if verification["status"] == "open" else verification
+            result = await self._verification_result(verification)
             return {"finding_id": finding["id"], "revision": finding["revision"], "verification": result}, [], False
         if role == "lead" and name == "retry_verification":
             finding = self.store.get_finding(args["finding_id"])
@@ -617,7 +744,7 @@ class DeliveryRuntime:
                     raise ValueError("only a finding with missing evidence can be retried")
                 verifier_session = self.store.create_session("verifier", session_id=ident)
                 verification = self.store.create_verification(finding["id"], verifier_session["id"])
-            result = await self._verify(verification) if verification["status"] == "open" else verification
+            result = await self._verification_result(verification)
             return result, [], False
         if role == "lead" and name == "delegate_research":
             if not args["question"].strip():
@@ -641,22 +768,33 @@ class DeliveryRuntime:
                 raise ValueError("research source not delivered to this session")
             self.store.complete_research(task_id, args)
             return args, [], True
-        if role == "verifier" and name == "submit_verdict":
+        if role == "verifier" and name in VERDICT_ACTIONS:
             for side in {claim["scope"]["side"] for claim in args["absence_claims"]}:
                 workspace = self.gateway.workspace if side == "head" else self.gateway.base_workspace
                 if workspace is None:
                     raise ValueError("complete pinned scope workspace is unavailable")
                 await snapshot_identity(workspace)
                 self.store.register_snapshot(side, workspace._review_v42_body_manifest)
+            verdict = args.get("verdict")
+            approved_text = None
+            revision_request = None
+            if name == "approve_public_text":
+                verdict = "accept"
+                approved_text = self.store.verification_public_text(task_id)
+            elif name == "request_finding_revision":
+                verdict = "revise"
+                revision_request = {key: args[key] for key in ("affected_text", "counterexample", "revision_direction")}
             result = self.store.record_verdict(
                 task_id,
-                args["verdict"],
+                verdict,
                 args["source_ids"],
                 missing_fact=args.get("missing_fact"),
                 attempted=args.get("attempted"),
                 recovery_condition=args.get("recovery_condition"),
                 reason=args.get("reason"),
                 absence_claims=args["absence_claims"],
+                approved_text=approved_text,
+                revision_request=revision_request,
             )
             if self.publisher:
                 await self.publisher()

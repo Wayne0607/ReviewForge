@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from .contracts import Binding
+from .contracts import CORRECTION_VERDICTS, Binding, render_public_text
 from .evidence import manifest_digest, validate_absence
 
 
@@ -123,6 +123,11 @@ class DeliveryStore:
                     reason TEXT);
                 CREATE TABLE IF NOT EXISTS verdict_absence (verdict_id TEXT PRIMARY KEY REFERENCES verdicts(id),
                     premises TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS verification_public_text (
+                    task_id TEXT PRIMARY KEY REFERENCES verifications(id), text TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS verdict_public_text (
+                    verdict_id TEXT PRIMARY KEY REFERENCES verdicts(id), approved_text TEXT, revision_request TEXT,
+                    CHECK((approved_text IS NULL) != (revision_request IS NULL)));
                 CREATE TABLE IF NOT EXISTS snapshot_manifests (side TEXT PRIMARY KEY, files TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS delivery_cooldowns (finding_id TEXT PRIMARY KEY REFERENCES findings(id),
                 retry_not_before REAL NOT NULL);
@@ -201,7 +206,10 @@ class DeliveryStore:
             or not isinstance(value.get("model_config"), (dict, str))
         ):
             raise ValueError("existing delivery database binding is invalid")
-        return cls(database_path, Binding(**value), _must_exist=True)
+        binding = Binding(**value)
+        if binding.exact_public_text and not {"verification_public_text", "verdict_public_text"}.issubset(tables):
+            raise ValueError("existing delivery public-text schema is incomplete")
+        return cls(database_path, binding, _must_exist=True)
 
     def close(self) -> None:
         self.db.close()
@@ -273,7 +281,15 @@ class DeliveryStore:
         ]
 
     def _validate_provenance(self, kind: str, snapshot_side: str, metadata: dict[str, Any]) -> None:
-        if kind != "original":
+        if kind == "machine_check":
+            if (
+                snapshot_side not in {"base", "head"}
+                or metadata.get("kind") != "test"
+                or metadata.get("metadata", {}).get("check_type") != "closed-text-1"
+                or metadata.get("path") != ""
+            ):
+                raise ValueError("invalid machine check provenance")
+        elif kind != "original":
             return
         raw_metadata = metadata.get("metadata")
         levels = [metadata, raw_metadata] if isinstance(raw_metadata, dict) else [metadata]
@@ -304,7 +320,7 @@ class DeliveryStore:
     def put_source(
         self, kind: str, snapshot_side: str, content: bytes, metadata: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        if kind not in {"original", "navigation"} or snapshot_side not in {"base", "head", "external"}:
+        if kind not in {"original", "navigation", "machine_check"} or snapshot_side not in {"base", "head", "external"}:
             raise ValueError("invalid source kind or snapshot side")
         if not isinstance(content, bytes):
             raise ValueError("source content must be bytes")
@@ -458,7 +474,7 @@ class DeliveryStore:
     def _sources(self, source_ids: list[str] | tuple[str, ...]) -> list[str]:
         ids = list(dict.fromkeys(source_ids))
         for source_id in ids:
-            if self.get_source(source_id)["kind"] != "original":
+            if self.get_source(source_id)["kind"] not in {"original", "machine_check"}:
                 raise ValueError("evidence must be original")
         return ids
 
@@ -466,6 +482,8 @@ class DeliveryStore:
         self, claim: dict[str, Any], source_ids: list[str], session_id: str, duplicate_of: str | None = None
     ) -> dict[str, Any]:
         _nonempty(claim, "claim")
+        if self.binding.exact_public_text:
+            render_public_text(claim)
         with self._tx():
             self.get_session(session_id)
             ids = self._sources(source_ids)
@@ -502,6 +520,16 @@ class DeliveryStore:
     def list_findings(self) -> list[dict[str, Any]]:
         return self._list("findings")
 
+    def revision_request(self, finding_id: str, revision: int) -> dict[str, Any]:
+        row = self.db.execute(
+            "SELECT id FROM verdicts WHERE finding_id=? AND finding_revision=? AND verdict='revise'",
+            (finding_id, revision),
+        ).fetchone()
+        if row is None:
+            raise ValueError("finding revision request is unavailable")
+        verdict = self.get_verdict(row[0])
+        return {**verdict["revision_request"], "source_ids": verdict["source_ids"]}
+
     def update_finding(
         self, finding_id: str, claim: dict[str, Any], source_ids: list[str], same_defect_reason: str | None = None
     ) -> dict[str, Any]:
@@ -512,7 +540,10 @@ class DeliveryStore:
             if old_outbox and old_outbox["status"] == "uncertain":
                 raise ValueError("reconcile uncertain delivery before changing finding")
             ids = self._sources(source_ids)
-            if finding["claim"] == claim:
+            same_claim = finding["claim"] == claim
+            if self.binding.exact_public_text:
+                same_claim = render_public_text(finding["claim"]).strip() == render_public_text(claim).strip()
+            if same_claim:
                 return finding
             _nonempty(same_defect_reason, "same_defect_reason")
             rev = finding["revision"] + 1
@@ -540,6 +571,8 @@ class DeliveryStore:
                         raise ValueError("challenge id already used")
                     return json.loads(prior["result"])
             finding = self.get_finding(finding_id)
+            if finding["state"] == "revise":
+                raise ValueError("revise the current public text before verifying this finding again")
             old_outbox = self.get_outbox(finding_id)
             if old_outbox and old_outbox["status"] == "uncertain":
                 raise ValueError("reconcile uncertain delivery before changing finding")
@@ -565,11 +598,18 @@ class DeliveryStore:
                 raise ValueError("verification requires independent verifier session")
             decided = self.db.execute(
                 "SELECT id FROM verifications WHERE finding_id=? AND finding_revision=? "
-                "AND status IN ('accept','reject') ORDER BY rowid LIMIT 1",
+                "AND status IN ('accept','reject','revise') ORDER BY rowid LIMIT 1",
                 (finding_id, finding["revision"]),
             ).fetchone()
             if decided:
                 return self.get_verification(decided[0])
+            if self.binding.exact_public_text:
+                open_task = self.db.execute(
+                    "SELECT id FROM verifications WHERE finding_id=? AND finding_revision=? AND status='open'",
+                    (finding_id, finding["revision"]),
+                ).fetchone()
+                if open_task:
+                    return self.get_verification(open_task[0])
             row = self.db.execute(
                 "SELECT id FROM verifications WHERE finding_id=? AND finding_revision=? "
                 "AND session_id=? AND status!='needs_evidence' ORDER BY rowid DESC LIMIT 1",
@@ -582,7 +622,16 @@ class DeliveryStore:
                 "INSERT INTO verifications VALUES (?,?,?,?,'open')",
                 (task_id, finding_id, finding["revision"], session_id),
             )
+            if self.binding.exact_public_text:
+                text = render_public_text(finding["claim"])
+                self.db.execute("INSERT INTO verification_public_text VALUES (?,?)", (task_id, text))
         return self.get_verification(task_id)
+
+    def verification_public_text(self, task_id: str) -> str:
+        row = self.db.execute("SELECT text FROM verification_public_text WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise ValueError("verification has no frozen public text")
+        return row[0]
 
     def get_verification(self, task_id: str) -> dict[str, Any]:
         return self._get("verifications", task_id)
@@ -597,10 +646,26 @@ class DeliveryStore:
             row = self.db.execute("SELECT premises FROM verdict_absence WHERE verdict_id=?", (verdict_id,)).fetchone()
             if row:
                 verdict["absence_claims"] = json.loads(row[0])
+        if self.binding.exact_public_text and verdict["verdict"] in {"accept", "revise"}:
+            row = self.db.execute(
+                "SELECT approved_text,revision_request FROM verdict_public_text WHERE verdict_id=?", (verdict_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("verdict has no frozen public-text disposition")
+            if row["approved_text"] is not None:
+                verdict["approved_text"] = row["approved_text"]
+            if row["revision_request"] is not None:
+                verdict["revision_request"] = json.loads(row["revision_request"])
         return verdict
 
     def list_verdicts(self) -> list[dict[str, Any]]:
         return [self.get_verdict(item["id"]) for item in self._list("verdicts")]
+
+    def verdict_for_task(self, task_id: str) -> dict[str, Any]:
+        row = self.db.execute("SELECT id FROM verdicts WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise ValueError("verification verdict is unavailable")
+        return self.get_verdict(row[0])
 
     def register_snapshot(self, side, files):
         """Persist controller-supplied membership only when it matches the frozen binding."""
@@ -633,13 +698,46 @@ class DeliveryStore:
         recovery_condition: str | None = None,
         reason: str | None = None,
         absence_claims: list[dict[str, Any]] | None = None,
+        *,
+        approved_text: str | None = None,
+        revision_request: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        if verdict not in {"accept", "reject", "needs_evidence"}:
+        exact = self.binding.exact_public_text
+        if verdict not in {"accept", "reject", "needs_evidence"} and (verdict != "revise" or not exact):
             raise ValueError("invalid verdict")
         if verdict in {"accept", "reject"} and not reason:
             raise ValueError("verdict requires reason")
         if verdict == "needs_evidence" and not (missing_fact and attempted and recovery_condition):
             raise ValueError("needs_evidence requires missing_fact, attempted and recovery_condition")
+        if (approved_text is not None and (verdict != "accept" or not exact)) or (
+            revision_request is not None and verdict != "revise"
+        ):
+            raise ValueError("text approval and revision request are distinct dispositions")
+        if exact:
+            if approved_payload is not None:
+                raise ValueError("public-text approval cannot submit replacement payload")
+            if verdict == "needs_evidence" and (
+                not isinstance(attempted, list)
+                or any(
+                    not isinstance(value, str) or not value.strip()
+                    for value in [missing_fact, recovery_condition, *attempted]
+                )
+            ):
+                raise ValueError("needs_evidence requires a concrete fact, attempted sources and recovery condition")
+            if verdict == "accept" and any(
+                value is not None for value in (missing_fact, attempted, recovery_condition)
+            ):
+                raise ValueError("public-text approval cannot submit a missing-evidence disposition")
+            if verdict == "revise":
+                if (
+                    not isinstance(revision_request, dict)
+                    or set(revision_request) != {"counterexample", "affected_text", "revision_direction"}
+                    or any(not isinstance(value, str) or not value.strip() for value in revision_request.values())
+                ):
+                    raise ValueError("revise requires a counterexample, affected text and revision direction")
+                if any(value is not None for value in (missing_fact, attempted, recovery_condition, reason)):
+                    raise ValueError("revision requests cannot include a second disposition")
+                reason = revision_request["counterexample"]
         with self._tx():
             task = self.get_verification(task_id)
             finding = self.get_finding(task["finding_id"])
@@ -649,12 +747,36 @@ class DeliveryStore:
             delivered = set(self.delivered_sources(task["session_id"]))
             if not set(ids).issubset(delivered):
                 raise ValueError("source not delivered to verifier")
+            if exact:
+                text = self.verification_public_text(task_id)
+                if text != render_public_text(finding["claim"]):
+                    raise ValueError("verification public text differs from the current finding")
+                if verdict == "accept" and approved_text != text:
+                    raise ValueError("accept requires approval of the exact frozen public text")
+                if verdict == "revise":
+                    if not ids or revision_request["affected_text"] not in text:
+                        raise ValueError("revise requires delivered evidence and an exact excerpt of the public text")
             if verdict == "accept" and not ids:
                 raise ValueError("accept requires delivered original evidence")
-            if verdict == "accept" and all(
-                self.get_source(sid)["metadata"].get("metadata", {}).get("check_type") == "closed-text-1" for sid in ids
-            ):
-                raise ValueError("accept also requires original triggering code; a check artifact has no code location")
+            if verdict == "accept":
+                sources = [self.get_source(sid) for sid in ids]
+                if any(source["kind"] == "machine_check" for source in sources):
+                    has_triggering_source = any(
+                        source["kind"] == "original"
+                        and source["snapshot_side"] in {"head", "base"}
+                        and source["metadata"].get("kind") == "source"
+                        and source["metadata"].get("path")
+                        for source in sources
+                    )
+                else:
+                    has_triggering_source = any(
+                        source["metadata"].get("metadata", {}).get("check_type") != "closed-text-1"
+                        for source in sources
+                    )
+                if not has_triggering_source:
+                    raise ValueError(
+                        "accept also requires original triggering code; a check artifact has no code location"
+                    )
             premises = absence_claims if absence_claims is not None else []
             validate_absence(premises, self.get_source, set(ids), delivered, self.snapshot_manifest)
             if approved_payload is not None and approved_payload != finding["claim"]:
@@ -671,7 +793,8 @@ class DeliveryStore:
                 reason,
             )
             if previous:
-                prior_premises = self.get_verdict(previous["id"]).get("absence_claims", [])
+                prior = self.get_verdict(previous["id"])
+                prior_premises = prior.get("absence_claims", [])
                 if prior_premises != premises:
                     raise ValueError("verification already decided with different absence premises")
                 if (
@@ -690,9 +813,14 @@ class DeliveryStore:
                     != fields
                 ):
                     raise ValueError("verification already decided")
+                if exact:
+                    if prior.get("approved_text") != approved_text or prior.get("revision_request") != revision_request:
+                        raise ValueError("verification already decided with a different public-text disposition")
+                    return prior
                 return self._decode(previous)
             decisive = self.db.execute(
-                "SELECT id FROM verdicts WHERE finding_id=? AND finding_revision=? AND verdict IN ('accept','reject')",
+                "SELECT id FROM verdicts WHERE finding_id=? AND finding_revision=? "
+                "AND verdict IN ('accept','reject','revise')",
                 (finding["id"], finding["revision"]),
             ).fetchone()
             if decisive:
@@ -706,6 +834,11 @@ class DeliveryStore:
                 (verdict_id, task_id, finding["id"], finding["revision"], *fields),
             )
             self.db.execute("INSERT INTO verdict_absence VALUES (?,?)", (verdict_id, _json(premises)))
+            if exact and verdict in {"accept", "revise"}:
+                revision_json = _json(revision_request) if revision_request is not None else None
+                self.db.execute(
+                    "INSERT INTO verdict_public_text VALUES (?,?,?)", (verdict_id, approved_text, revision_json)
+                )
             self.db.execute("UPDATE verifications SET status=? WHERE id=?", (verdict, task_id))
             self.db.execute("UPDATE findings SET state=? WHERE id=?", (verdict, finding["id"]))
             if verdict == "accept":
@@ -729,7 +862,7 @@ class DeliveryStore:
                     )
                 elif old:
                     self.db.execute("DELETE FROM outbox WHERE finding_id=?", (finding["id"],))
-            elif verdict == "needs_evidence" and old:
+            elif verdict in {"needs_evidence", "revise"} and old:
                 if old["remote_id"] and old["last_delivered_body"]:
                     self.db.execute(
                         "UPDATE outbox SET finding_revision=?,verdict_id=?,approved_payload=?,body=NULL,"
@@ -757,28 +890,38 @@ class DeliveryStore:
             )
         ]
 
-    def _current_outbox(self, finding_id: str, finding_revision: int) -> dict[str, Any]:
+    def _current_outbox(self, finding_id: str, finding_revision: int, verdict_id: str | None) -> dict[str, Any]:
         item = self.get_outbox(finding_id)
         finding = self.get_finding(finding_id)
-        if (
-            item is None
-            or item["finding_revision"] != finding_revision
-            or finding["revision"] != finding_revision
-            or not (
-                finding["state"] == "accept" or (finding["state"] in {"reject", "needs_evidence"} and item["remote_id"])
-            )
-        ):
+        if item is None or item["finding_revision"] != finding_revision:
             raise ValueError("stale or absent accepted outbox")
-        return item
+        if verdict_id is not None and item["verdict_id"] != verdict_id:
+            raise ValueError("outbox verdict changed")
+        if finding["revision"] == finding_revision and (
+            finding["state"] == "accept" or (finding["state"] in CORRECTION_VERDICTS and item["remote_id"])
+        ):
+            return item
+        # An authoritative notice about an earlier public comment can still be
+        # sent while the revised draft is under verification.
+        if (
+            self.binding.exact_public_text
+            and finding["revision"] > finding_revision
+            and item["remote_id"]
+            and self.get_verdict(item["verdict_id"])["verdict"] in CORRECTION_VERDICTS
+        ):
+            return item
+        raise ValueError("stale or absent accepted outbox")
 
-    def freeze_outbox(self, finding_id: str, finding_revision: int, body: str) -> dict[str, Any]:
+    def freeze_outbox(
+        self, finding_id: str, finding_revision: int, body: str, *, verdict_id: str | None = None
+    ) -> dict[str, Any]:
         _nonempty(body, "body")
         with self._tx():
-            item = self._current_outbox(finding_id, finding_revision)
+            item = self._current_outbox(finding_id, finding_revision, verdict_id)
             if item["body"] is not None and item["body"] != body:
                 raise ValueError("body already frozen")
             self.db.execute("UPDATE outbox SET body=? WHERE finding_id=?", (body, finding_id))
-        return self.get_outbox(finding_id)  # type: ignore[return-value]
+            return {**item, "body": body}
 
     def transition_outbox(
         self,
@@ -788,6 +931,8 @@ class DeliveryStore:
         status: str,
         remote_id: int | None = None,
         retry_not_before: float | None = None,
+        *,
+        verdict_id: str | None = None,
     ) -> dict[str, Any]:
         if status not in {"intended", "delivered", "uncertain", "head_changed"}:
             raise ValueError("invalid outbox status")
@@ -803,7 +948,7 @@ class DeliveryStore:
         ):
             raise ValueError("invalid retry cooldown")
         with self._tx():
-            item = self._current_outbox(finding_id, finding_revision)
+            item = self._current_outbox(finding_id, finding_revision, verdict_id)
             if item["status"] != expected_status:
                 raise ValueError("outbox status changed")
             if expected_status == "intended" and status == "uncertain":
@@ -829,4 +974,4 @@ class DeliveryStore:
                 "THEN body ELSE last_delivered_body END WHERE finding_id=?",
                 (status, remote_id, status, status, remote_id, remote_id, finding_id),
             )
-        return self.get_outbox(finding_id)  # type: ignore[return-value]
+            return self.get_outbox(finding_id)  # type: ignore[return-value]

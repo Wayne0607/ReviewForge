@@ -356,7 +356,10 @@ async def test_same_process_duplicate_does_not_enter_source_or_model_work(tmp_pa
         await github.close()
 
 
-async def test_entry_recovers_existing_withdrawal_after_pr_closed_and_head_changed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("historical_schema", [False, True])
+async def test_entry_recovers_existing_withdrawal_after_pr_closed_and_head_changed(
+    tmp_path, monkeypatch, historical_schema
+):
     lead, verifier = NativeModel(lead_script()), NativeModel(verifier_script)
     obj, remote, github = product(tmp_path, monkeypatch, lead, verifier)
     try:
@@ -371,6 +374,8 @@ async def test_entry_recovers_existing_withdrawal_after_pr_closed_and_head_chang
             task = store.create_verification(finding["id"], session["id"])
             store.record_delivery(session["id"], sources)
             store.record_verdict(task["id"], "reject", sources, reason="新增反证已推翻原始主张")
+            if historical_schema:
+                store.db.execute("DROP TABLE recovery_evidence")
         finally:
             store.close()
         lead._forbidden = verifier._forbidden = True

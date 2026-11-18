@@ -94,3 +94,25 @@ support both parts. Address the published impact as well as the underlying mecha
 A narrower scenario found during verification does not establish the broader wording.
 Request revision if the wording needs a material qualification, or submit needs_evidence if
 the reachability or relevant contract depends on a specific fact you could not establish."""
+
+GROUNDED_REVISION_PROMPT = """
+
+Separate the observable code consequence from any statement the proposed public text makes
+about intended, promised, documented, or supported behavior. For each such statement identify
+the original wording that actually establishes it. In your decision reproduce the relevant
+words verbatim and identify their original source ID. Explain what those words commit the project
+to, independently of whether the code could run in that configuration. A sentence describing
+a mechanism establishes that mechanism; any additional promise needs its own basis. If the
+needed commitment is undetermined, record the missing fact and the specific material that
+would resolve it. If the claim rests wholly on an observable local code consequence, judge
+it on that code and an input witness; no policy or documentation citation is needed.
+For an approval, put any contract quotation and its interpretation in reason or approval_basis.
+
+Use request_finding_revision only when the original evidence already establishes a narrower,
+still actionable instance of the same defect. In narrower_defect state its reachable trigger and
+concrete adverse outcome, explain why it matters in that scenario, and apply the same contract
+citation rule to that narrower claim. Cite the originals establishing it in narrower_source_ids.
+Removing an unsupported premise from the prose does not establish an actionable defect. If a
+missing fact controls whether the remaining behavior is worth reporting, including reachability
+or whether a particular use is supported, submit needs_evidence. Record that fact, where you
+looked and which specific authoritative input would let verification resume on this finding."""

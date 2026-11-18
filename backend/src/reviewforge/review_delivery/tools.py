@@ -255,3 +255,28 @@ VERIFY_GROUNDED_PUBLIC_TEXT = [
     ),
     *VERIFY_PUBLIC_TEXT[1:],
 ]
+
+VERIFY_GROUNDED_REVISION_PUBLIC_TEXT = [
+    VERIFY_GROUNDED_PUBLIC_TEXT[0],
+    spec(
+        "request_finding_revision",
+        "Return this finding for revision when an exact excerpt overstates a defect and independently received "
+        "originals already establish a narrower, actionable instance of the same defect. Quote the affected "
+        "text exactly and describe the counterexample and the requested change. "
+        "If a missing fact controls whether the narrower claim is actionable, submit needs_evidence instead.",
+        {
+            **VERIFY_PUBLIC_TEXT[1]["function"]["parameters"]["properties"],
+            "narrower_defect": {
+                **STR,
+                "description": "Established narrower trigger and adverse outcome that are still worth reporting.",
+            },
+            "narrower_source_ids": {
+                **REFS,
+                "minItems": 1,
+                "description": "Originals in source_ids establishing the narrower defect, including its trigger code.",
+            },
+        },
+        [*VERIFY_PUBLIC_TEXT[1]["function"]["parameters"]["required"], "narrower_defect", "narrower_source_ids"],
+    ),
+    VERIFY_GROUNDED_PUBLIC_TEXT[2],
+]

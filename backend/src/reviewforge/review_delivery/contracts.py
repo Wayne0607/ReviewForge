@@ -5,9 +5,12 @@ from typing import Any
 
 PUBLIC_TEXT_CONTRACT = "public-text-1"
 GROUNDED_PUBLIC_TEXT_CONTRACT = "public-text-2"
-PUBLIC_TEXT_CONTRACTS = frozenset({PUBLIC_TEXT_CONTRACT, GROUNDED_PUBLIC_TEXT_CONTRACT})
+GROUNDED_REVISION_PUBLIC_TEXT_CONTRACT = "public-text-3"
+GROUNDED_PUBLIC_TEXT_CONTRACTS = frozenset({GROUNDED_PUBLIC_TEXT_CONTRACT, GROUNDED_REVISION_PUBLIC_TEXT_CONTRACT})
+PUBLIC_TEXT_CONTRACTS = GROUNDED_PUBLIC_TEXT_CONTRACTS | {PUBLIC_TEXT_CONTRACT}
 PUBLIC_TEXT_ENV = "REVIEWFORGE_DELIVERY_VERDICT_TEXT"
 CORRECTION_VERDICTS = frozenset({"reject", "needs_evidence", "revise"})
+REVISION_REQUEST_FIELDS = ("affected_text", "counterexample", "revision_direction")
 
 
 def render_public_text(claim: dict[str, Any]) -> str:
@@ -50,4 +53,14 @@ class Binding:
 
     @property
     def grounded_public_text(self) -> bool:
-        return self.verdict_text_contract == GROUNDED_PUBLIC_TEXT_CONTRACT
+        return self.verdict_text_contract in GROUNDED_PUBLIC_TEXT_CONTRACTS
+
+    @property
+    def grounded_revision(self) -> bool:
+        return self.verdict_text_contract == GROUNDED_REVISION_PUBLIC_TEXT_CONTRACT
+
+    @property
+    def revision_request_fields(self) -> tuple[str, ...]:
+        if self.grounded_revision:
+            return (*REVISION_REQUEST_FIELDS, "narrower_defect", "narrower_source_ids")
+        return REVISION_REQUEST_FIELDS

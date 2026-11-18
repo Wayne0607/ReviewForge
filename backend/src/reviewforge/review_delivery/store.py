@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from .contracts import CORRECTION_VERDICTS, Binding, render_public_text
+from .contracts import CORRECTION_VERDICTS, REVISION_REQUEST_FIELDS, Binding, render_public_text
 from .evidence import manifest_digest, validate_absence
 
 
@@ -28,6 +28,20 @@ def _nonempty(value: Any, name: str) -> None:
         raise ValueError(f"{name} is required")
 
 
+def _is_original_material(source: dict[str, Any]) -> bool:
+    return source["kind"] == "original" and source["metadata"].get("metadata", {}).get("check_type") != "closed-text-1"
+
+
+def _is_pinned_original(source: dict[str, Any]) -> bool:
+    metadata = source["metadata"]
+    return (
+        source["snapshot_side"] in {"head", "base"}
+        and bool(metadata.get("path"))
+        and metadata.get("kind") in {None, "source"}
+        and _is_original_material(source)
+    )
+
+
 def _validate_approval_basis(basis: Any, sources: dict[str, Any]) -> None:
     explanations = ("reachable_trigger", "limiting_case", "compatibility")
     citations = ("trigger_source_ids", "limiting_source_ids")
@@ -42,14 +56,7 @@ def _validate_approval_basis(basis: Any, sources: dict[str, Any]) -> None:
             raise ValueError(f"approval_basis.{key} requires source IDs")
         if not set(refs).issubset(sources):
             raise ValueError(f"approval_basis.{key} must cite evidence in this verdict's source_ids")
-    if not any(
-        source["kind"] == "original"
-        and source["snapshot_side"] in {"head", "base"}
-        and source["metadata"].get("path")
-        and source["metadata"].get("kind") in {None, "source"}
-        and source["metadata"].get("metadata", {}).get("check_type") != "closed-text-1"
-        for source in (sources[ref] for ref in basis["trigger_source_ids"])
-    ):
+    if not any(_is_pinned_original(sources[ref]) for ref in basis["trigger_source_ids"]):
         raise ValueError("approval_basis.trigger_source_ids must include pinned original triggering code")
 
 
@@ -155,6 +162,11 @@ class DeliveryStore:
                     CHECK((approved_text IS NULL) != (revision_request IS NULL)));
                 CREATE TABLE IF NOT EXISTS verdict_approval_basis (
                     verdict_id TEXT PRIMARY KEY REFERENCES verdicts(id), basis TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS recovery_evidence (
+                    gap_verdict_id TEXT PRIMARY KEY REFERENCES verdicts(id),
+                    verification_id TEXT NOT NULL UNIQUE REFERENCES verifications(id),
+                    source_id TEXT NOT NULL UNIQUE REFERENCES sources(id) DEFERRABLE INITIALLY DEFERRED,
+                    provenance TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS snapshot_manifests (side TEXT PRIMARY KEY, files TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS delivery_cooldowns (finding_id TEXT PRIMARY KEY REFERENCES findings(id),
                 retry_not_before REAL NOT NULL);
@@ -309,7 +321,7 @@ class DeliveryStore:
             for row in self.db.execute("SELECT * FROM turns WHERE session_id=? ORDER BY seq", (session_id,))
         ]
 
-    def _validate_provenance(self, kind: str, snapshot_side: str, metadata: dict[str, Any]) -> None:
+    def _validate_provenance(self, kind: str, snapshot_side: str, metadata: dict[str, Any], source_id: str) -> None:
         if kind == "machine_check":
             if (
                 snapshot_side not in {"base", "head"}
@@ -336,10 +348,18 @@ class DeliveryStore:
             external = environment.get("external", {}) if isinstance(environment, dict) else {}
             snapshot_id = metadata.get("path")
             provenance = metadata.get("provenance")
+            expected = external.get(snapshot_id)
+            if isinstance(snapshot_id, str) and snapshot_id.startswith("recovery:"):
+                row = self.db.execute(
+                    "SELECT provenance FROM recovery_evidence WHERE gap_verdict_id=? AND source_id=?",
+                    (snapshot_id.removeprefix("recovery:"), source_id),
+                ).fetchone()
+                expected = json.loads(row[0]) if row else None
+                if metadata.get("revision") != (expected or {}).get("revision"):
+                    raise ValueError("recovery source revision does not match its registered version")
             if (
                 not snapshot_id
-                or snapshot_id not in external
-                or external[snapshot_id] != provenance
+                or expected != provenance
                 or not isinstance(provenance, dict)
                 or not all(provenance.get(k) for k in ("source_url", "revision", "sha256", "captured_at"))
                 or provenance.get("historical_head_time") is not False
@@ -353,24 +373,30 @@ class DeliveryStore:
             raise ValueError("invalid source kind or snapshot side")
         if not isinstance(content, bytes):
             raise ValueError("source content must be bytes")
-        self._validate_provenance(kind, snapshot_side, metadata or {})
         digest = hashlib.sha256(content).hexdigest()
-        if kind == "original" and snapshot_side == "external" and metadata["provenance"]["sha256"] != digest:
-            raise ValueError("external content does not match frozen snapshot")
-        encoded = _json(metadata or {})
-        # Content and provenance both participate: identical base/head bytes are distinct sources.
-        identity = _json([self.binding.run_id, kind, snapshot_side, digest, json.loads(encoded)])
-        source_id = "SRC-" + hashlib.sha256(identity.encode()).hexdigest()[:24]
+        metadata = metadata or {}
+        source_id = self._source_identity(kind, snapshot_side, digest, metadata)
         with self._tx():
-            self.db.execute(
-                "INSERT OR IGNORE INTO sources VALUES (?,?,?,?,?,?)",
-                (source_id, kind, snapshot_side, content, digest, encoded),
-            )
+            self._save_source(source_id, kind, snapshot_side, content, digest, metadata)
         return self.get_source(source_id)
+
+    def _source_identity(self, kind, side, digest, metadata):
+        # Content and provenance both participate: identical base/head bytes are distinct sources.
+        identity = _json([self.binding.run_id, kind, side, digest, metadata])
+        return "SRC-" + hashlib.sha256(identity.encode()).hexdigest()[:24]
+
+    def _save_source(self, source_id, kind, side, content, digest, metadata):
+        self._validate_provenance(kind, side, metadata, source_id)
+        if kind == "original" and side == "external" and metadata["provenance"]["sha256"] != digest:
+            raise ValueError("external content does not match frozen snapshot")
+        self.db.execute(
+            "INSERT OR IGNORE INTO sources VALUES (?,?,?,?,?,?)",
+            (source_id, kind, side, content, digest, _json(metadata)),
+        )
 
     def get_source(self, source_id: str) -> dict[str, Any]:
         source = self._get("sources", source_id)
-        self._validate_provenance(source["kind"], source["snapshot_side"], source["metadata"])
+        self._validate_provenance(source["kind"], source["snapshot_side"], source["metadata"], source_id)
         if (
             source["kind"] == "original"
             and source["snapshot_side"] == "external"
@@ -379,20 +405,48 @@ class DeliveryStore:
             raise ValueError("external content does not match frozen snapshot")
         if hashlib.sha256(source["content"]).hexdigest() != source["sha256"]:
             raise ValueError("source hash mismatch")
-        identity = _json(
-            [self.binding.run_id, source["kind"], source["snapshot_side"], source["sha256"], source["metadata"]]
-        )
-        if source_id != "SRC-" + hashlib.sha256(identity.encode()).hexdigest()[:24]:
+        computed = self._source_identity(source["kind"], source["snapshot_side"], source["sha256"], source["metadata"])
+        if source_id != computed:
             raise ValueError("source provenance mismatch")
         return source
 
     def list_sources(self) -> list[dict[str, Any]]:
         return [self.get_source(row["id"]) for row in self.db.execute("SELECT id FROM sources ORDER BY rowid")]
 
+    def _accessible_sources(self, session_id: str):
+        """One recovery verifier may read supplements from its own and earlier attempts of this revision."""
+        return self.db.execute(
+            "SELECT earlier.source_id FROM recovery_evidence AS earlier "
+            "JOIN verifications AS prior ON earlier.verification_id=prior.id "
+            "JOIN verifications AS current ON current.finding_id=prior.finding_id "
+            "AND current.finding_revision=prior.finding_revision "
+            "JOIN recovery_evidence AS active ON active.verification_id=current.id "
+            "WHERE current.session_id=? AND earlier.rowid<=active.rowid ORDER BY earlier.rowid",
+            (session_id,),
+        )
+
+    def list_session_sources(self, session_id: str) -> list[dict[str, Any]]:
+        accessible = {row[0] for row in self._accessible_sources(session_id)}
+        return [
+            self.get_source(row["id"])
+            for row in self.db.execute(
+                "SELECT s.id,r.source_id AS recovery_id FROM sources AS s "
+                "LEFT JOIN recovery_evidence AS r ON s.id=r.source_id ORDER BY s.rowid"
+            )
+            if row["recovery_id"] is None or row["id"] in accessible
+        ]
+
+    def require_source_access(self, session_id: str, source_id: str) -> None:
+        if self.db.execute("SELECT 1 FROM recovery_evidence WHERE source_id=?", (source_id,)).fetchone() and all(
+            row[0] != source_id for row in self._accessible_sources(session_id)
+        ):
+            raise ValueError("unknown source for this session")
+
     def record_delivery(self, session_id: str, source_ids: list[str] | tuple[str, ...]) -> None:
         with self._tx():
             self.get_session(session_id)
             for source_id in dict.fromkeys(source_ids):
+                self.require_source_access(session_id, source_id)
                 self.get_source(source_id)
                 self.db.execute("INSERT OR IGNORE INTO deliveries VALUES (?,?)", (session_id, source_id))
 
@@ -632,13 +686,14 @@ class DeliveryStore:
             ).fetchone()
             if decided:
                 return self.get_verification(decided[0])
-            if self.binding.exact_public_text:
-                open_task = self.db.execute(
-                    "SELECT id FROM verifications WHERE finding_id=? AND finding_revision=? AND status='open'",
-                    (finding_id, finding["revision"]),
-                ).fetchone()
-                if open_task:
-                    return self.get_verification(open_task[0])
+            open_task = self.db.execute(
+                "SELECT v.id FROM verifications AS v LEFT JOIN recovery_evidence AS r ON r.verification_id=v.id "
+                "WHERE v.finding_id=? AND v.finding_revision=? AND v.status='open' "
+                "AND (? OR r.verification_id IS NOT NULL)",
+                (finding_id, finding["revision"], self.binding.exact_public_text),
+            ).fetchone()
+            if open_task:
+                return self.get_verification(open_task[0])
             row = self.db.execute(
                 "SELECT id FROM verifications WHERE finding_id=? AND finding_revision=? "
                 "AND session_id=? AND status!='needs_evidence' ORDER BY rowid DESC LIMIT 1",
@@ -646,15 +701,112 @@ class DeliveryStore:
             ).fetchone()
             if row:
                 return self.get_verification(row[0])
-            task_id = _id("V")
-            self.db.execute(
-                "INSERT INTO verifications VALUES (?,?,?,?,'open')",
-                (task_id, finding_id, finding["revision"], session_id),
-            )
-            if self.binding.exact_public_text:
-                text = render_public_text(finding["claim"])
-                self.db.execute("INSERT INTO verification_public_text VALUES (?,?)", (task_id, text))
+            task_id = self._insert_verification(finding, session_id)
         return self.get_verification(task_id)
+
+    def _insert_verification(self, finding: dict[str, Any], session_id: str) -> str:
+        task_id = _id("V")
+        self.db.execute(
+            "INSERT INTO verifications VALUES (?,?,?,?,'open')",
+            (task_id, finding["id"], finding["revision"], session_id),
+        )
+        if self.binding.exact_public_text:
+            text = render_public_text(finding["claim"])
+            self.db.execute("INSERT INTO verification_public_text VALUES (?,?)", (task_id, text))
+        return task_id
+
+    def _queue_recovery(
+        self, finding_id: str, finding_revision: int, gap_verdict_id: str, content: bytes, provenance: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Register one immutable capture, its recovery scope and the fresh verifier in one transaction."""
+        schema = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='recovery_evidence' AND type='table'")
+        if not schema.fetchone():
+            raise ValueError("the frozen run does not support supplemental evidence")
+        with self._tx():
+            gap = self.get_verdict(gap_verdict_id)
+            if (
+                gap["verdict"] != "needs_evidence"
+                or gap["finding_id"] != finding_id
+                or gap["finding_revision"] != finding_revision
+            ):
+                raise ValueError("gap verdict does not match the requested finding revision")
+            prior = self._recovery_record(gap_verdict_id=gap_verdict_id)
+            if prior:
+                stored = self.get_source(prior["source_id"])
+                if any(stored["metadata"]["provenance"][k] != v for k, v in provenance.items() if k != "captured_at"):
+                    raise ValueError("this gap already has a different captured document")
+                return {**prior, "status": "already_queued"}
+            finding = self.get_finding(finding_id)
+            latest = self.db.execute(
+                "SELECT id,status FROM verifications WHERE finding_id=? AND finding_revision=? "
+                "ORDER BY rowid DESC LIMIT 1",
+                (finding_id, finding_revision),
+            ).fetchone()
+            if (
+                finding["revision"] != finding_revision
+                or finding["state"] != "needs_evidence"
+                or latest is None
+                or latest["status"] != "needs_evidence"
+                or latest["id"] != gap["task_id"]
+            ):
+                raise ValueError("only the current missing-evidence gap can be supplied")
+            if self.db.execute(
+                "SELECT 1 FROM verifications WHERE finding_id=? AND finding_revision=? AND status='open'",
+                (finding_id, finding_revision),
+            ).fetchone():
+                raise ValueError("an independent verification is already pending for this finding revision")
+            for row in self.db.execute(
+                "SELECT r.provenance FROM recovery_evidence AS r JOIN verifications AS v ON v.id=r.verification_id "
+                "WHERE v.finding_id=? AND v.finding_revision=?",
+                (finding_id, finding_revision),
+            ):
+                earlier = json.loads(row[0])
+                if earlier["sha256"] == provenance["sha256"] or all(
+                    earlier[key] == provenance[key] for key in ("source_url", "revision")
+                ):
+                    raise ValueError("recovery requires new material and a distinct source version")
+            session_id = _id("S")
+            self.db.execute("INSERT INTO sessions VALUES (?,'verifier')", (session_id,))
+            verification_id = self._insert_verification(finding, session_id)
+            metadata = {
+                "kind": "documentation",
+                "path": "recovery:" + gap_verdict_id,
+                "revision": provenance["revision"],
+                "provenance": provenance,
+            }
+            digest = hashlib.sha256(content).hexdigest()
+            source_id = self._source_identity("original", "external", digest, metadata)
+            self.db.execute(
+                "INSERT INTO recovery_evidence VALUES (?,?,?,?)",
+                (gap_verdict_id, verification_id, source_id, _json(provenance)),
+            )
+            self._save_source(source_id, "original", "external", content, digest, metadata)
+            return {**self._recovery_record(verification_id=verification_id), "status": "queued"}
+
+    def _recovery_record(
+        self, *, verification_id: str | None = None, gap_verdict_id: str | None = None
+    ) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT r.gap_verdict_id,r.verification_id,r.source_id,v.session_id,v.finding_id,v.finding_revision "
+            "FROM recovery_evidence AS r JOIN verifications AS v ON v.id=r.verification_id "
+            "WHERE r.verification_id=? OR r.gap_verdict_id=?",
+            (verification_id, gap_verdict_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def verification_recovery(self, verification_id: str) -> dict[str, Any] | None:
+        recovery = self._recovery_record(verification_id=verification_id)
+        if recovery is None:
+            return None
+        gap = self.get_verdict(recovery["gap_verdict_id"])
+        return {
+            **recovery,
+            **{k: gap[k] for k in ("missing_fact", "attempted", "recovery_condition")},
+            "sources": [
+                {k: v for k, v in self.get_source(row[0]).items() if k != "content"}
+                for row in self._accessible_sources(recovery["session_id"])
+            ],
+        }
 
     def verification_public_text(self, task_id: str) -> str:
         row = self.db.execute("SELECT text FROM verification_public_text WHERE task_id=?", (task_id,)).fetchone()
@@ -736,7 +888,7 @@ class DeliveryStore:
         absence_claims: list[dict[str, Any]] | None = None,
         *,
         approved_text: str | None = None,
-        revision_request: dict[str, str] | None = None,
+        revision_request: dict[str, Any] | None = None,
         approval_basis: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         exact = self.binding.exact_public_text
@@ -769,11 +921,23 @@ class DeliveryStore:
             ):
                 raise ValueError("public-text approval cannot submit a missing-evidence disposition")
             if verdict == "revise":
-                if (
-                    not isinstance(revision_request, dict)
-                    or set(revision_request) != {"counterexample", "affected_text", "revision_direction"}
-                    or any(not isinstance(value, str) or not value.strip() for value in revision_request.values())
+                if not isinstance(revision_request, dict) or any(
+                    not isinstance(revision_request.get(key), str) or not revision_request[key].strip()
+                    for key in REVISION_REQUEST_FIELDS
                 ):
+                    raise ValueError("revise requires a counterexample, affected text and revision direction")
+                if self.binding.grounded_revision:
+                    narrower = revision_request.get("narrower_defect")
+                    refs = revision_request.get("narrower_source_ids")
+                    if (
+                        not isinstance(narrower, str)
+                        or not narrower.strip()
+                        or not isinstance(refs, list)
+                        or not refs
+                        or any(not isinstance(ref, str) or not ref.strip() for ref in refs)
+                    ):
+                        raise ValueError("revise requires an established narrower_defect and narrower_source_ids")
+                if set(revision_request) != set(self.binding.revision_request_fields):
                     raise ValueError("revise requires a counterexample, affected text and revision direction")
                 if any(value is not None for value in (missing_fact, attempted, recovery_condition, reason)):
                     raise ValueError("revision requests cannot include a second disposition")
@@ -787,6 +951,19 @@ class DeliveryStore:
             delivered = set(self.delivered_sources(task["session_id"]))
             if not set(ids).issubset(delivered):
                 raise ValueError("source not delivered to verifier")
+            recovery = self._recovery_record(verification_id=task_id)
+            if recovery:
+                supplement = recovery["source_id"]
+                if supplement not in delivered:
+                    raise ValueError("read the supplemental original before deciding the recovery")
+                trigger_ids = approval_basis.get("trigger_source_ids") if isinstance(approval_basis, dict) else None
+                missing_support = self.binding.grounded_public_text and (
+                    not isinstance(trigger_ids, list) or supplement not in trigger_ids
+                )
+                if verdict == "accept" and (supplement not in ids or missing_support):
+                    raise ValueError(
+                        "cite the supplemental original supporting the missing premise in recovery approval"
+                    )
             if exact:
                 text = self.verification_public_text(task_id)
                 if text != render_public_text(finding["claim"]):
@@ -796,6 +973,17 @@ class DeliveryStore:
                 if verdict == "revise":
                     if not ids or revision_request["affected_text"] not in text:
                         raise ValueError("revise requires delivered evidence and an exact excerpt of the public text")
+                    if self.binding.grounded_revision:
+                        refs = revision_request["narrower_source_ids"]
+                        if not set(refs).issubset(ids):
+                            raise ValueError("narrower_source_ids must cite evidence in this verdict's source_ids")
+                        originals = [self.get_source(ref) for ref in refs]
+                        if not all(_is_original_material(source) for source in originals) or not any(
+                            _is_pinned_original(source) for source in originals
+                        ):
+                            raise ValueError(
+                                "narrower_source_ids require original evidence including pinned source code"
+                            )
             if verdict == "accept" and not ids:
                 raise ValueError("accept requires delivered original evidence")
             if verdict == "accept":

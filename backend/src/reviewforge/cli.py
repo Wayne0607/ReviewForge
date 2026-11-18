@@ -21,6 +21,17 @@ def main() -> None:
     # spec-check
     sub.add_parser("spec-check", help="Validate spec and config integrity")
 
+    recovery = sub.add_parser("supply-finding-evidence", help="Queue supplemental evidence for one review delivery gap")
+    recovery.add_argument("--state-dir", required=True, help="Review delivery state directory used by the frozen run")
+    recovery.add_argument("--run-id", required=True)
+    recovery.add_argument("--finding-id", required=True)
+    recovery.add_argument("--finding-revision", type=int, required=True)
+    recovery.add_argument("--gap-verdict-id", required=True)
+    recovery.add_argument("--document", required=True, help="Local UTF-8 capture of the external document")
+    recovery.add_argument("--source-url", required=True)
+    recovery.add_argument("--source-revision", required=True)
+    recovery.add_argument("--sha256", required=True, help="Expected SHA-256 digest of the exact document bytes")
+
     args = parser.parse_args()
 
     if args.command == "serve":
@@ -48,6 +59,27 @@ def main() -> None:
             )
         else:
             uvicorn.run(app, host=host, port=port)
+
+    elif args.command == "supply-finding-evidence":
+        import json
+
+        from reviewforge.review_delivery.recovery import supply_recovery_evidence
+
+        try:
+            receipt = supply_recovery_evidence(
+                args.state_dir,
+                args.run_id,
+                args.finding_id,
+                finding_revision=args.finding_revision,
+                gap_verdict_id=args.gap_verdict_id,
+                document_path=args.document,
+                source_url=args.source_url,
+                source_revision=args.source_revision,
+                sha256=args.sha256,
+            )
+        except (OSError, ValueError) as exc:
+            recovery.error(str(exc))
+        print(json.dumps(receipt, ensure_ascii=False))
 
     elif args.command == "spec-check":
         from reviewforge.core.config import ReviewForgeConfig

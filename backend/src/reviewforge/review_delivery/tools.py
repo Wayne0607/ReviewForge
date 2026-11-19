@@ -288,24 +288,51 @@ _CHANGE_REVIEW = {
         "type": "object",
         "properties": {
             "change_id": STR,
-            "reason": {**STR, "description": "What changed, the concrete check, and why the exact text holds."},
+            "reason": {
+                **STR,
+                "description": "Identify the exact wording of each changed assertion. Explain which concrete "
+                "scenario or limit you checked with originals and why each assertion holds there.",
+            },
             "source_ids": {**REFS, "minItems": 1, "description": "Independently received originals in source_ids."},
         },
         "required": ["change_id", "reason", "source_ids"],
         "additionalProperties": False,
     },
 }
+_PRIOR_APPROVAL_FIELDS = {
+    "verdict_id": STR,
+    "source_ids": {**REFS, "minItems": 1, "description": "Independently received originals in source_ids."},
+}
 _PRIOR_APPROVAL_REVIEW = {
     "type": "object",
     "description": "Required when declining a proposal with an approved baseline. Judge its exact text separately.",
     "properties": {
-        "verdict_id": STR,
+        **_PRIOR_APPROVAL_FIELDS,
         "disposition": {"type": "string", "enum": ["retain", "invalidate"]},
-        "reason": STR,
-        "source_ids": {**REFS, "minItems": 1, "description": "Independently received originals in source_ids."},
+        "reason": {
+            **STR,
+            "description": "Give the original-backed basis to keep the prior text or to invalidate an actual "
+            "problem in it. Consider the prior wording separately from added assertions in the proposal.",
+        },
         "affected_text": {**STR, "description": "For invalidate, quote the affected baseline text exactly."},
     },
     "required": ["verdict_id", "disposition", "reason", "source_ids"],
+    "additionalProperties": False,
+}
+_PRIOR_APPROVAL_REPLACEMENT = {
+    "type": "object",
+    "description": "Required to approve public text different from the active approved baseline.",
+    "properties": {
+        **_PRIOR_APPROVAL_FIELDS,
+        "disposition": {"type": "string", "enum": ["replace"]},
+        "reason": {
+            **STR,
+            "description": "Explain the material error or actionable omission in the baseline, the concrete "
+            "input, path or applicable rule that establishes it, and how the exact proposal resolves it.",
+        },
+        "affected_text": {**STR, "description": "Quote the affected baseline text exactly."},
+    },
+    "required": ["verdict_id", "disposition", "reason", "affected_text", "source_ids"],
     "additionalProperties": False,
 }
 
@@ -313,8 +340,14 @@ _APPROVE, _REVISE, _SUBMIT = [item["function"] for item in VERIFY_GROUNDED_REVIS
 VERIFY_AMENDMENT_PUBLIC_TEXT = [
     spec(
         _APPROVE["name"],
-        _APPROVE["description"] + " Independently account for each change group and cite originals for its assertions.",
-        {**_APPROVE["parameters"]["properties"], "change_reviews": _CHANGE_REVIEW},
+        _APPROVE["description"]
+        + " Review each changed assertion against originals. Replacing active approved text requires "
+        "a material correction established from originals in prior_approval_review.",
+        {
+            **_APPROVE["parameters"]["properties"],
+            "change_reviews": _CHANGE_REVIEW,
+            "prior_approval_review": _PRIOR_APPROVAL_REPLACEMENT,
+        },
         _APPROVE["parameters"]["required"],
     ),
     spec(
@@ -325,10 +358,11 @@ VERIFY_AMENDMENT_PUBLIC_TEXT = [
     ),
     spec(
         _SUBMIT["name"],
-        "Reject a refuted claim, or record the specific missing fact and recovery condition when an unknown fact "
-        "controls the judgment. The product records the originals and machine check scopes received. Cite "
-        "independently received evidence and declare essential absence premises. When the task includes an "
-        "approved baseline, give its separate assessment.",
+        "Use reject to decline a distinct unnecessary or unsupported amendment and set prior_approval_review "
+        "to retain when the approved text can stand. For an original or challenged claim, reject when its core "
+        "claim is refuted. For needs_evidence, specify the missing fact and recovery condition. The product "
+        "records originals and machine check scopes received. Cite independently received evidence and declare "
+        "essential absence premises. When a task includes an approved baseline, assess that wording separately.",
         {
             **{key: value for key, value in _SUBMIT["parameters"]["properties"].items() if key != "attempted"},
             "prior_approval_review": _PRIOR_APPROVAL_REVIEW,

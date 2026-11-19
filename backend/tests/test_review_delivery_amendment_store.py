@@ -2,6 +2,7 @@ import hashlib
 
 import pytest
 
+from reviewforge.review_delivery import store as delivery_store
 from reviewforge.review_delivery.contracts import AMENDMENT_PUBLIC_TEXT_CONTRACT, Binding
 from reviewforge.review_delivery.publication import FindingPublisher
 from reviewforge.review_delivery.store import DeliveryStore
@@ -32,7 +33,7 @@ def verify(db, finding, source):
     return task["id"]
 
 
-def approve(db, task, source, reviews=None, supplemental=None):
+def approve(db, task, source, reviews=None, supplemental=None, prior_review=None):
     triggers = [source, supplemental] if supplemental else [source]
     return db.record_verdict(
         task,
@@ -48,6 +49,7 @@ def approve(db, task, source, reviews=None, supplemental=None):
             "limiting_source_ids": [source],
         },
         change_reviews=reviews,
+        prior_approval_review=prior_review,
     )
 
 
@@ -67,9 +69,19 @@ def retain(accepted, source):
     }
 
 
+def replace(accepted, source, affected, reason):
+    return {
+        "verdict_id": accepted["id"],
+        "disposition": "replace",
+        "affected_text": affected,
+        "reason": reason,
+        "source_ids": [source],
+    }
+
+
 async def test_withheld_amendment_keeps_public_origin_and_later_supported_change_updates_it(amendment, tmp_path):
     db, source = amendment
-    finding = db.create_finding({"body": "1 second returns 100 ms instead of 1000 ms."}, [source], "lead")
+    finding = db.create_finding({"body": "1 second returns 100 instead of 1000."}, [source], "lead")
     ident = finding["id"]
     initial = approve(db, verify(db, finding, source), source)
     github = Github()
@@ -106,8 +118,12 @@ async def test_withheld_amendment_keeps_public_origin_and_later_supported_change
             "approved_baseline",
             "previous_candidate",
         }
-        final = approve(with_reopened, task, source, reviews(with_reopened, task, source))
+        replacement = replace(
+            initial, source, "100 instead of 1000", "The unlabeled result omits the contractually required ms unit."
+        )
+        final = approve(with_reopened, task, source, reviews(with_reopened, task, source), prior_review=replacement)
         assert len(final["change_reviews"]) == 2
+        assert final["prior_approval_review"] == replacement
         assert (await after_restart.publish(ident))["remote_id"] == delivered["remote_id"]
         assert len(github.calls) == 2 and len(github.comments) == 1
         assert with_reopened.approved_baseline(ident)["verdict_id"] == final["id"]
@@ -151,7 +167,10 @@ async def test_pending_accept_does_not_hide_published_baseline_then_challenge_wi
     receipt = await publisher.publish(ident)
     proposal = db.update_finding(ident, {"body": "Every nonzero duration fails to convert."}, [source], "same formula")
     task = verify(db, proposal, source)
-    pending = approve(db, task, source, reviews(db, task, source))
+    replacement = replace(
+        initial, source, "Every duration", "Zero returns zero, so limit the reported defect to nonzero inputs."
+    )
+    pending = approve(db, task, source, reviews(db, task, source), prior_review=replacement)
     assert db.get_outbox(ident)["verdict_id"] == pending["id"]
 
     draft = db.update_finding(ident, {"body": "No caller can pass duration zero."}, [source], "same consequence")
@@ -320,3 +339,58 @@ async def test_withheld_draft_does_not_promote_superseded_unissued_approval(amen
     github = Github()
     assert await FindingPublisher(db, github, 123).drain() == []
     assert github.calls == []
+
+
+async def test_generalization_has_its_own_review_and_valid_prior_cannot_be_replaced_implicitly(amendment):
+    db, source = amendment
+    old = "Calling convert(1) returns 100. One second is 1000 ms, so the converted duration is ten times too short."
+    code = "```python\ndef convert(seconds):\n    return seconds * 100\n```\n\n"
+    wider = (
+        "Calling `convert(1)` returns `100`. One second is 1000 ms, so every converted duration is ten times too short."
+        "\n\nThe multiplier changed.\n\n" + code + "Callers using the output may understate their durations."
+    )
+    finding = db.create_finding({"body": old}, [source], "lead")
+    ident = finding["id"]
+    initial = approve(db, verify(db, finding, source), source)
+    github = Github()
+    publisher = FindingPublisher(db, github, 123)
+    delivered = await publisher.publish(ident)
+    proposal = db.update_finding(ident, {"body": wider}, [source], "Add excerpts and consequences.")
+    task = verify(db, proposal, source)
+    changes = db.verification_amendment(task)["changes"]
+    assert len(changes) == 5
+    assert "".join(change["before"] for change in changes) == old
+    assert "".join(change["after"] for change in changes) == wider
+    assert changes[1]["wording"] == {"before": "the", "after": "every"}
+    assert changes[3]["before"] == "" and changes[3]["after"] == code
+    coverage = reviews(db, task, source)
+    with pytest.raises(ValueError, match="every frozen text change"):
+        approve(db, task, source, coverage[:1])
+    with pytest.raises(ValueError, match="independent replace disposition"):
+        approve(db, task, source, coverage)
+    missing = replace(initial, source, "every converted duration", "The old text does not discuss zero.")
+    with pytest.raises(ValueError, match="exact excerpt"):
+        approve(db, task, source, coverage, prior_review=missing)
+    unknown = replace(initial, "other-source", "the converted duration", "The old text does not discuss zero.")
+    with pytest.raises(ValueError, match="delivered evidence"):
+        approve(db, task, source, coverage, prior_review=unknown)
+    db.record_verdict(
+        task, "reject", [source], reason="Zero stays zero.", prior_approval_review=retain(initial, source)
+    )
+    assert await publisher.publish(ident) == delivered
+    assert len(github.calls) == 1
+
+
+def test_bounded_middle_diff_still_returns_exact_units_for_insertions_and_deletions(monkeypatch):
+    monkeypatch.setattr(delivery_store, "_MAX_DIFF_COMPARISONS", 1)
+    common = "Common header\n"
+    tail = "Common footer\n"
+    shorter, longer = "Old example\n", "New example\nNew limitation\n"
+    # The large-region fallback preserves both original and proposed units even without interior matching.
+    for before, after in ((shorter, longer), (longer, shorter)):
+        changes = delivery_store._public_text_changes(
+            common + after + tail, {"previous_candidate": {"text": common + before + tail}}
+        )
+        assert "".join(change["before"] for change in changes) == before
+        assert "".join(change["after"] for change in changes) == after
+        assert len(changes) == 2

@@ -64,7 +64,10 @@ async def test_amendment_retains_exact_comment_until_the_approval_itself_is_refu
         if challenge_approval
         else "An input of 1 returns 100 ms instead of 1000 ms.",
     }
-    expanded = {**initial, "body": initial["body"] + " Every converted duration is shorter."}
+    expanded = {
+        **initial,
+        "body": initial["body"] + " Every converted duration is shorter. This function multiplies seconds by 100.",
+    }
     kept_comment = {}
     finding_id = None
     route_sid = None
@@ -85,7 +88,7 @@ async def test_amendment_retains_exact_comment_until_the_approval_itself_is_refu
                 result, expanded, result["verification"]["source_ids"][0], "Clarify the impact.", turn
             )
         if turn == 4:
-            assert result["verification"]["verdict"] == "revise"
+            assert result["verification"]["verdict"] == "reject"
             return call("list_findings", {}, turn)
         if turn == 5:
             assert result["findings"][0]["approved_baseline"]["text"] == public_text(initial)
@@ -156,34 +159,35 @@ async def test_amendment_retains_exact_comment_until_the_approval_itself_is_refu
         assert amendment["last_public_approval"] == previous["verdict"]
         assert baseline["published"]
         assert task["public_text"] == public_text(expanded)
-        assert any("Every converted duration is shorter." in change["after"] for change in amendment["changes"])
-        assert len(amendment["changes"]) == 1
-        revision = {
+        changes = amendment["changes"]
+        scope_change = next(change for change in changes if "Every converted duration is shorter." in change["after"])
+        supporting_change = next(change for change in changes if "multiplies seconds by 100" in change["after"])
+        assert scope_change["id"] != supporting_change["id"]
+        assert all(change["against"] == "approved_baseline" for change in changes)
+        decision = {
+            "verdict": "reject",
             "source_ids": [sid],
-            "absence_claims": [],
-            "affected_text": "Every converted duration is shorter.",
-            "counterexample": "For an input of zero, multiplying by 100 still yields the expected zero.",
-            "revision_direction": "Remove the universal claim. The input-of-one example remains actionable.",
-            "narrower_defect": "The reachable input of one yields 100 ms instead of 1000 ms.",
-            "narrower_source_ids": [sid],
+            "reason": "The proposal's claim that every converted duration is shorter fails for zero. "
+            "Multiplication by 100 yields the same zero as multiplication by 1000.",
         }
         if turn == 5:
             assert "prior approval" in last_result(messages)["error"]
             assert remote["comments"] == [kept_comment] and remote["patches"] == 0
-            revision["prior_approval_review"] = {
+            decision["prior_approval_review"] = {
                 "verdict_id": baseline["verdict_id"],
                 "disposition": "retain",
                 "reason": "The approved text only describes input of one. The zero counterexample is outside it.",
                 "source_ids": [sid],
             }
-        return call("request_finding_revision", revision, turn)
+        return call("submit_verdict", decision, turn)
 
     lead, independent = NativeModel(reviewer), NativeModel(verifier)
     entry, remote, github = product(tmp_path, monkeypatch, lead, independent)
     try:
         report = await entry.run(state())
-        expected_verdicts = ["accept", "revise", "reject"] if challenge_approval else ["accept", "revise"]
+        expected_verdicts = ["accept", "reject", "reject"] if challenge_approval else ["accept", "reject"]
         assert [v["verdict"] for v in report["verdicts"]] == expected_verdicts, report["runtime"]
+        assert report["status"] == "completed", report["runtime"]
         assert remote["posts"] == 1 and remote["patches"] == int(challenge_approval)
         assert report["confirmed"] == int(not challenge_approval)
         approval = report["findings"][0]["effective_approval"]
@@ -286,13 +290,30 @@ async def test_amendment_verifies_the_corrected_example_against_the_originals(tm
         changes = amendment["changes"]
         assert changes and all("99 // 50" in change["after"] for change in changes)
         decision["change_reviews"] = [
-            {"change_id": change["id"], "reason": trigger, "source_ids": [sid, base_sid]} for change in changes
+            {
+                "change_id": change["id"],
+                "reason": "The changed example replaces `49 // 50` with `99 // 50`. " + trigger,
+                "source_ids": [sid, base_sid],
+            }
+            for change in changes
         ]
+        if had_approval and turn != 7:
+            decision["prior_approval_review"] = {
+                "verdict_id": amendment["approved_baseline"]["verdict_id"],
+                "disposition": "replace",
+                "affected_text": "`(49 // 50)` gave one page",
+                "reason": "For 50 users the approved expression evaluates to zero rather than the stated one page. "
+                "The new expression uses the actual numerator 99, giving one page on base and two on head.",
+                "source_ids": [sid, base_sid],
+            }
         if turn == 6:
             decision["change_reviews"].append(decision["change_reviews"][0])
         if turn == 7:
             assert "exactly one review for every frozen text change" in last_result(messages)["error"]
             assert remote["posts"] == int(had_approval) and remote["patches"] == 0
+        if turn == 8:
+            assert "prior approval" in last_result(messages)["error"]
+            assert remote["posts"] == 1 and remote["patches"] == 0
         return call("approve_public_text", decision, turn)
 
     lead, independent = NativeModel(reviewer), NativeModel(verifier)

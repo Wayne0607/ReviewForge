@@ -3,12 +3,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from difflib import SequenceMatcher
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,10 @@ from .contracts import (
     render_public_text,
 )
 from .evidence import manifest_digest, validate_absence
+
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])(?=[ \t]+\S)|(?<=[。！？])(?=[^\s。！？])")
+_CODE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_MAX_DIFF_COMPARISONS = 100_000
 
 
 def _json(value: Any) -> str:
@@ -68,26 +74,99 @@ def _validate_approval_basis(basis: Any, sources: dict[str, Any]) -> None:
         raise ValueError("approval_basis.trigger_source_ids must include pinned original triggering code")
 
 
+def _markdown_segments(text: str) -> Iterator[str]:
+    fence = ""
+    code = []
+    for line in text.splitlines(keepends=True):
+        marker = _CODE_FENCE.match(line.rstrip("\r\n"))
+        if fence:
+            code.append(line)
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                yield "".join(code)
+                code.clear()
+                fence = ""
+        elif marker:
+            fence = marker[1]
+            code.append(line)
+        else:
+            yield from _SENTENCE_BREAK.split(line)
+    if code:
+        yield "".join(code)
+
+
+def _public_text_units(text: str) -> list[str]:
+    """Preserve exact text and attach layout-only separators to their neighboring segment."""
+    units = []
+    layout = []
+    for part in _markdown_segments(text):
+        if not part.strip():
+            layout.append(part)
+            continue
+        if layout:
+            whitespace = "".join(layout)
+            if units:
+                units[-1] += whitespace
+            else:
+                part = whitespace + part
+            layout.clear()
+        units.append(part)
+    if layout:
+        if units:
+            units[-1] += "".join(layout)
+        else:
+            units.append("".join(layout))
+    return units
+
+
+def _equal_edges(before: Sequence[str], after: Sequence[str]) -> tuple[int, int]:
+    prefix = suffix = 0
+    length = min(len(before), len(after))
+    while prefix < length and before[prefix] == after[prefix]:
+        prefix += 1
+    while suffix < length - prefix and before[-suffix - 1] == after[-suffix - 1]:
+        suffix += 1
+    return prefix, suffix
+
+
+def _changed_text_units(prior: list[str], proposed: list[str]) -> Iterator[tuple[str, str]]:
+    start, suffix = _equal_edges(prior, proposed)
+    before = prior[start : len(prior) - suffix]
+    after = proposed[start : len(proposed) - suffix]
+    if len(before) * len(after) > _MAX_DIFF_COMPARISONS:
+        # Pair the remaining exact units in order when finding interior anchors would be expensive.
+        yield from ((old, new) for old, new in zip_longest(before, after, fillvalue="") if old != new)
+        return
+    matcher = SequenceMatcher(None, before, after, autojunk=False)
+    for operation, i, j, a, b in matcher.get_opcodes():
+        if operation != "equal":
+            yield from zip_longest(before[i:j], after[a:b], fillvalue="")
+
+
+def _wording_change(before: str, after: str) -> dict[str, str] | None:
+    left, right = before.rstrip(), after.rstrip()
+    if not left or not right or left == right:
+        return None
+    prefix, suffix = _equal_edges(left, right)
+    if prefix or suffix:
+        return {"before": left[prefix : len(left) - suffix], "after": right[prefix : len(right) - suffix]}
+    return None
+
+
 def _public_text_changes(text: str, comparisons: dict[str, dict[str, Any] | None]) -> list[dict[str, Any]]:
-    proposed = text.splitlines(keepends=True)
+    proposed = _public_text_units(text)
     changes = []
     seen = {text}
     for name, comparison in comparisons.items():
         if comparison is None or comparison["text"] in seen:
             continue
         seen.add(comparison["text"])
-        prior = comparison["text"].splitlines(keepends=True)
-        matcher = SequenceMatcher(None, prior, proposed, autojunk=False)
-        for index, (operation, i, j, a, b) in enumerate(matcher.get_opcodes(), 1):
-            if operation != "equal":
-                changes.append(
-                    {
-                        "id": f"{name}:{index}",
-                        "against": name,
-                        "before": "".join(prior[i:j]),
-                        "after": "".join(proposed[a:b]),
-                    }
-                )
+        prior = _public_text_units(comparison["text"])
+        for index, (before, after) in enumerate(_changed_text_units(prior, proposed), 1):
+            change: dict[str, Any] = {"id": f"{name}:{index}", "against": name, "before": before, "after": after}
+            wording = _wording_change(before, after)
+            if wording is not None:
+                change["wording"] = wording
+            changes.append(change)
     return changes
 
 
@@ -109,6 +188,8 @@ def _validate_amendment_verdict(
     prior_review: dict[str, Any] | None,
     sources: dict[str, Any],
 ) -> None:
+    baseline = context["approved_baseline"]
+    fields = {"verdict_id", "disposition", "reason", "source_ids"}
     if verdict == "accept":
         expected = {change["id"] for change in context["changes"]}
         reviews = [] if change_reviews is None else change_reviews
@@ -124,17 +205,27 @@ def _validate_amendment_verdict(
             raise ValueError("amended approval requires exactly one review for every frozen text change")
         for review in reviews:
             _validate_amendment_citations(review, sources)
-        if prior_review is not None:
-            raise ValueError("prior_approval_review is only accepted when withholding an amendment")
+        if baseline and proposed_text != baseline["text"]:
+            if (
+                not isinstance(prior_review, dict)
+                or set(prior_review) != fields | {"affected_text"}
+                or prior_review["verdict_id"] != baseline["verdict_id"]
+                or prior_review["disposition"] != "replace"
+            ):
+                raise ValueError("changing the frozen prior approval requires an independent replace disposition")
+            affected = prior_review["affected_text"]
+            if not isinstance(affected, str) or not affected.strip() or affected not in baseline["text"]:
+                raise ValueError("replacement requires an exact excerpt of the frozen prior approval")
+            _validate_amendment_citations(prior_review, sources)
+        elif prior_review is not None:
+            raise ValueError("replace is only accepted when changing the frozen prior approval")
         return
     if change_reviews is not None:
         raise ValueError("change_reviews is only accepted when approving public text")
-    baseline = context["approved_baseline"]
     if baseline is None:
         if prior_review is not None:
             raise ValueError("there is no prior approval to retain or invalidate")
         return
-    fields = {"verdict_id", "disposition", "reason", "source_ids"}
     if not isinstance(prior_review, dict) or prior_review.get("verdict_id") != baseline["verdict_id"]:
         raise ValueError("a withheld amendment must decide the frozen prior approval")
     disposition = prior_review.get("disposition")
@@ -1302,11 +1393,6 @@ class DeliveryStore:
             if verdict == "accept" and not ids:
                 raise ValueError("accept requires delivered original evidence")
             sources = {sid: self.get_source(sid) for sid in ids} if amendment or verdict == "accept" else {}
-            if amendment:
-                amendment_context = self.verification_amendment(task_id)
-                _validate_amendment_verdict(
-                    verdict, amendment_context, text, change_reviews, prior_approval_review, sources
-                )
             if verdict == "accept":
                 if requires_basis:
                     _validate_approval_basis(approval_basis, sources)
@@ -1375,6 +1461,11 @@ class DeliveryStore:
                         raise ValueError("verification already decided with a different amendment review")
                     return prior
                 return self._decode(previous)
+            if amendment:
+                amendment_context = self.verification_amendment(task_id)
+                _validate_amendment_verdict(
+                    verdict, amendment_context, text, change_reviews, prior_approval_review, sources
+                )
             # Only explicit intake can retry a current revise. A later needs_evidence
             # disposition owns its ordinary retry path even if a revise preceded it.
             supersedes_revision_request = self.binding.grounded_revision and (

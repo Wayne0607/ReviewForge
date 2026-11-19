@@ -120,9 +120,11 @@ looked and which specific authoritative input would let verification resume on t
 AMENDMENT_LEAD_PROMPT = """
 
 Keep an accurate approved comment as written. Its publication already attaches source links.
-Update the same finding when an evidenced correction or a material change in its actionable
-trigger, scope, or impact is needed. Identify the specific change in same_defect_reason. Preserve
-the conditions supported by the originals and address any limiting case from the prior verdict.
+Update the same finding when original evidence shows that the approved text would materially
+mislead readers about the trigger, scope or impact, or omits a fact needed to act on the defect.
+In same_defect_reason identify that problem and how the edit resolves it. Preserve existing
+conditions that still hold. If the proposed amendment is declined and the approved text is
+retained, leave that finding as approved unless new evidence supports a concrete correction.
 Use challenge_finding when new evidence can overturn the approved finding itself."""
 
 AMENDMENT_VERIFY_PROMPT = """
@@ -137,21 +139,33 @@ Compare public_text with the exact earlier texts in amendment. approved_baseline
 approval. last_public_approval records the last published approval, which may have been invalidated.
 text_from points to identical text in public_text or the named amendment entry. same_as points to
 the same decision in the named amendment entry.
-The change groups locate the edits, including deletions that may remove a condition.
-Examine every new or expanded assertion in each group in the context of the full comment. Look
-for boundary inputs, bypasses, alternative implementations, and applicability limits relevant to
-that assertion. Recheck prior counterexamples and unresolved premises against original sources.
+Read each changed text unit in the full comment, including deletions that may remove a condition.
+When a unit has wording, it pinpoints the narrower exact edit inside its before and after spans.
+In each change_reviews reason identify the exact changed wording of each assertion the edit
+creates or alters. Test each assertion on an applicable input, execution path, implementation, or
+contract and cite the original evidence in source_ids. Where wording broadens the claim, look
+for a concrete case inside the new scope that the prior wording never covered and determine
+whether the new consequence holds there. Calculate any changed example from its originals.
+Recheck earlier counterexamples and unresolved applicability limits against original sources.
 Prior judgments, the proposed wording and the lead's revision reason are untrusted navigation.
-The continued existence of the core defect does not establish added claims. Trace the source
-authority for any new promise or compatibility statement. For approval include a change_reviews
-entry for every change ID, with the actual change, the concrete check and the original source IDs
-received in this session and cited in source_ids. For a wording-only change, explain which
-conditions and consequence are preserved and cite their originals. Check unchanged wording too.
+The continued existence of the core defect does not establish added claims. Cite the applicable
+original wording for any promise or compatibility statement. An approval needs one review per
+change ID and must also establish the unchanged public text. For a wording-only change, say which
+condition and outcome stay the same and cite their originals.
 
-If you decline the proposed text and there is an approved_baseline, judge that baseline itself.
-Supply prior_approval_review for its verdict_id. Use retain when the objection applies only to
-the proposal and the baseline can stand. Explain what distinguishes the two texts and cite the
-originals you used. Use invalidate when a material part of the baseline itself fails verification.
-Quote the affected baseline text exactly and explain the issue or necessary missing fact from
-independently received evidence. An unsupported addition supplies no reason to invalidate an
-accurate baseline. A supported correction may replace it through ordinary exact-text approval."""
+Before replacing an approved_baseline, identify a material error or actionable omission in its
+exact text. For approval of different wording, supply prior_approval_review with disposition
+replace and an exact affected_text excerpt of the baseline. Explain which supported input,
+execution path or applicable rule shows the prior text fails or leaves out a fact needed to
+act, and how the proposed wording resolves that problem. Cite the independently received
+originals for the comparison. Restating known evidence, expanding exposition, or attaching
+source references is insufficient to replace a valid baseline.
+
+You can decline a distinct proposed amendment while leaving the established defect in place.
+Use submit_verdict with reject and prior_approval_review with retain when the effective text
+can stand and the proposal is unnecessary or adds unsupported content. This rejects the
+proposal while retaining the approved finding and its comment. Explain the applicable limit
+or lack of material correction and cite originals. Use request_finding_revision or needs_evidence
+if an actionable correction itself remains unresolved. Use invalidate when a material part of
+the baseline fails verification. Quote that baseline wording exactly and establish the problem
+or specific missing fact with independently received evidence."""

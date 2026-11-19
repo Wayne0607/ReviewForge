@@ -73,10 +73,18 @@ Before accepting, the verifier accounts for each inherited premise. To establish
 
 The ledger checks identities, independent delivery, exact quotations and completeness of the submitted reviews when it commits the verdict and publication intent. The independent verifier judges whether the passage actually establishes the fact and whether the candidate still asserts it anywhere. Saved positive and negative controls exercise those judgments separately.
 
+### Checking the exact wording of a disputed comment
+
+Set `REVIEWFORGE_DELIVERY_VERDICT_TEXT=public-text-6` on a new `review_delivery` run. When the primary verifier proposes that an amendment no longer depends on a previously missing premise, a separate editorial session reads the entire candidate and the cited originals. When a proposed amendment is withheld and the primary verifier wants to retain an earlier approval, the session checks the earlier text that readers would still see. It checks each assertion against the evidence and considers whether the same evidence could hold if that assertion were false.
+
+The editorial session can substantiate the text, identify an exact passage with a counterexample and a supported narrower claim, or record a specific evidence gap. The ordinary finding workflow applies the result. An unsupported retained comment can be corrected at its existing comment ID. The ledger records the independent session, source deliveries and decision. A change in citation ordering alone does not entitle the same text and evidence to a new decision.
+
+With `public-text-7`, a proposed approval that relies on removing an inherited premise starts two independent sessions. The first receives the candidate and disputed facts and selects the exact assertion most relevant to each dispute. It can identify verbatim preceding conditions that govern the assertion. The second receives the selected text, those conditions and the corresponding originals. Its support decision must cite exact excerpts. Following paragraphs and the first verifier's interpretation are excluded from this second input. Both selections and decisions are durable across restarts. When reviewing a request to retain an existing approval, this version uses the whole-comment check described above.
+
 ### Supplying material for a current finding
 
 Use the run directory, finding ID and revision, and current verdict ID from the local report. For `needs_evidence`,
-the verdict identifies the fact to establish. With `public-text-3`, `public-text-4` or `public-text-5`, the same command also accepts a current `revise`
+the verdict identifies the fact to establish. From `public-text-3` through `public-text-7`, the same command also accepts a current `revise`
 verdict when the submitter names the disputed premise of the original public text in `--disputed-premise`.
 Capture the versioned external document as UTF-8 and use the SHA-256 of its exact bytes.
 

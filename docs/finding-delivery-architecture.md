@@ -81,10 +81,14 @@ The editorial session can substantiate the text, identify an exact passage with 
 
 With `public-text-7`, a proposed approval that relies on removing an inherited premise starts two independent sessions. The first receives the candidate and disputed facts and selects the exact assertion most relevant to each dispute. It can identify verbatim preceding conditions that govern the assertion. The second receives the selected text, those conditions and the corresponding originals. Its support decision must cite exact excerpts. Following paragraphs and the first verifier's interpretation are excluded from this second input. Both selections and decisions are durable across restarts. When reviewing a request to retain an existing approval, this version uses the whole-comment check described above.
 
+With `public-text-8`, the checker covers every body paragraph of a disputed amendment. A separate session checks the assertions, local qualifications and cited originals for each paragraph. Each checked unit and its disposition are recorded. The verifier can return a specific objection linked to the inherited gap even if a preceding paragraph also contains an error. An eligible candidate whose body passes also receives a title check.
+
+With `public-text-9`, the primary verifier's proposed decision in a disputed amendment can receive an additional review before it becomes the durable verdict. This includes its reason, grounds for approval, change reviews, inherited premise reviews and treatment of an earlier approval as applicable. A separate session checks the proposed statements against the originals. If the proof overstates the evidence, the original verifier can correct the identified reasoning once. The candidate text and cited evidence stay frozen, and completed editorial decisions can be reused. The ledger preserves the original proposal, objections, correction and resulting decision. An exhausted review pauses with the finding and session identifiers. A lead with newly received evidence can use the existing finding challenge to resume.
+
 ### Supplying material for a current finding
 
 Use the run directory, finding ID and revision, and current verdict ID from the local report. For `needs_evidence`,
-the verdict identifies the fact to establish. From `public-text-3` through `public-text-7`, the same command also accepts a current `revise`
+the verdict identifies the fact to establish. From `public-text-3` through `public-text-9`, the same command also accepts a current `revise`
 verdict when the submitter names the disputed premise of the original public text in `--disputed-premise`.
 Capture the versioned external document as UTF-8 and use the SHA-256 of its exact bytes.
 

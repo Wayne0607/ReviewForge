@@ -16,6 +16,7 @@ from .contracts import (
     REVISION_REQUEST_FIELDS,
     Binding,
     FindingRevisionConflictError,
+    delivery_kernel_digest,
     render_public_text,
 )
 from .evidence import manifest_digest, validate_absence
@@ -781,6 +782,10 @@ class DeliveryStore:
                 if revision_request:
                     raise ValueError("only the current revision request can be supplied")
                 raise ValueError("only the current missing-evidence gap can be supplied")
+            if revision_request and self.binding.model_config.get("kernel_digest") != delivery_kernel_digest():
+                raise ValueError(
+                    "revise recovery requires the installed review delivery kernel to match the frozen run binding"
+                )
             if self.db.execute(
                 "SELECT 1 FROM verifications WHERE finding_id=? AND finding_revision=? AND status='open'",
                 (finding_id, finding_revision),

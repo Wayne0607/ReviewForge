@@ -28,7 +28,14 @@ from reviewforge.review_v42.integration import (
 from reviewforge.review_v42.snapshot_diff import pinned_regions
 from reviewforge.tools.workspace import PRHeadWorkspace
 
-from .contracts import CORRECTION_VERDICTS, PUBLIC_TEXT_CONTRACTS, PUBLIC_TEXT_ENV, Binding
+from .contracts import (
+    CORRECTION_VERDICTS,
+    PUBLIC_TEXT_CONTRACTS,
+    PUBLIC_TEXT_ENV,
+    Binding,
+    binding_digest,
+    delivery_kernel_digest,
+)
 from .providers import conversation_protocols
 from .providers import raw_models as _raw_models
 from .publication import FindingPublisher
@@ -37,10 +44,6 @@ from .runtime import DeliveryRuntime
 from .store import DeliveryStore
 
 _LOCKS: dict[str, asyncio.Lock] = {}
-
-
-def _digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def _directory(orchestrator: Any) -> Path:
@@ -116,7 +119,7 @@ async def run_review_delivery(orchestrator: Any, state: StateStore) -> dict[str,
         raise ValueError("review_delivery requires an explicit model router")
     # Keep one ledger for this PR head. A changed configuration must be an
     # explicit new state directory, not an unnoticed second set of comments.
-    run_id = "fd_" + _digest([state.repo, state.pr_number, state.base_sha, state.head_sha])[:24]
+    run_id = "fd_" + binding_digest([state.repo, state.pr_number, state.base_sha, state.head_sha])[:24]
     directory = _directory(orchestrator)
     lock_path = directory / "locks" / (run_id + ".lock")
     lock = _LOCKS.setdefault(str(lock_path.resolve()), asyncio.Lock())
@@ -239,7 +242,7 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
                 "knowledge": knowledge,
                 "head_repo": state.head_repo or state.repo,
                 "target_base": state.base_sha,
-                "task_digest": _digest([state.pr_title, state.pr_body]),
+                "task_digest": binding_digest([state.pr_title, state.pr_body]),
             },
             model_config={
                 "models": {key: _model_signature(value) for key, value in raw_models.items()},
@@ -251,12 +254,7 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
                 "verdict_scope_contract": "closed-scope-2",
                 **({"verdict_text_contract": verdict_text} if verdict_text else {}),
                 **({"evidence_receipt_contract": evidence_receipts} if evidence_receipts else {}),
-                "kernel_digest": _digest(
-                    {
-                        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-                        for path in sorted(Path(__file__).parent.glob("*.py"))
-                    }
-                ),
+                "kernel_digest": delivery_kernel_digest(),
             },
         )
         store = DeliveryStore(root / "review.sqlite", binding)

@@ -82,7 +82,8 @@ and historical verdict remain available for audit.
 Resume the same review using the original configuration and state directory. Redeliver the original signed GitHub PR
 event for a review reported as partial. A run left marked `running` by a process interruption follows the
 service's existing stale-run retry window. The normal review entry applies its fixed base/head and actor checks before
-starting the queued verifier and checks the frozen kernel digest. Intake alone makes no model requests or GitHub writes.
+starting the queued verifier and checks the frozen kernel digest. For a new `revise` submission, intake also checks the
+digest before queuing work. Intake alone makes no model requests or GitHub writes.
 
 The recovery verifier sees the persisted gap or prior revision request and the provenance of the new material. It must
 independently read the captured original and judge its authority and applicability. For `revise`, it also rechecks the

@@ -1,9 +1,11 @@
 import hashlib
 import json
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
+from reviewforge.review_delivery import integration
 from reviewforge.review_delivery.contracts import GROUNDED_REVISION_PUBLIC_TEXT_CONTRACT, PUBLIC_TEXT_ENV
 from reviewforge.review_delivery.recovery import supply_recovery_evidence
 from reviewforge.review_delivery.store import DeliveryStore
@@ -336,3 +338,38 @@ async def test_wrong_or_superseded_revision_conflicts_and_cannot_publish(tmp_pat
     )
     assert resumed["comments_sent"] == remote["posts"] == 1 and remote["patches"] == 0
     assert remote["comments"][0]["body"].startswith(public_text(NARROWED) + "\n\n")
+
+
+async def test_revise_intake_rejects_a_different_frozen_kernel_without_writing(tmp_path, monkeypatch):
+    monkeypatch.setenv(PUBLIC_TEXT_ENV, GROUNDED_REVISION_PUBLIC_TEXT_CONTRACT)
+    lead, verifier = NativeModel(lead_script()), NativeModel(_revise)
+    entry, remote, github = product(tmp_path, monkeypatch, lead, verifier)
+    runtime_file = Path(integration.__file__).with_name("runtime.py")
+    read_bytes = Path.read_bytes
+
+    def historical_bytes(path):
+        content = read_bytes(path)
+        return content + b"\n# Older runtime revision.\n" if path == runtime_file else content
+
+    try:
+        # Freeze the previous runtime's source identity via normal product entry.
+        with monkeypatch.context() as historical:
+            historical.setattr(Path, "read_bytes", historical_bytes)
+            initial = await entry.run(state())
+        assert initial["status"] == "partial", initial["runtime"]
+        (finding,), (verdict,) = initial["findings"], initial["verdicts"]
+        assert finding["state"] == verdict["verdict"] == "revise"
+        database = tmp_path / initial["run_id"] / "review.sqlite"
+        lead._forbidden = verifier._forbidden = True
+        resumed = await entry.run(state())
+        assert resumed["runtime"]["error"]["message"] == "run binding mismatch"
+        before = database.read_bytes()
+        destination, options = _submission(tmp_path, initial, finding, verdict, POLICY)
+
+        with pytest.raises(ValueError, match="installed review delivery kernel.*frozen run binding"):
+            supply_recovery_evidence(*destination, **options)
+
+        assert database.read_bytes() == before
+        assert remote["posts"] == remote["patches"] == 0
+    finally:
+        await github.close()

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 PUBLIC_TEXT_CONTRACT = "public-text-1"
@@ -11,6 +14,19 @@ PUBLIC_TEXT_CONTRACTS = GROUNDED_PUBLIC_TEXT_CONTRACTS | {PUBLIC_TEXT_CONTRACT}
 PUBLIC_TEXT_ENV = "REVIEWFORGE_DELIVERY_VERDICT_TEXT"
 CORRECTION_VERDICTS = frozenset({"reject", "needs_evidence", "revise"})
 REVISION_REQUEST_FIELDS = ("affected_text", "counterexample", "revision_direction")
+
+
+def binding_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def delivery_kernel_digest() -> str:
+    return binding_digest(
+        {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(Path(__file__).parent.glob("*.py"))
+        }
+    )
 
 
 class FindingRevisionConflictError(ValueError):

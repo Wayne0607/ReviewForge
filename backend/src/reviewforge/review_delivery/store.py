@@ -1688,7 +1688,9 @@ class DeliveryStore:
             if self.binding.editorial_public_text:
                 # Replay the same check before comparing a verdict that it may have
                 # changed from the first verifier's tool arguments.
-                self._require_editorial_check(task, amendment_context, premise_reviews, prior_approval_review, sources)
+                self._require_editorial_check(
+                    task, amendment_context, premise_reviews, prior_approval_review, sources, approval_basis
+                )
             if previous:
                 prior = self.get_verdict(previous["id"])
                 prior_premises = prior.get("absence_claims", [])
@@ -1807,7 +1809,9 @@ class DeliveryStore:
                     self.db.execute("DELETE FROM outbox WHERE finding_id=?", (finding["id"],))
         return self.get_verdict(verdict_id)
 
-    def _require_editorial_check(self, task, amendment, premise_reviews, prior_approval_review, sources) -> None:
+    def _require_editorial_check(
+        self, task, amendment, premise_reviews, prior_approval_review, sources, approval_basis
+    ) -> None:
         removed = [review for review in premise_reviews or [] if review["disposition"] == "dependency_removed"]
         if removed:
             target = "candidate"
@@ -1848,6 +1852,15 @@ class DeliveryStore:
                 ],
             }
         )
+        if removed and self.binding.focused_editorial_public_text:
+            selected = self._editorial_result(check.selection())
+            mechanism_ids = [*approval_basis["trigger_source_ids"], *approval_basis["limiting_source_ids"]]
+            check = check.focused_check(selected, mechanism_ids)
+        result = self._editorial_result(check)
+        if result["verdict"] != "supported":
+            raise EditorialTextWithheldError(check, result)
+
+    def _editorial_result(self, check: EditorialCheck) -> dict[str, Any]:
         row = self.db.execute(
             "SELECT payload FROM turns WHERE id=? AND session_id=?",
             (check.session_id + ":complete", check.session_id),
@@ -1858,8 +1871,7 @@ class DeliveryStore:
             raise ValueError("editorial check lacks independent original delivery")
         result = json.loads(row[0])["result"]
         check.validate(result)
-        if result["verdict"] != "supported":
-            raise EditorialTextWithheldError(check, result)
+        return result
 
     def get_outbox(self, finding_id: str) -> dict[str, Any] | None:
         row = self.db.execute(

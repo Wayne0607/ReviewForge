@@ -48,9 +48,7 @@ from .context import (
     resident_sources,
 )
 from .editorial import (
-    EDITORIAL_PROMPT,
     EDITORIAL_REVISION,
-    EDITORIAL_TOOLS,
     EditorialCheckRequiredError,
     EditorialTextWithheldError,
 )
@@ -185,9 +183,9 @@ class DeliveryRuntime:
             return VERIFY_GROUNDED_PUBLIC_TEXT
         return VERIFY_PUBLIC_TEXT if self.store.binding.exact_public_text else VERIFY
 
-    def _session_specs(self, role):
-        if role == "editorial":
-            return EDITORIAL_TOOLS
+    def _session_specs(self, role, editorial_check=None):
+        if editorial_check:
+            return editorial_check.tools
         return [*self._gateway_specs(), *self._common_specs(), *self._role_specs(role)]
 
     def _finding_view(self, finding):
@@ -475,7 +473,6 @@ class DeliveryRuntime:
             "lead": LEAD_PROMPT,
             "verifier": VERIFY_PROMPT,
             "research": RESEARCH_PROMPT,
-            "editorial": EDITORIAL_PROMPT,
         }
         if self.store.binding.exact_public_text:
             prompts["lead"] += PUBLIC_TEXT_LEAD_PROMPT
@@ -490,7 +487,7 @@ class DeliveryRuntime:
         if self.store.binding.inherited_premises:
             prompts["lead"] += INHERITED_PREMISES_LEAD_PROMPT
             prompts["verifier"] += INHERITED_PREMISES_VERIFY_PROMPT
-        model = self.models[model_role].bind_tools(self._session_specs(role), tool_choice="auto")
+        model = self.models[model_role].bind_tools(self._session_specs(role, editorial_check), tool_choice="auto")
         failed = None
         failures = 0
         while True:
@@ -535,7 +532,11 @@ class DeliveryRuntime:
                 elif self.paged_evidence:
                     compact, delivered = self._partition_delivery(delivered)
                     receipt_fields["receipt_source_ids"] = compact
-                prompt = prompts[role] + (PAGED_RECEIPTS_PROMPT if self.paged_evidence and not editorial_check else "")
+                prompt = (
+                    editorial_check.prompt
+                    if editorial_check
+                    else prompts[role] + (PAGED_RECEIPTS_PROMPT if self.paged_evidence else "")
+                )
                 chat = [SystemMessage(content=prompt), HumanMessage(content=task)]
                 native_fields = {}
                 if protocol.get("native_history"):
@@ -617,9 +618,7 @@ class DeliveryRuntime:
                     and role == "verifier"
                     and sum(call["name"] in VERDICT_ACTIONS for call in calls) > 1
                 )
-                conflicting_checks = (
-                    editorial_check and sum(call["name"] == "submit_editorial_check" for call in calls) > 1
-                )
+                conflicting_checks = editorial_check and len(calls) > 1
                 for index, call in enumerate(calls):
                     existing = next(
                         (
@@ -805,7 +804,7 @@ class DeliveryRuntime:
         return originals, list(dict.fromkeys(identities)), gaps
 
     async def _tool(self, role, session, task_id, name, args, invocation, *, editorial_check=None):
-        permitted = self._session_specs(role)
+        permitted = self._session_specs(role, editorial_check)
         schema = next((item["function"]["parameters"] for item in permitted if item["function"]["name"] == name), None)
         if schema is None:
             raise ValueError(f"unknown or unavailable tool: {name}")

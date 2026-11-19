@@ -3,6 +3,7 @@ import json
 import pytest
 
 from reviewforge.review_delivery.contracts import PUBLIC_TEXT_ENV
+from reviewforge.review_delivery.editorial import ASSERTION_CHECK, ASSERTION_SELECTION
 from reviewforge.review_delivery.store import DeliveryStore
 from tests.test_review_delivery_amendment_runtime import approve, propose_update
 from tests.test_review_delivery_entry import NativeModel, Workspace, call, product, source_id, state
@@ -10,6 +11,9 @@ from tests.test_review_delivery_public_text import last_result, public_text
 
 CODE = "def decode(token: int | str):\n    return token.strip()\n"
 TRIGGER = "If a caller passes integer 5, `decode()` raises `AttributeError` when it calls `.strip()`."
+GOVERNING_CONDITION = "If a caller passes integer 5 to `decode()`"
+PRECEDING_TRIGGER = GOVERNING_CONDITION + ", the function receives an integer."
+SCOPED_CONSEQUENCE = "For that input, the call to `.strip()` raises `AttributeError`."
 OVERSTATEMENT = "All callers pass integers to `decode()`."
 ROLLOUT = "The supported rollout mixes workers that send integer tokens with new readers."
 MISSING = "Whether the supported rollout sends integer tokens from old workers to the new readers."
@@ -31,6 +35,11 @@ def editorial_reply(task, turn, verdict, count, remote):
                     "unit_id": unit["unit_id"],
                     "reason": "The annotation allows integer 5, whose type has no strip method.",
                     "source_ids": [sid],
+                    **(
+                        {"original_excerpts": [{"source_id": sid, "text": "return token.strip()"}]}
+                        if task.get("phase") == ASSERTION_CHECK
+                        else {}
+                    ),
                 }
                 for unit in task["units"]
             ],
@@ -62,29 +71,52 @@ def editorial_reply(task, turn, verdict, count, remote):
     return call("submit_editorial_check", args, turn)
 
 
-def verify_editorial_audit(tmp_path, check_inputs, finding_id, verdict):
+def verify_editorial_audit(tmp_path, check_inputs, finding_id, verdict, *, phase=None):
     ledger = DeliveryStore.reopen(next(tmp_path.rglob("review.sqlite")))
     try:
-        (session,) = [session for session in ledger.list_sessions() if session["role"] == "editorial"]
-        events = [turn["payload"] for turn in ledger.list_turns(session["id"])]
+        sessions = {}
+        for session in ledger.list_sessions():
+            if session["role"] == "editorial":
+                turns = [turn["payload"] for turn in ledger.list_turns(session["id"])]
+                first = next(turn for turn in turns if turn["type"] == "request")
+                task = json.loads(first["messages"][1]["data"]["content"])
+                sessions[task.get("phase")] = (session, turns)
+        session, events = sessions[phase]
         requests = [event for event in events if event["type"] == "request"]
         assert len(requests) == len(check_inputs)
-        assert [event["result"]["verdict"] for event in events if event["type"] == "complete"] == [verdict]
+        (result,) = [event["result"] for event in events if event["type"] == "complete"]
+        if phase == ASSERTION_SELECTION:
+            assert len(result["targets"]) == len(check_inputs[0]["disputes"])
+        else:
+            assert result["verdict"] == verdict
         assert {req["messages"][1]["data"]["content"] for req in requests} == {
             json.dumps(check_inputs[0], ensure_ascii=False, sort_keys=True)
         }
         assert {tuple(request["source_ids"]) for request in requests} == {
-            tuple(source["id"] for source in check_inputs[0]["originals"])
+            tuple(source["id"] for source in check_inputs[0].get("originals", []))
         }
-        assert ledger.delivered_sources(session["id"]) == [source["id"] for source in check_inputs[0]["originals"]]
+        assert ledger.delivered_sources(session["id"]) == [
+            source["id"] for source in check_inputs[0].get("originals", [])
+        ]
         assert check_inputs[0]["finding_id"] == finding_id
     finally:
         ledger.close()
 
 
-@pytest.mark.parametrize("editorial_verdict", ["revise", "needs_evidence", "supported"])
-async def test_editorial_checks_conditional_candidate_before_publication(tmp_path, monkeypatch, editorial_verdict):
-    monkeypatch.setenv(PUBLIC_TEXT_ENV, "public-text-6")
+@pytest.mark.parametrize(
+    ("profile", "editorial_verdict", "interrupt_after_selection"),
+    [
+        (profile, verdict, False)
+        for profile in ("public-text-6", "public-text-7")
+        for verdict in ("revise", "needs_evidence", "supported")
+    ]
+    + [("public-text-7", "supported", True)],
+)
+async def test_editorial_checks_conditional_candidate_before_publication(
+    tmp_path, monkeypatch, editorial_verdict, profile, interrupt_after_selection
+):
+    monkeypatch.setenv(PUBLIC_TEXT_ENV, profile)
+    focused = profile == "public-text-7"
     monkeypatch.setattr(Workspace, "read_bytes", lambda *_: CODE.encode())
     monkeypatch.setattr(
         "reviewforge.review_delivery.integration.conversation_protocols",
@@ -94,10 +126,12 @@ async def test_editorial_checks_conditional_candidate_before_publication(tmp_pat
     candidate = {
         "revise": {**NARROW, "body": OVERSTATEMENT + " " + TRIGGER},
         "needs_evidence": {**NARROW, "body": "Upgrade behavior. " + ROLLOUT},
-        "supported": NARROW,
+        "supported": {**NARROW, "body": PRECEDING_TRIGGER + " " + SCOPED_CONSEQUENCE} if focused else NARROW,
     }[editorial_verdict]
     check_inputs = []
+    selection_inputs = []
     verifier_steps = {}
+    interrupted = False
 
     def reviewer(messages, turn):
         if turn == 1:
@@ -110,7 +144,61 @@ async def test_editorial_checks_conditional_candidate_before_publication(tmp_pat
         return call("finish_review", {"summary": "Checked the decoder", "gaps": []}, turn)
 
     def verifier(messages, turn):
+        nonlocal interrupted
         task = json.loads(messages[1].content)
+        phase = task.get("phase")
+        if phase == ASSERTION_SELECTION:
+            assert not {"originals", "approval_basis", "unit_citations", "source_inventory"}.intersection(task)
+            assert "".join(unit["text"] for unit in task["units"]) == public_text(candidate)
+            selection_inputs.append(task)
+            (dispute,) = task["disputes"]
+            selected_text = {
+                "supported": SCOPED_CONSEQUENCE,
+                "revise": OVERSTATEMENT,
+                "needs_evidence": ROLLOUT,
+            }[editorial_verdict]
+            unit = next(unit for unit in task["units"] if selected_text in unit["text"])
+            governing = []
+            if editorial_verdict == "supported":
+                condition = next(unit for unit in task["units"] if PRECEDING_TRIGGER in unit["text"])
+                governing.append({"unit_id": condition["unit_id"], "text": GOVERNING_CONDITION})
+            elif editorial_verdict == "revise":
+                if len(selection_inputs) == 1:
+                    later = next(unit for unit in task["units"] if TRIGGER in unit["text"])
+                    governing.append({"unit_id": later["unit_id"], "text": TRIGGER})
+                else:
+                    assert "preceding the selected assertion" in last_result(messages)["error"]
+            return call(
+                "select_disputed_assertions",
+                {
+                    "targets": [
+                        {
+                            "premise_id": dispute["premise_id"],
+                            "unit_id": unit["unit_id"],
+                            "governing_conditions": governing,
+                        }
+                    ]
+                },
+                turn,
+            )
+        if phase == ASSERTION_CHECK:
+            if interrupt_after_selection and not interrupted:
+                interrupted = True
+                raise RuntimeError("stop after the scope selection was saved")
+            assert len(task["units"]) == 1 and "public_text" not in task and "disputes" not in task
+            (assertion,) = task["assertions"]
+            if editorial_verdict == "revise":
+                assert OVERSTATEMENT in task["units"][0]["text"]
+                assert TRIGGER not in messages[1].content
+                assert not assertion["governing_conditions"]
+                if check_inputs:
+                    assert "must quote exact wording" in last_result(messages)["error"]
+            if editorial_verdict == "supported":
+                assert SCOPED_CONSEQUENCE in task["units"][0]["text"]
+                assert [row["text"] for row in assertion["governing_conditions"]] == [GOVERNING_CONDITION]
+                assert PRECEDING_TRIGGER not in messages[1].content
+            check_inputs.append(task)
+            return editorial_reply(task, turn, editorial_verdict, len(check_inputs), remote)
         if task.get("target") == "candidate":
             assert "".join(unit["text"] for unit in task["units"]) == public_text(candidate)
             assert task["inherited_premises"][0]["missing_fact"] == MISSING
@@ -169,6 +257,13 @@ async def test_editorial_checks_conditional_candidate_before_publication(tmp_pat
     entry, remote, github = product(tmp_path, monkeypatch, lead, independent)
     try:
         report = await entry.run(state())
+        if interrupt_after_selection:
+            assert report["runtime"]["error"]["message"] == "stop after the scope selection was saved"
+            assert interrupted and len(selection_inputs) == 1 and not check_inputs
+            assert remote["posts"] == remote["patches"] == 0
+            report = await entry.run(state())
+            assert len(selection_inputs) == 1 and len(check_inputs) == 1
+            assert list(verifier_steps.values()) == [2, 2]
         verdicts = report["verdicts"]
         accepted = editorial_verdict == "supported"
         assert [v["verdict"] for v in verdicts] == ["needs_evidence", "accept" if accepted else editorial_verdict], (
@@ -185,16 +280,27 @@ async def test_editorial_checks_conditional_candidate_before_publication(tmp_pat
         else:
             assert verdicts[1]["missing_fact"] == MISSING
             assert verdicts[1]["recovery_condition"] == CONDITION
-        verifier_sessions, editorial_sessions = set(), set()
+        verifier_sessions, editorial_sessions, selection_sessions = set(), set(), set()
         for inputs, options in independent._inputs:
             provider_session = options["extra_headers"]["x-opencode-session"]
-            if json.loads(inputs[1].content).get("target") == "candidate":
+            packet = json.loads(inputs[1].content)
+            if packet.get("phase") == ASSERTION_SELECTION:
+                selection_sessions.add(provider_session)
+                assert [tool["function"]["name"] for tool in options["tools"]] == ["select_disputed_assertions"]
+            elif packet.get("target") == "candidate":
                 editorial_sessions.add(provider_session)
                 assert [tool["function"]["name"] for tool in options["tools"]] == ["submit_editorial_check"]
             else:
                 verifier_sessions.add(provider_session)
         assert len(editorial_sessions) == 1 and editorial_sessions.isdisjoint(verifier_sessions)
-        verify_editorial_audit(tmp_path, check_inputs, report["findings"][0]["id"], editorial_verdict)
+        finding_id = report["findings"][0]["id"]
+        if focused:
+            assert len(selection_sessions) == 1
+            assert selection_sessions.isdisjoint(verifier_sessions | editorial_sessions)
+            verify_editorial_audit(tmp_path, selection_inputs, finding_id, None, phase=ASSERTION_SELECTION)
+        verify_editorial_audit(
+            tmp_path, check_inputs, finding_id, editorial_verdict, phase=ASSERTION_CHECK if focused else None
+        )
         lead._forbidden = independent._forbidden = True
         assert (await entry.run(state()))["verdicts"] == verdicts
         assert remote["posts"] == int(accepted) and remote["patches"] == 0

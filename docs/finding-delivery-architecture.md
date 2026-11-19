@@ -57,34 +57,44 @@ Completed original-source responses become available to an agent for citation af
 
 Startup failures write a current partial report. A normal retry preserves accepted verdicts and recovers existing outbox work. Existing reject/needs-evidence corrections for the known frozen run can be recovered before the open/current-head gate for new investigation. Two controllers cannot run the same frozen review concurrently.
 
-### Supplying material after a missing-evidence verdict
+### Supplying material for a current finding
 
-Use the run directory, finding ID and revision, and current `needs_evidence` verdict ID from the local report.
+Use the run directory, finding ID and revision, and current verdict ID from the local report. For `needs_evidence`,
+the verdict identifies the fact to establish. With `public-text-3`, the same command also accepts a current `revise`
+verdict when the submitter names the disputed premise of the original public text in `--disputed-premise`.
 Capture the versioned external document as UTF-8 and use the SHA-256 of its exact bytes.
 
 ```text
 reviewforge supply-finding-evidence --state-dir STATE_DIR --run-id RUN_ID --finding-id FINDING_ID --finding-revision REVISION --gap-verdict-id VERDICT_ID --document DOCUMENT --source-url HTTPS_URL --source-revision SOURCE_VERSION --sha256 DIGEST
 ```
 
+For `revise`, pass its verdict ID in `--gap-verdict-id` and append `--disputed-premise "PREMISE"`.
+
 This local command records the captured bytes, declared source URL and version, and capture time. It queues one
-new independent verifier for the original finding revision. Repeating the identical submission returns the same
-receipt. The command uses the run lock and accepts a capture only against the active missing-evidence verdict.
-The original binding, PR snapshots, and historical verdict remain available for audit.
+new independent verifier for the original finding revision. Repeating the identical submission while that revision
+is current returns its original IDs with `already_queued`, including after verification. The command uses the run lock
+and accepts new material against the active verdict. A `revise` submission must contain bytes that no earlier verifier
+of this revision received as original material. A different URL or version label alone does not reopen the finding.
+For `public-text-3`, if the reviewer has updated the finding, the command exits 2 and reports `stale_finding_revision`
+on stderr as JSON with the current `finding_id`, `finding_revision`, and `state`. The original binding, PR snapshots,
+and historical verdict remain available for audit.
 
 Resume the same review using the original configuration and state directory. Redeliver the original signed GitHub PR
 event for a review reported as partial. A run left marked `running` by a process interruption follows the
 service's existing stale-run retry window. The normal review entry applies its fixed base/head and actor checks before
-starting the queued verifier. Intake alone makes no model requests or GitHub writes.
+starting the queued verifier and checks the frozen kernel digest. Intake alone makes no model requests or GitHub writes.
 
-The recovery verifier sees the persisted gap and the provenance of the newly available material. It must independently
-read the captured original and judge the material's authority and applicability. Approval must use the original to
-support the missing premise. The URL and source version are operator-supplied provenance. The command validates the local
-capture's bytes and does not authenticate the external publisher. A verifier that still sees a material gap can record a
-new `needs_evidence` verdict with its own recovery condition.
+The recovery verifier sees the persisted gap or prior revision request and the provenance of the new material. It must
+independently read the captured original and judge its authority and applicability. For `revise`, it also rechecks the
+prior counterexample and the complete frozen public text. Approval cites the new original as support for the premise
+and preserves the exact reviewed wording. The URL and source version are operator-supplied provenance. The command
+validates the local capture's bytes. The recovery verifier evaluates the publisher's authority. A verifier that still
+sees a material gap can record a new `needs_evidence` verdict with its own recovery condition. Until new material is
+supplied, the original `revise` disposition follows the ordinary amendment path.
 
 Subsequent recovery sessions for that revision can read its earlier captures. The lead, unrelated sessions, and verifiers
 of an amended finding revision do not inherit access. If the amended revision still needs the external document, its
-verifier records its own gap before the operator supplies the appropriate capture for that revision.
+verifier records a new disposition before the operator supplies the appropriate capture for that revision.
 
 HTTP response loss, 408, 5xx and corrupt receipts remain uncertain and reconcile-only. Explicit rejected writes return to intended state; rate-limit and Retry-After delays survive restarts and finding revisions. This deliberately does not promise exactly-once effects across an unknowable remote write: unknown outcomes remain visible until reconciled.
 

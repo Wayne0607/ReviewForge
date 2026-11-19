@@ -1,4 +1,4 @@
-"""Local operator intake for immutable material supplied after a missing-evidence verdict."""
+"""Local intake for immutable material supplied against a finding disposition."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from reviewforge.review_v42.integration import _process_lock
 
+from .contracts import FindingRevisionConflictError as FindingRevisionConflictError
 from .store import DeliveryStore
 
 
@@ -25,8 +26,9 @@ def supply_recovery_evidence(
     source_url: str,
     source_revision: str,
     sha256: str,
+    disputed_premise: str | None = None,
 ) -> dict[str, Any]:
-    """Queue independent re-verification of a current gap, without starting a model or publication."""
+    """Queue an independent re-verification, without starting a model or publication."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id):
         raise ValueError("invalid run ID")
     if type(finding_revision) is not int or finding_revision < 0:
@@ -66,6 +68,8 @@ def supply_recovery_evidence(
         try:
             if store.binding.run_id != run_id:
                 raise ValueError("recovery ledger differs from the requested run")
-            return store._queue_recovery(finding_id, finding_revision, gap_verdict_id, content, provenance)
+            return store._queue_recovery(
+                finding_id, finding_revision, gap_verdict_id, content, provenance, disputed_premise=disputed_premise
+            )
         finally:
             store.close()

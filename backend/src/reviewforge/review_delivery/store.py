@@ -11,7 +11,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from .contracts import CORRECTION_VERDICTS, REVISION_REQUEST_FIELDS, Binding, render_public_text
+from .contracts import (
+    CORRECTION_VERDICTS,
+    REVISION_REQUEST_FIELDS,
+    Binding,
+    FindingRevisionConflictError,
+    render_public_text,
+)
 from .evidence import manifest_digest, validate_absence
 
 
@@ -605,7 +611,8 @@ class DeliveryStore:
 
     def revision_request(self, finding_id: str, revision: int) -> dict[str, Any]:
         row = self.db.execute(
-            "SELECT id FROM verdicts WHERE finding_id=? AND finding_revision=? AND verdict='revise'",
+            "SELECT id FROM verdicts WHERE finding_id=? AND finding_revision=? AND verdict='revise' "
+            "ORDER BY rowid DESC LIMIT 1",
             (finding_id, revision),
         ).fetchone()
         if row is None:
@@ -681,8 +688,9 @@ class DeliveryStore:
                 raise ValueError("verification requires independent verifier session")
             decided = self.db.execute(
                 "SELECT id FROM verifications WHERE finding_id=? AND finding_revision=? "
-                "AND status IN ('accept','reject','revise') ORDER BY rowid LIMIT 1",
-                (finding_id, finding["revision"]),
+                "AND status IN ('accept','reject','revise') AND (status!='revise' OR ?) "
+                "ORDER BY rowid DESC LIMIT 1",
+                (finding_id, finding["revision"], finding["state"] == "revise" or not self.binding.grounded_revision),
             ).fetchone()
             if decided:
                 return self.get_verification(decided[0])
@@ -716,7 +724,14 @@ class DeliveryStore:
         return task_id
 
     def _queue_recovery(
-        self, finding_id: str, finding_revision: int, gap_verdict_id: str, content: bytes, provenance: dict[str, Any]
+        self,
+        finding_id: str,
+        finding_revision: int,
+        gap_verdict_id: str,
+        content: bytes,
+        provenance: dict[str, Any],
+        *,
+        disputed_premise: str | None = None,
     ) -> dict[str, Any]:
         """Register one immutable capture, its recovery scope and the fresh verifier in one transaction."""
         schema = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='recovery_evidence' AND type='table'")
@@ -724,19 +739,33 @@ class DeliveryStore:
             raise ValueError("the frozen run does not support supplemental evidence")
         with self._tx():
             gap = self.get_verdict(gap_verdict_id)
+            disposition = gap["verdict"]
+            revision_request = disposition == "revise" and self.binding.grounded_revision
             if (
-                gap["verdict"] != "needs_evidence"
+                (disposition != "needs_evidence" and not revision_request)
                 or gap["finding_id"] != finding_id
-                or gap["finding_revision"] != finding_revision
+                or (not revision_request and gap["finding_revision"] != finding_revision)
             ):
                 raise ValueError("gap verdict does not match the requested finding revision")
+            finding = self.get_finding(finding_id)
+            if self.binding.grounded_revision and (
+                finding["revision"] != finding_revision or gap["finding_revision"] != finding_revision
+            ):
+                raise FindingRevisionConflictError(finding)
+            if revision_request:
+                if not isinstance(disputed_premise, str) or not disputed_premise.strip():
+                    raise ValueError("revise recovery requires a disputed premise")
+                provenance = {**provenance, "disputed_premise": disputed_premise}
+            elif disputed_premise is not None:
+                raise ValueError("disputed premise is only accepted for a revise verdict")
             prior = self._recovery_record(gap_verdict_id=gap_verdict_id)
             if prior:
+                if prior.get("disputed_premise") != disputed_premise:
+                    raise ValueError("this verdict already has a different disputed premise")
                 stored = self.get_source(prior["source_id"])
                 if any(stored["metadata"]["provenance"][k] != v for k, v in provenance.items() if k != "captured_at"):
                     raise ValueError("this gap already has a different captured document")
                 return {**prior, "status": "already_queued"}
-            finding = self.get_finding(finding_id)
             latest = self.db.execute(
                 "SELECT id,status FROM verifications WHERE finding_id=? AND finding_revision=? "
                 "ORDER BY rowid DESC LIMIT 1",
@@ -744,17 +773,32 @@ class DeliveryStore:
             ).fetchone()
             if (
                 finding["revision"] != finding_revision
-                or finding["state"] != "needs_evidence"
+                or finding["state"] != disposition
                 or latest is None
-                or latest["status"] != "needs_evidence"
+                or latest["status"] != disposition
                 or latest["id"] != gap["task_id"]
             ):
+                if revision_request:
+                    raise ValueError("only the current revision request can be supplied")
                 raise ValueError("only the current missing-evidence gap can be supplied")
             if self.db.execute(
                 "SELECT 1 FROM verifications WHERE finding_id=? AND finding_revision=? AND status='open'",
                 (finding_id, finding_revision),
             ).fetchone():
                 raise ValueError("an independent verification is already pending for this finding revision")
+            digest = hashlib.sha256(content).hexdigest()
+            if (
+                revision_request
+                and self.db.execute(
+                    "SELECT 1 FROM verifications AS v JOIN deliveries AS d USING(session_id) "
+                    "JOIN sources AS s ON s.id=d.source_id WHERE v.finding_id=? AND v.finding_revision=? "
+                    "AND s.kind='original' AND s.sha256=? LIMIT 1",
+                    (finding_id, finding_revision, digest),
+                ).fetchone()
+            ):
+                raise ValueError(
+                    "revise recovery requires new material that has not already been delivered to a verifier"
+                )
             for row in self.db.execute(
                 "SELECT r.provenance FROM recovery_evidence AS r JOIN verifications AS v ON v.id=r.verification_id "
                 "WHERE v.finding_id=? AND v.finding_revision=?",
@@ -774,7 +818,6 @@ class DeliveryStore:
                 "revision": provenance["revision"],
                 "provenance": provenance,
             }
-            digest = hashlib.sha256(content).hexdigest()
             source_id = self._source_identity("original", "external", digest, metadata)
             self.db.execute(
                 "INSERT INTO recovery_evidence VALUES (?,?,?,?)",
@@ -787,21 +830,33 @@ class DeliveryStore:
         self, *, verification_id: str | None = None, gap_verdict_id: str | None = None
     ) -> dict[str, Any] | None:
         row = self.db.execute(
-            "SELECT r.gap_verdict_id,r.verification_id,r.source_id,v.session_id,v.finding_id,v.finding_revision "
+            "SELECT r.gap_verdict_id,r.verification_id,r.source_id,v.session_id,v.finding_id,v.finding_revision,"
+            "r.provenance "
             "FROM recovery_evidence AS r JOIN verifications AS v ON v.id=r.verification_id "
             "WHERE r.verification_id=? OR r.gap_verdict_id=?",
             (verification_id, gap_verdict_id),
         ).fetchone()
-        return dict(row) if row else None
+        if row is None:
+            return None
+        recovery = dict(row)
+        provenance = json.loads(recovery.pop("provenance"))
+        if "disputed_premise" in provenance:
+            recovery["disputed_premise"] = provenance["disputed_premise"]
+        return recovery
 
     def verification_recovery(self, verification_id: str) -> dict[str, Any] | None:
         recovery = self._recovery_record(verification_id=verification_id)
         if recovery is None:
             return None
         gap = self.get_verdict(recovery["gap_verdict_id"])
+        disposition = (
+            {"revision_request": {**gap["revision_request"], "source_ids": gap["source_ids"]}}
+            if "disputed_premise" in recovery
+            else {k: gap[k] for k in ("missing_fact", "attempted", "recovery_condition")}
+        )
         return {
             **recovery,
-            **{k: gap[k] for k in ("missing_fact", "attempted", "recovery_condition")},
+            **disposition,
             "sources": [
                 {k: v for k, v in self.get_source(row[0]).items() if k != "content"}
                 for row in self._accessible_sources(recovery["session_id"])
@@ -952,6 +1007,7 @@ class DeliveryStore:
             if not set(ids).issubset(delivered):
                 raise ValueError("source not delivered to verifier")
             recovery = self._recovery_record(verification_id=task_id)
+            revise_recovery = recovery is not None and "disputed_premise" in recovery
             if recovery:
                 supplement = recovery["source_id"]
                 if supplement not in delivered:
@@ -961,9 +1017,8 @@ class DeliveryStore:
                     not isinstance(trigger_ids, list) or supplement not in trigger_ids
                 )
                 if verdict == "accept" and (supplement not in ids or missing_support):
-                    raise ValueError(
-                        "cite the supplemental original supporting the missing premise in recovery approval"
-                    )
+                    premise = "disputed premise" if revise_recovery else "missing premise"
+                    raise ValueError(f"cite the supplemental original supporting the {premise} in recovery approval")
             if exact:
                 text = self.verification_public_text(task_id)
                 if text != render_public_text(finding["claim"]):
@@ -1050,10 +1105,15 @@ class DeliveryStore:
                         raise ValueError("verification already decided with a different approval basis")
                     return prior
                 return self._decode(previous)
+            # Only explicit intake can retry a current revise. A later needs_evidence
+            # disposition owns its ordinary retry path even if a revise preceded it.
+            supersedes_revision_request = self.binding.grounded_revision and (
+                revise_recovery or finding["state"] == "needs_evidence"
+            )
             decisive = self.db.execute(
                 "SELECT id FROM verdicts WHERE finding_id=? AND finding_revision=? "
-                "AND verdict IN ('accept','reject','revise')",
-                (finding["id"], finding["revision"]),
+                "AND (verdict IN ('accept','reject') OR (verdict='revise' AND NOT ?))",
+                (finding["id"], finding["revision"], supersedes_revision_request),
             ).fetchone()
             if decisive:
                 raise ValueError("finding revision already decided")

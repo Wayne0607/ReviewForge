@@ -13,6 +13,18 @@ CORRECTION_VERDICTS = frozenset({"reject", "needs_evidence", "revise"})
 REVISION_REQUEST_FIELDS = ("affected_text", "counterexample", "revision_direction")
 
 
+class FindingRevisionConflictError(ValueError):
+    def __init__(self, finding: dict[str, Any]):
+        self.current_finding = {
+            "finding_id": finding["id"],
+            "finding_revision": finding["revision"],
+            "state": finding["state"],
+        }
+        super().__init__(
+            f"stale finding revision: {finding['id']} is at revision {finding['revision']} ({finding['state']})"
+        )
+
+
 def render_public_text(claim: dict[str, Any]) -> str:
     """Render the finding Markdown shared by verification and publication."""
     body_keys = ("body", "statement", "trigger", "impact")

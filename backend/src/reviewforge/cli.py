@@ -21,12 +21,13 @@ def main() -> None:
     # spec-check
     sub.add_parser("spec-check", help="Validate spec and config integrity")
 
-    recovery = sub.add_parser("supply-finding-evidence", help="Queue supplemental evidence for one review delivery gap")
+    recovery = sub.add_parser("supply-finding-evidence", help="Queue supplemental evidence for one review finding")
     recovery.add_argument("--state-dir", required=True, help="Review delivery state directory used by the frozen run")
     recovery.add_argument("--run-id", required=True)
     recovery.add_argument("--finding-id", required=True)
     recovery.add_argument("--finding-revision", type=int, required=True)
-    recovery.add_argument("--gap-verdict-id", required=True)
+    recovery.add_argument("--gap-verdict-id", required=True, help="Current needs_evidence or revise verdict ID")
+    recovery.add_argument("--disputed-premise", help="Premise of the existing comment that the document supports")
     recovery.add_argument("--document", required=True, help="Local UTF-8 capture of the external document")
     recovery.add_argument("--source-url", required=True)
     recovery.add_argument("--source-revision", required=True)
@@ -63,7 +64,7 @@ def main() -> None:
     elif args.command == "supply-finding-evidence":
         import json
 
-        from reviewforge.review_delivery.recovery import supply_recovery_evidence
+        from reviewforge.review_delivery.recovery import FindingRevisionConflictError, supply_recovery_evidence
 
         try:
             receipt = supply_recovery_evidence(
@@ -76,7 +77,12 @@ def main() -> None:
                 source_url=args.source_url,
                 source_revision=args.source_revision,
                 sha256=args.sha256,
+                disputed_premise=args.disputed_premise,
             )
+        except FindingRevisionConflictError as exc:
+            conflict = {"status": "conflict", "error_code": "stale_finding_revision", **exc.current_finding}
+            print(json.dumps(conflict, ensure_ascii=False), file=sys.stderr)
+            raise SystemExit(2) from exc
         except (OSError, ValueError) as exc:
             recovery.error(str(exc))
         print(json.dumps(receipt, ensure_ascii=False))

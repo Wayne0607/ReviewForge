@@ -3,6 +3,7 @@ import json
 import pytest
 
 from reviewforge.review_delivery.contracts import PUBLIC_TEXT_ENV
+from reviewforge.review_delivery.decision_reason import DECISION_REASON_CHECK
 from reviewforge.review_delivery.editorial import ASSERTION_CHECK, ASSERTION_SELECTION
 from reviewforge.review_delivery.store import DeliveryStore
 from tests.test_review_delivery_amendment_runtime import approve, propose_update
@@ -309,13 +310,15 @@ async def test_editorial_checks_conditional_candidate_before_publication(
 
 
 @pytest.mark.parametrize("old_overstates", [False, True])
-async def test_editorial_checks_exact_prior_approval_before_retention(tmp_path, monkeypatch, old_overstates):
-    monkeypatch.setenv(PUBLIC_TEXT_ENV, "public-text-6")
+@pytest.mark.parametrize("profile", ["public-text-6", "public-text-9"])
+async def test_editorial_checks_exact_prior_approval_before_retention(tmp_path, monkeypatch, old_overstates, profile):
+    monkeypatch.setenv(PUBLIC_TEXT_ENV, profile)
     monkeypatch.setattr(Workspace, "read_bytes", lambda *_: CODE.encode())
     initial = {**NARROW, "body": OVERSTATEMENT + " " + TRIGGER} if old_overstates else NARROW
     candidate = {**initial, "body": initial["body"] + " " + ROLLOUT}
     editorial_verdict = "revise" if old_overstates else "supported"
     check_inputs = []
+    reason_checks = []
     original_id = None
 
     def reviewer(messages, turn):
@@ -334,6 +337,27 @@ async def test_editorial_checks_exact_prior_approval_before_retention(tmp_path, 
 
     def verifier(messages, turn):
         task = json.loads(messages[1].content)
+        if task.get("phase") == DECISION_REASON_CHECK:
+            reason_checks.append(task)
+            assert task["verdict"] == "reject" and task["approved_baseline_text"] == public_text(initial)
+            expected_fields = {"reason"} if old_overstates else {"reason", "prior_approval_review.reason"}
+            assert {field["field_id"] for field in task["fields"]} == expected_fields
+            sid = task["originals"][0]["id"]
+            return call(
+                "submit_decision_reason_check",
+                {
+                    "verdict": "supported",
+                    "field_reviews": [
+                        {
+                            "field_id": field["field_id"],
+                            "reason": "The original contains the decoder implementation and no rollout contract.",
+                            "source_ids": [sid],
+                        }
+                        for field in task["fields"]
+                    ],
+                },
+                turn,
+            )
         if task.get("target") == "approved_baseline":
             assert "".join(unit["text"] for unit in task["units"]) == public_text(initial)
             check_inputs.append(task)
@@ -366,6 +390,7 @@ async def test_editorial_checks_exact_prior_approval_before_retention(tmp_path, 
     entry, remote, github = product(tmp_path, monkeypatch, lead, independent)
     try:
         report = await entry.run(state())
+        assert len(reason_checks) == int(profile == "public-text-9")
         assert [v["verdict"] for v in report["verdicts"]] == ["accept", "reject"], report["runtime"]
         assert remote["posts"] == 1 and remote["patches"] == int(old_overstates)
         (comment,) = remote["comments"]

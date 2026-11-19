@@ -58,11 +58,14 @@ def review_row(unit, task):
     }
 
 
-@pytest.mark.parametrize("unconditional_assertion", [False, True])
+@pytest.mark.parametrize(
+    ("profile", "unconditional_assertion"),
+    [("public-text-8", False), ("public-text-8", True), ("public-text-9", True)],
+)
 async def test_paragraph_editorial_covers_all_body_units_before_disposition(
-    tmp_path, monkeypatch, unconditional_assertion
+    tmp_path, monkeypatch, profile, unconditional_assertion
 ):
-    monkeypatch.setenv(PUBLIC_TEXT_ENV, "public-text-8")
+    monkeypatch.setenv(PUBLIC_TEXT_ENV, profile)
     monkeypatch.setattr(Workspace, "read_bytes", lambda *_: CODE.encode())
     monkeypatch.setattr(
         "reviewforge.review_delivery.integration.conversation_protocols",

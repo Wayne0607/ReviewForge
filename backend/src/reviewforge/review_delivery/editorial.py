@@ -10,6 +10,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from .contracts import REVISION_REQUEST_FIELDS, binding_digest
+from .decision_reason import (
+    DECISION_REASON_CHECK,
+    DECISION_REASON_PROMPT,
+    DECISION_REASON_TOOLS,
+    validate_decision_reason,
+)
 from .tools import REFS, STR, spec
 
 EDITORIAL_PROMPT = """You independently check the exact wording of an existing review comment.
@@ -268,11 +274,16 @@ class EditorialCheck:
         return [source["id"] for source in self.task.get("originals", [])]
 
     @property
+    def evidence_ids(self) -> list[str]:
+        return [*self.original_ids, *(item["source_id"] for item in self.task.get("literal_checks", []))]
+
+    @property
     def prompt(self) -> str:
         return {
             ASSERTION_SELECTION: ASSERTION_SELECTION_PROMPT,
             ASSERTION_CHECK: ASSERTION_CHECK_PROMPT,
             PARAGRAPH_CHECK: PARAGRAPH_CHECK_PROMPT,
+            DECISION_REASON_CHECK: DECISION_REASON_PROMPT,
         }.get(self.task.get("phase"), EDITORIAL_PROMPT)
 
     @property
@@ -281,6 +292,7 @@ class EditorialCheck:
             ASSERTION_SELECTION: ASSERTION_SELECTION_TOOLS,
             ASSERTION_CHECK: ASSERTION_CHECK_TOOLS,
             PARAGRAPH_CHECK: PARAGRAPH_CHECK_TOOLS,
+            DECISION_REASON_CHECK: DECISION_REASON_TOOLS,
         }.get(self.task.get("phase"), EDITORIAL_TOOLS)
 
     def tool_argument_error(self, args: dict[str, Any], path, message: str) -> str:
@@ -438,6 +450,9 @@ class EditorialCheck:
             raise ValueError("editorial decision must cite supplied originals")
 
     def validate(self, result: dict[str, Any]) -> None:
+        if self.task.get("phase") == DECISION_REASON_CHECK:
+            validate_decision_reason(self.task, result, self.evidence_ids)
+            return
         if self.task.get("phase") == ASSERTION_SELECTION:
             self._validate_selection(result)
             return

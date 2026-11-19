@@ -22,6 +22,7 @@ from .contracts import (
     delivery_kernel_digest,
     render_public_text,
 )
+from .decision_reason import DECISION_REASON_CHECK, operative_fields
 from .editorial import EditorialCheck, EditorialCheckRequiredError, EditorialTextWithheldError
 from .evidence import manifest_digest, validate_absence
 
@@ -776,12 +777,16 @@ class DeliveryStore:
             verifier = self.get_verification(check.task["verification_id"])
             if (
                 session["role"] != "editorial"
-                or source_ids != check.original_ids
+                or source_ids != check.evidence_ids
                 or not set(source_ids).issubset(self.delivered_sources(verifier["session_id"]))
             ):
                 raise ValueError("editorial originals differ from independent verifier deliveries")
             for source_id in source_ids:
-                if not _is_original_material(self.get_source(source_id)):
+                source = self.get_source(source_id)
+                if not _is_original_material(source) and not (
+                    check.task.get("phase") == DECISION_REASON_CHECK
+                    and source["metadata"].get("metadata", {}).get("check_type") == "closed-text-1"
+                ):
                     raise ValueError("editorial delivery requires original evidence")
                 self.db.execute("INSERT OR IGNORE INTO deliveries VALUES (?,?)", (session["id"], source_id))
 
@@ -1047,6 +1052,22 @@ class DeliveryStore:
             if self.binding.amendment_public_text:
                 if not source_ids:
                     raise ValueError("challenge requires original counterevidence")
+                if (
+                    self.binding.paragraph_editorial_public_text
+                    and self.db.execute(
+                        "SELECT 1 FROM verifications WHERE finding_id=? AND finding_revision=? AND status='paused'",
+                        (finding_id, finding["revision"]),
+                    ).fetchone()
+                ):
+                    previous = {
+                        self.get_source(source_id)["sha256"]
+                        for source_id in [*finding["source_ids"], *self._known_original_ids({"finding_id": finding_id})]
+                    }
+                    supplied = [self.get_source(source_id) for source_id in source_ids]
+                    if not any(
+                        _is_original_material(source) and source["sha256"] not in previous for source in supplied
+                    ):
+                        raise ValueError("a paused verification requires genuinely new original material")
                 target = self.get_finding_revision(finding_id, baseline["finding_revision"]) if baseline else finding
                 claim = target["claim"]
                 original_ids = baseline["source_ids"] if baseline else []
@@ -1502,6 +1523,8 @@ class DeliveryStore:
         change_reviews: list[dict[str, Any]] | None = None,
         prior_approval_review: dict[str, Any] | None = None,
         premise_reviews: list[dict[str, Any]] | None = None,
+        editorial_disposition: bool = False,
+        editorial_prior_reason: bool = False,
     ) -> dict[str, Any]:
         exact = self.binding.exact_public_text
         amendment = self.binding.amendment_public_text
@@ -1696,6 +1719,37 @@ class DeliveryStore:
                     sources,
                     approval_basis,
                     has_title=bool(finding["claim"].get("title")),
+                )
+            if (
+                self.binding.decision_reason_public_text
+                and not editorial_disposition
+                and (
+                    recovery
+                    or any(
+                        amendment_context[key]
+                        for key in ("previous_candidate", "approved_baseline", "inherited_premises")
+                    )
+                )
+            ):
+                self._require_decision_reason_check(
+                    task,
+                    verdict,
+                    text,
+                    amendment_context["approved_baseline"],
+                    sources,
+                    {
+                        "source_ids": ids,
+                        "reason": None if revision_request else reason,
+                        "missing_fact": missing_fact,
+                        "recovery_condition": recovery_condition,
+                        "approval_basis": approval_basis,
+                        "change_reviews": change_reviews,
+                        "premise_reviews": premise_reviews,
+                        "prior_approval_review": prior_approval_review,
+                        "absence_claims": premises,
+                        "revision_request": revision_request,
+                        "editorial_prior_reason": editorial_prior_reason,
+                    },
                 )
             if previous:
                 prior = self.get_verdict(previous["id"])
@@ -1895,11 +1949,54 @@ class DeliveryStore:
         ).fetchone()
         if not row:
             raise EditorialCheckRequiredError(check)
-        if set(self.delivered_sources(check.session_id)) != set(check.original_ids):
+        if set(self.delivered_sources(check.session_id)) != set(check.evidence_ids):
             raise ValueError("editorial check lacks independent original delivery")
         result = json.loads(row[0])["result"]
         check.validate(result)
         return result
+
+    def _require_decision_reason_check(self, task, verdict, text, baseline, sources, fields) -> None:
+        assessed = operative_fields(fields)
+        if not assessed:
+            return
+        originals, literal_checks = [], []
+        for source_id, source in sorted(sources.items()):
+            if _is_original_material(source):
+                originals.append({**source, "content": source["content"].decode("utf-8")})
+            elif source["metadata"].get("metadata", {}).get("check_type") == "closed-text-1":
+                proof = json.loads(source["content"])
+                literal_checks.append(
+                    {
+                        "source_id": source_id,
+                        "sha256": source["sha256"],
+                        "side": source["snapshot_side"],
+                        **{key: proof[key] for key in ("glob", "literal", "complete", "case_sensitive")},
+                        "match_count": len(proof["matches"]),
+                        "file_count": len(proof["files"]),
+                    }
+                )
+        check = EditorialCheck(
+            {
+                "target": "decision_reason",
+                "phase": DECISION_REASON_CHECK,
+                "finding_id": task["finding_id"],
+                "finding_revision": task["finding_revision"],
+                "verification_id": task["id"],
+                "verdict": verdict,
+                "public_text": text,
+                "approved_baseline_text": baseline["text"] if baseline else None,
+                "fields": assessed,
+                "originals": originals,
+                "literal_checks": literal_checks,
+            }
+        )
+        result = self._editorial_result(check)
+        if result["verdict"] != "supported":
+            raise EditorialTextWithheldError(check, result)
+
+    def pause_verification(self, task_id: str) -> None:
+        with self._tx():
+            self.db.execute("UPDATE verifications SET status='paused' WHERE id=? AND status='open'", (task_id,))
 
     def get_outbox(self, finding_id: str) -> dict[str, Any] | None:
         row = self.db.execute(

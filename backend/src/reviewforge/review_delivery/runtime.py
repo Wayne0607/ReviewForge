@@ -47,6 +47,12 @@ from .context import (
     reading_cycle,
     resident_sources,
 )
+from .decision_reason import (
+    CORRECT_DECISION_REASON,
+    CORRECT_DECISION_REASON_TOOL,
+    DECISION_REASON_CHECK,
+    apply_reason_edits,
+)
 from .editorial import (
     EDITORIAL_REVISION,
     EditorialCheckRequiredError,
@@ -69,6 +75,7 @@ from .tools import (
 )
 
 VERDICT_ACTIONS = {"submit_verdict", "approve_public_text", "request_finding_revision"}
+EDITORIAL_VERIFICATION_PAUSED = "editorial_verification_paused"
 
 
 def _json(value: Any) -> str:
@@ -173,6 +180,8 @@ class DeliveryRuntime:
             return LEAD
         if role == "research":
             return RESEARCH
+        if self.store.binding.decision_reason_public_text:
+            return [*VERIFY_INHERITED_PREMISES_PUBLIC_TEXT, CORRECT_DECISION_REASON_TOOL]
         if self.store.binding.inherited_premises:
             return VERIFY_INHERITED_PREMISES_PUBLIC_TEXT
         if self.store.binding.amendment_public_text:
@@ -240,7 +249,14 @@ class DeliveryRuntime:
             finding = self.store.get_finding(verification["finding_id"])
             if verification["finding_revision"] == finding["revision"]:
                 latest[finding["id"]] = verification
-        unresolved = [v for v in latest.values() if v["status"] in {"open", "needs_evidence", "revise"}]
+        unresolved = []
+        for verification in latest.values():
+            if verification["status"] in {"open", "needs_evidence", "revise"}:
+                unresolved.append(verification)
+            elif verification["status"] == "paused":
+                events = self._events(verification["session_id"])
+                pause = next(event["result"] for event in reversed(events) if event["type"] == "complete")
+                unresolved.append({**verification, "pause": pause})
         unresolved_research = [r for r in self.store.list_research() if r["status"] == "open"]
         unresolved_findings = [
             self._finding_view(f)
@@ -415,13 +431,32 @@ class DeliveryRuntime:
         return await self._session(item["session_id"], "verifier", _json(context), item["id"])
 
     async def _verification_result(self, item):
-        if item["status"] == "open":
+        if item["status"] in {"open", "paused"}:
             return await self._verify(item)
         if self.store.binding.exact_public_text:
             return self.store.verdict_for_task(item["id"])
         return item
 
-    async def _record_verdict(self, task_id, verdict, **fields):
+    def _paused_verification(self, task_id, reason, editorial_session_id, objections=()):
+        task = self.store.get_verification(task_id)
+        return {
+            "status": "partial",
+            "error_code": EDITORIAL_VERIFICATION_PAUSED,
+            "reason": reason,
+            "verification_id": task_id,
+            "finding_id": task["finding_id"],
+            "finding_revision": task["finding_revision"],
+            "editorial_session_id": editorial_session_id,
+            "objections": list(objections),
+            "recovery": "Use challenge_finding with a new relevant original, or submit a substantive new draft.",
+        }
+
+    def _session_result(self, role, task_id, result):
+        if role == "verifier" and result.get("error_code") == EDITORIAL_VERIFICATION_PAUSED:
+            self.store.pause_verification(task_id)
+        return result
+
+    async def _record_verdict(self, task_id, verdict, *, session, invocation, correcting_reason=False, **fields):
         while True:
             try:
                 return self.store.record_verdict(task_id, verdict, **fields)
@@ -430,12 +465,53 @@ class DeliveryRuntime:
                 self.store.create_session("editorial", session_id=check.session_id)
                 result = await self._session(check.session_id, "editorial", _json(check.task), editorial_check=check)
                 if result.get("status") == "partial":
+                    if self.store.binding.paragraph_editorial_public_text:
+                        objections = next(
+                            (
+                                event["objections"]
+                                for event in reversed(self._events(session))
+                                if event["type"] == "reason_repair"
+                            ),
+                            (),
+                        )
+                        return self._paused_verification(
+                            task_id,
+                            "The frozen editorial session did not return a valid decision.",
+                            check.session_id,
+                            objections,
+                        )
                     return {
                         "error": "The independent editorial session did not return a valid decision.",
                         "editorial_session_id": check.session_id,
                     }
             except EditorialTextWithheldError as exc:
                 objection = exc.result
+                if exc.check.task.get("phase") == DECISION_REASON_CHECK:
+                    if correcting_reason:
+                        return self._paused_verification(
+                            task_id,
+                            "The corrected decision explanations did not pass independent verification.",
+                            exc.check.session_id,
+                            objection["objections"],
+                        )
+                    field_ids = [field["field_id"] for field in exc.check.task["fields"]]
+                    repair = {
+                        "type": "reason_repair",
+                        "invocation": invocation,
+                        "verdict": verdict,
+                        "proposal": fields,
+                        "field_ids": field_ids,
+                        "editorial_session_id": exc.check.session_id,
+                        "objections": objection["objections"],
+                    }
+                    self._append(session, repair, "reason_repair")
+                    return {
+                        "error": "Independently checked public text and evidence remain frozen. "
+                        "Correct the saved decision explanations with correct_decision_reason.",
+                        "editable_field_ids": field_ids,
+                        "editorial_session_id": exc.check.session_id,
+                        "objections": objection["objections"],
+                    }
                 if exc.check.task["target"] == "approved_baseline" and objection["verdict"] == "revise":
                     fields["prior_approval_review"] = {
                         "verdict_id": fields["prior_approval_review"]["verdict_id"],
@@ -444,12 +520,17 @@ class DeliveryRuntime:
                         "affected_text": objection["affected_text"],
                         "source_ids": objection["source_ids"],
                     }
+                    fields["editorial_prior_reason"] = True
                 elif (
                     exc.check.task["target"] == "candidate"
                     and not self.store.verification_amendment(task_id)["approved_baseline"]
                 ):
                     verdict = objection["verdict"]
-                    fields = {"source_ids": objection["source_ids"], "absence_claims": []}
+                    fields = {
+                        "source_ids": objection["source_ids"],
+                        "absence_claims": [],
+                        "editorial_disposition": True,
+                    }
                     if verdict == "revise":
                         fields["revision_request"] = {key: objection[key] for key in EDITORIAL_REVISION}
                     else:
@@ -489,12 +570,16 @@ class DeliveryRuntime:
             prompts["verifier"] += INHERITED_PREMISES_VERIFY_PROMPT
         model = self.models[model_role].bind_tools(self._session_specs(role, editorial_check), tool_choice="auto")
         failed = None
-        failures = 0
+        failures = sum(event["type"] == "exchange_done" for event in self._events(session)) if editorial_check else 0
         while True:
             events = self._events(session)
             completed = next((e for e in reversed(events) if e.get("type") in {"complete", "editorial_halt"}), None)
             if completed:
-                return completed["result"]
+                return self._session_result(role, task_id, completed["result"])
+            if editorial_check and failures >= 3:
+                result = {"status": "partial", "reason": "editorial decision failed validation"}
+                self._append(session, {"type": "editorial_halt", "result": result}, "editorial_halt")
+                return result
             halted = next(
                 (e["reading_cycle"] for e in reversed(events) if e.get("reading_cycle", {}).get("status") == "halt"),
                 None,
@@ -508,6 +593,17 @@ class DeliveryRuntime:
                 (e for e in events if e.get("type") == "response" and last and e["request_id"] == last["id"]), None
             )
             done = any(e.get("type") == "exchange_done" and last and e["request_id"] == last["id"] for e in events)
+            repair = next((event for event in reversed(events) if event["type"] == "reason_repair"), None)
+            correcting = repair and last and last["id"] != repair["invocation"].split(":", 1)[0]
+            if correcting and done:
+                result = self._paused_verification(
+                    task_id,
+                    "The verifier did not supply an admissible reason correction.",
+                    repair["editorial_session_id"],
+                    repair["objections"],
+                )
+                self._append(session, {"type": "complete", "result": result}, "complete")
+                return self._session_result(role, task_id, result)
             if last is None or done:
                 previous = []
                 delivered = []
@@ -528,7 +624,7 @@ class DeliveryRuntime:
                 delivered = list(dict.fromkeys([*delivered, *retained]))
                 receipt_fields = {}
                 if editorial_check:
-                    delivered = editorial_check.original_ids
+                    delivered = editorial_check.evidence_ids
                 elif self.paged_evidence:
                     compact, delivered = self._partition_delivery(delivered)
                     receipt_fields["receipt_source_ids"] = compact
@@ -571,6 +667,7 @@ class DeliveryRuntime:
                 self._append(session, last, "request:" + request_id)
                 response_event = None
             request_id = last["id"]
+            correcting = repair and request_id != repair["invocation"].split(":", 1)[0]
             if response_event is None:
                 options = {}
                 if protocol.get("provider") == "opencode-go":
@@ -632,7 +729,7 @@ class DeliveryRuntime:
                         if existing.get("finished"):
                             result = existing["result"]
                             self._append(session, {"type": "complete", "result": result}, "complete")
-                            return result
+                            return self._session_result(role, task_id, result)
                         outcomes.append(existing)
                         continue
                     try:
@@ -640,6 +737,8 @@ class DeliveryRuntime:
                             raise ValueError("choose one public-text disposition for this finding")
                         if conflicting_checks:
                             raise ValueError("submit exactly one editorial decision")
+                        if correcting and len(calls) != 1:
+                            raise ValueError("submit exactly one correction to the saved decision reasons")
                         result, source_ids, finished = await self._tool(
                             role,
                             session,
@@ -676,7 +775,7 @@ class DeliveryRuntime:
                     outcomes.append(receipt)
                     if finished:
                         self._append(session, {"type": "complete", "result": result}, "complete")
-                        return result
+                        return self._session_result(role, task_id, result)
                 all_failed = all(not e["ok"] for e in outcomes)
                 calls_signature = _json([{"name": c["name"], "args": c.get("args")} for c in calls])
             cycle = self._read_cycle(session, calls, outcomes) if calls else None
@@ -691,17 +790,14 @@ class DeliveryRuntime:
                 failures = failures + 1 if editorial_check or failed == calls_signature else 1
                 failed = calls_signature
                 if failures >= 3:
+                    if editorial_check:
+                        # The failed exchange count is already durable. Persist the halt at the next loop boundary.
+                        continue
                     result = {
                         "status": "partial",
-                        "reason": (
-                            "editorial decision failed validation"
-                            if editorial_check
-                            else "repeated identical failed tool batch"
-                        ),
+                        "reason": "repeated identical failed tool batch",
                         "batch": calls_signature,
                     }
-                    if editorial_check:
-                        self._append(session, {"type": "editorial_halt", "result": result}, "editorial_halt")
                     return result
             else:
                 failures, failed = 0, None
@@ -817,6 +913,13 @@ class DeliveryRuntime:
                 else error.message
             )
             raise ValueError("invalid tool arguments: " + details)
+        repair = None
+        if role == "verifier" and self.store.binding.decision_reason_public_text:
+            repair = next(
+                (event for event in reversed(self._events(session)) if event["type"] == "reason_repair"), None
+            )
+            if repair and invocation != repair["invocation"] and name != CORRECT_DECISION_REASON:
+                raise ValueError("the saved verdict proposal only accepts correct_decision_reason")
         if role == "editorial":
             editorial_check.validate(args)
             return args, [], True
@@ -990,6 +1093,23 @@ class DeliveryRuntime:
                 raise ValueError("research source not delivered to this session")
             self.store.complete_research(task_id, args)
             return args, [], True
+        if role == "verifier" and name == CORRECT_DECISION_REASON:
+            if repair is None:
+                raise ValueError("there is no saved decision reason correction to make")
+            proposal = apply_reason_edits(repair["proposal"], repair["field_ids"], args["edits"])
+            result = await self._record_verdict(
+                task_id,
+                repair["verdict"],
+                session=session,
+                invocation=invocation,
+                correcting_reason=True,
+                **proposal,
+            )
+            if result.get("status") == "partial":
+                return result, [], True
+            if self.publisher:
+                await self.publisher()
+            return result, [], True
         if role == "verifier" and name in VERDICT_ACTIONS:
             for side in {claim["scope"]["side"] for claim in args["absence_claims"]}:
                 workspace = self.gateway.workspace if side == "head" else self.gateway.base_workspace
@@ -1009,6 +1129,8 @@ class DeliveryRuntime:
             result = await self._record_verdict(
                 task_id,
                 verdict,
+                session=session,
+                invocation=invocation,
                 source_ids=args["source_ids"],
                 missing_fact=args.get("missing_fact"),
                 attempted=args.get("attempted"),
@@ -1026,6 +1148,8 @@ class DeliveryRuntime:
             )
             if result.get("error"):
                 return result, [], False
+            if result.get("status") == "partial":
+                return result, [], True
             if self.publisher:
                 await self.publisher()
             return result, [], True

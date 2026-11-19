@@ -810,7 +810,13 @@ class DeliveryRuntime:
             raise ValueError(f"unknown or unavailable tool: {name}")
         errors = sorted(Draft202012Validator(schema).iter_errors(args), key=lambda error: str(list(error.path)))
         if errors:
-            raise ValueError("invalid tool arguments: " + errors[0].message)
+            error = errors[0]
+            details = (
+                editorial_check.tool_argument_error(args, error.path, error.message)
+                if editorial_check
+                else error.message
+            )
+            raise ValueError("invalid tool arguments: " + details)
         if role == "editorial":
             editorial_check.validate(args)
             return args, [], True

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterator
 from copy import deepcopy
@@ -174,8 +175,50 @@ _PARAGRAPH_REVIEW_FIELDS = {
     "unit_id": STR,
     "governing_conditions": {"type": "array", "items": _GOVERNING_CONDITION},
     "original_excerpts": _ASSERTION_REVIEW["properties"]["original_excerpts"],
-    "premise_ids": {**REFS, "description": "Inherited dispute IDs this objection addresses, or [] if unrelated."},
+    "premise_ids": {
+        **REFS,
+        "description": "Inherited dispute IDs for an objection. Use [] for an unrelated objection. "
+        "Omit on supported or non_assertive.",
+    },
 }
+
+_PARAGRAPH_COMMON_FIELDS = ("unit_id", "verdict", "reason", "governing_conditions")
+_PARAGRAPH_DISPOSITION_FIELDS = {
+    "supported": ("source_ids", "original_excerpts"),
+    "non_assertive": (),
+    "revise": ("premise_ids", "source_ids", *EDITORIAL_REVISION),
+    "needs_evidence": ("premise_ids", "source_ids", "affected_text", "missing_fact", "recovery_condition"),
+}
+_PARAGRAPH_EXAMPLE_FIELDS = {
+    "source_ids": ["<provided original ID>"],
+    "original_excerpts": [{"source_id": "<provided original ID>", "text": "<verbatim original excerpt>"}],
+    "premise_ids": [],
+    "affected_text": "<verbatim words from this unit>",
+    "counterexample": "<concrete counterexample supported by the originals>",
+    "revision_direction": "<exact change needed>",
+    "narrower_defect": "<narrower supported defect>",
+    "narrower_source_ids": ["<provided original ID>"],
+    "missing_fact": "<fact the originals do not establish>",
+    "recovery_condition": "<new original needed to establish that fact>",
+}
+
+
+def _paragraph_row_shape(row: dict[str, Any]) -> tuple[set[str], str]:
+    verdict = row.get("verdict")
+    if not isinstance(verdict, str) or verdict not in _PARAGRAPH_DISPOSITION_FIELDS:
+        verdict = "supported"
+    disposition_fields = _PARAGRAPH_DISPOSITION_FIELDS[verdict]
+    example = {
+        "unit_id": row.get("unit_id", "<supplied unit ID>"),
+        "verdict": verdict,
+        "reason": "<explain the decision for this exact unit>",
+        "governing_conditions": [],
+        **{key: _PARAGRAPH_EXAMPLE_FIELDS[key] for key in disposition_fields},
+    }
+    allowed = {*_PARAGRAPH_COMMON_FIELDS, *disposition_fields}
+    guidance = f"Allowed fields for {verdict} are {', '.join(example)}. Example row {json.dumps(example)}."
+    return allowed, guidance
+
 
 PARAGRAPH_CHECK_TOOLS = [
     spec(
@@ -187,7 +230,7 @@ PARAGRAPH_CHECK_TOOLS = [
                 "items": {
                     "type": "object",
                     "properties": _PARAGRAPH_REVIEW_FIELDS,
-                    "required": ["unit_id", "verdict", "reason", "governing_conditions"],
+                    "required": list(_PARAGRAPH_COMMON_FIELDS),
                     "additionalProperties": False,
                 },
             },
@@ -239,6 +282,18 @@ class EditorialCheck:
             ASSERTION_CHECK: ASSERTION_CHECK_TOOLS,
             PARAGRAPH_CHECK: PARAGRAPH_CHECK_TOOLS,
         }.get(self.task.get("phase"), EDITORIAL_TOOLS)
+
+    def tool_argument_error(self, args: dict[str, Any], path, message: str) -> str:
+        if self.task.get("phase") != PARAGRAPH_CHECK:
+            return message
+        rows = args.get("unit_reviews")
+        row = {}
+        if list(path)[:1] == ["unit_reviews"] and len(path) > 1 and isinstance(rows, list):
+            index = path[1]
+            if isinstance(index, int) and 0 <= index < len(rows) and isinstance(rows[index], dict):
+                row = rows[index]
+        _, guidance = _paragraph_row_shape(row)
+        return f"{message}. {guidance}"
 
     def selection(self) -> EditorialCheck:
         disputes = {premise["premise_id"]: premise for premise in self.task["inherited_premises"]}
@@ -341,6 +396,19 @@ class EditorialCheck:
         premise_ids = {premise["premise_id"] for premise in self.task["disputes"]}
         for row in reviews:
             position, unit = units[row["unit_id"]]
+            verdict = row["verdict"]
+            if verdict in {"supported", "non_assertive"} and row.get("premise_ids") == []:
+                # Ignore the empty list for validation while preserving the original receipt.
+                row = {key: value for key, value in row.items() if key != "premise_ids"}
+            allowed, guidance = _paragraph_row_shape(row)
+            missing, unexpected = allowed - row.keys(), row.keys() - allowed
+            if missing or unexpected:
+                problems = []
+                if missing:
+                    problems.append(f"Missing fields {', '.join(sorted(missing))}.")
+                if unexpected:
+                    problems.append(f"Unexpected fields {', '.join(sorted(unexpected))}.")
+                raise ValueError(f"Paragraph unit {row['unit_id']}. {' '.join(problems)} {guidance}")
             conditions = row["governing_conditions"]
             for condition in conditions:
                 prior_position, prior = units.get(condition["unit_id"], (position + 1, {"text": ""}))
@@ -348,18 +416,16 @@ class EditorialCheck:
                     raise ValueError("a governing condition must appear in the same unit or earlier in this paragraph")
             if not row["reason"].strip():
                 raise ValueError("paragraph decisions require an explanation for each unit")
-            if row["verdict"] == "non_assertive":
-                if set(row) != {"unit_id", "verdict", "reason", "governing_conditions"} or conditions:
+            if verdict == "non_assertive":
+                if conditions:
                     raise ValueError("a non-assertive unit only needs an explanation")
                 continue
             check = EditorialCheck({"phase": ASSERTION_CHECK, "units": [unit], "originals": self.task["originals"]})
-            if row["verdict"] == "supported":
+            if verdict == "supported":
                 review = {key: value for key, value in row.items() if key not in {"verdict", "governing_conditions"}}
-                if set(review) != {"unit_id", "reason", "source_ids", "original_excerpts"}:
-                    raise ValueError("supported paragraph units require cited original excerpts")
                 check.validate({"verdict": "supported", "reason": row["reason"], "unit_reviews": [review]})
             else:
-                if "premise_ids" not in row or not set(row["premise_ids"]).issubset(premise_ids):
+                if not set(row["premise_ids"]).issubset(premise_ids):
                     raise ValueError("paragraph objections must identify applicable inherited disputes, or []")
                 check.validate(self.objection(row))
 

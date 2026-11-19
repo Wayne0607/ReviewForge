@@ -111,11 +111,41 @@ async def test_paragraph_editorial_covers_all_body_units_before_disposition(
                     rows.pop()
                 else:
                     assert "exactly one decision" in last_result(messages)["error"]
+            if name == "body:1" and not unconditional_assertion:
+                # The saved provider exchange first omitted source_ids, then supplied
+                # them while retaining the same redundant empty premise_ids on support.
+                for row in rows:
+                    row["premise_ids"] = []
+                if len(prior) == 1:
+                    rows[0].pop("source_ids")
+                else:
+                    feedback = last_result(messages)["error"]
+                    assert "Missing fields source_ids." in feedback
+                    assert "Unexpected fields premise_ids." not in feedback
+                    assert "Allowed fields for supported" in feedback and '"original_excerpts"' in feedback
+            if not unconditional_assertion and name == "body:3":
+                if len(prior) == 1:
+                    rows[0]["premise_ids"] = [task["disputes"][0]["premise_id"]]
+                else:
+                    feedback = last_result(messages)["error"]
+                    assert "Unexpected fields premise_ids." in feedback
+                    assert "Allowed fields for non_assertive" in feedback
+                    assert f'"unit_id": "{rows[0]["unit_id"]}"' in feedback
+            if name == "title":
+                if len(prior) == 1:
+                    rows[0]["unused_annotation"] = "extra"
+                else:
+                    feedback = last_result(messages)["error"]
+                    assert "unused_annotation" in feedback
+                    assert "Allowed fields for supported" in feedback and "Example row" in feedback
             if SCOPED_CONSEQUENCE in exact:
                 if len(prior) == 1:
                     rows[0]["governing_conditions"] = [{"unit_id": rows[1]["unit_id"], "text": SCOPED_CONSEQUENCE}]
-                else:
+                elif len(prior) == 2:
                     assert "same unit or earlier" in last_result(messages)["error"]
+                    rows[1]["original_excerpts"][0]["text"] = "Text absent from the supplied original"
+                else:
+                    assert "exact excerpts of cited originals" in last_result(messages)["error"]
             return call("submit_paragraph_check", {"unit_reviews": rows}, turn)
 
         revision, sid = task["revision"], task["lead_source_ids"][0]
@@ -192,6 +222,8 @@ async def test_paragraph_editorial_covers_all_body_units_before_disposition(
                 first = next(turn for turn in turns if turn["type"] == "request")
                 input_task = json.loads(first["messages"][1]["data"]["content"])
                 (complete,) = [turn["result"] for turn in turns if turn["type"] == "complete"]
+                if not unconditional_assertion and input_task["paragraph_id"] == "body:1":
+                    assert all(row["premise_ids"] == [] for row in complete["unit_reviews"])
                 expected_unit_ids.update(unit["unit_id"] for unit in input_task["units"])
                 assert checked_unit_ids.isdisjoint(row["unit_id"] for row in complete["unit_reviews"])
                 checked_unit_ids.update(row["unit_id"] for row in complete["unit_reviews"])

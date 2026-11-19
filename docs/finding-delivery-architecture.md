@@ -57,10 +57,18 @@ Completed original-source responses become available to an agent for citation af
 
 Startup failures write a current partial report. A normal retry preserves accepted verdicts and recovers existing outbox work. Existing reject/needs-evidence corrections for the known frozen run can be recovered before the open/current-head gate for new investigation. Two controllers cannot run the same frozen review concurrently.
 
+### Reviewing an amendment to a finding
+
+On a new `review_delivery` run, set `REVIEWFORGE_DELIVERY_VERDICT_TEXT=public-text-4` to enable amendment review. Each independent verification freezes the candidate text, the preceding draft and its disposition, the effective approved version, and the last published approval when available. The verifier receives the exact changes between distinct texts. A new approval must cover every change with an explanation and citations to evidence received in that verifier's own session. This also applies when the previous draft was withheld before the first publication.
+
+If the candidate fails, the verifier separately assesses an existing approval. Retaining a sound public version leaves its comment in place. Invalidating that version requires evidence and the exact affected wording from the approved text, and issues a correction on the existing comment. A successful amendment uses the existing comment ID. The report exposes the current candidate's state and its effective approval separately. A withheld candidate can remain unresolved while an earlier comment stays valid.
+
+For a v4 missing-evidence verdict, the ledger derives `attempted` from delivered sources in the independent session. It records the snapshot side and original ranges, literal check scopes and counts, and other receipt IDs. The model supplies the missing fact and recovery condition. Check artifacts retain their own completeness and gap counts. These records describe the evidence available to the verifier, while the verifier remains responsible for interpreting its meaning.
+
 ### Supplying material for a current finding
 
 Use the run directory, finding ID and revision, and current verdict ID from the local report. For `needs_evidence`,
-the verdict identifies the fact to establish. With `public-text-3`, the same command also accepts a current `revise`
+the verdict identifies the fact to establish. With `public-text-3` or `public-text-4`, the same command also accepts a current `revise`
 verdict when the submitter names the disputed premise of the original public text in `--disputed-premise`.
 Capture the versioned external document as UTF-8 and use the SHA-256 of its exact bytes.
 

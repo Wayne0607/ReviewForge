@@ -9,7 +9,11 @@ from typing import Any
 PUBLIC_TEXT_CONTRACT = "public-text-1"
 GROUNDED_PUBLIC_TEXT_CONTRACT = "public-text-2"
 GROUNDED_REVISION_PUBLIC_TEXT_CONTRACT = "public-text-3"
-GROUNDED_PUBLIC_TEXT_CONTRACTS = frozenset({GROUNDED_PUBLIC_TEXT_CONTRACT, GROUNDED_REVISION_PUBLIC_TEXT_CONTRACT})
+AMENDMENT_PUBLIC_TEXT_CONTRACT = "public-text-4"
+GROUNDED_REVISION_PUBLIC_TEXT_CONTRACTS = frozenset(
+    {GROUNDED_REVISION_PUBLIC_TEXT_CONTRACT, AMENDMENT_PUBLIC_TEXT_CONTRACT}
+)
+GROUNDED_PUBLIC_TEXT_CONTRACTS = GROUNDED_REVISION_PUBLIC_TEXT_CONTRACTS | {GROUNDED_PUBLIC_TEXT_CONTRACT}
 PUBLIC_TEXT_CONTRACTS = GROUNDED_PUBLIC_TEXT_CONTRACTS | {PUBLIC_TEXT_CONTRACT}
 PUBLIC_TEXT_ENV = "REVIEWFORGE_DELIVERY_VERDICT_TEXT"
 CORRECTION_VERDICTS = frozenset({"reject", "needs_evidence", "revise"})
@@ -85,7 +89,11 @@ class Binding:
 
     @property
     def grounded_revision(self) -> bool:
-        return self.verdict_text_contract == GROUNDED_REVISION_PUBLIC_TEXT_CONTRACT
+        return self.verdict_text_contract in GROUNDED_REVISION_PUBLIC_TEXT_CONTRACTS
+
+    @property
+    def amendment_public_text(self) -> bool:
+        return self.verdict_text_contract == AMENDMENT_PUBLIC_TEXT_CONTRACT
 
     @property
     def revision_request_fields(self) -> tuple[str, ...]:

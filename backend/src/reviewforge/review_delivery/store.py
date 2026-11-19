@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +66,88 @@ def _validate_approval_basis(basis: Any, sources: dict[str, Any]) -> None:
             raise ValueError(f"approval_basis.{key} must cite evidence in this verdict's source_ids")
     if not any(_is_pinned_original(sources[ref]) for ref in basis["trigger_source_ids"]):
         raise ValueError("approval_basis.trigger_source_ids must include pinned original triggering code")
+
+
+def _public_text_changes(text: str, comparisons: dict[str, dict[str, Any] | None]) -> list[dict[str, Any]]:
+    proposed = text.splitlines(keepends=True)
+    changes = []
+    seen = {text}
+    for name, comparison in comparisons.items():
+        if comparison is None or comparison["text"] in seen:
+            continue
+        seen.add(comparison["text"])
+        prior = comparison["text"].splitlines(keepends=True)
+        matcher = SequenceMatcher(None, prior, proposed, autojunk=False)
+        for index, (operation, i, j, a, b) in enumerate(matcher.get_opcodes(), 1):
+            if operation != "equal":
+                changes.append(
+                    {
+                        "id": f"{name}:{index}",
+                        "against": name,
+                        "before": "".join(prior[i:j]),
+                        "after": "".join(proposed[a:b]),
+                    }
+                )
+    return changes
+
+
+def _validate_amendment_citations(review: dict[str, Any], sources: dict[str, Any]) -> None:
+    reason, refs = review["reason"], review["source_ids"]
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("amendment review requires a concrete reason")
+    if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) or ref not in sources for ref in refs):
+        raise ValueError("amendment review must cite delivered evidence in this verdict's source_ids")
+    if not any(_is_original_material(sources[ref]) for ref in refs):
+        raise ValueError("amendment review must cite original evidence")
+
+
+def _validate_amendment_verdict(
+    verdict: str,
+    context: dict[str, Any],
+    proposed_text: str,
+    change_reviews: list[dict[str, Any]] | None,
+    prior_review: dict[str, Any] | None,
+    sources: dict[str, Any],
+) -> None:
+    if verdict == "accept":
+        expected = {change["id"] for change in context["changes"]}
+        reviews = [] if change_reviews is None else change_reviews
+        if not isinstance(reviews, list) or any(
+            not isinstance(review, dict)
+            or set(review) != {"change_id", "reason", "source_ids"}
+            or not isinstance(review["change_id"], str)
+            for review in reviews
+        ):
+            raise ValueError("change_reviews requires change IDs, reasons and delivered sources")
+        reviewed = {review["change_id"] for review in reviews}
+        if reviewed != expected or len(reviews) != len(expected):
+            raise ValueError("amended approval requires exactly one review for every frozen text change")
+        for review in reviews:
+            _validate_amendment_citations(review, sources)
+        if prior_review is not None:
+            raise ValueError("prior_approval_review is only accepted when withholding an amendment")
+        return
+    if change_reviews is not None:
+        raise ValueError("change_reviews is only accepted when approving public text")
+    baseline = context["approved_baseline"]
+    if baseline is None:
+        if prior_review is not None:
+            raise ValueError("there is no prior approval to retain or invalidate")
+        return
+    fields = {"verdict_id", "disposition", "reason", "source_ids"}
+    if not isinstance(prior_review, dict) or prior_review.get("verdict_id") != baseline["verdict_id"]:
+        raise ValueError("a withheld amendment must decide the frozen prior approval")
+    disposition = prior_review.get("disposition")
+    if disposition == "invalidate" and set(prior_review) == fields | {"affected_text"}:
+        affected = prior_review["affected_text"]
+        if not isinstance(affected, str) or not affected.strip() or affected not in baseline["text"]:
+            raise ValueError("invalidation requires an exact excerpt of the frozen prior approval")
+    elif disposition == "retain" and set(prior_review) == fields:
+        if proposed_text == baseline["text"]:
+            raise ValueError("retention requires a prior approval with different public text")
+    else:
+        raise ValueError("prior approval requires retain or invalidate, with affected_text only for invalidation")
+    _validate_amendment_citations(prior_review, sources)
 
 
 class DeliveryStore:
@@ -187,6 +270,21 @@ class DeliveryStore:
                     remote_id INTEGER,
                     last_delivered_body TEXT);
                 """)
+                if binding.amendment_public_text:
+                    self.db.executescript("""
+                    CREATE TABLE IF NOT EXISTS verification_amendments (
+                        task_id TEXT PRIMARY KEY REFERENCES verifications(id), context TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS verdict_amendments (
+                        verdict_id TEXT PRIMARY KEY REFERENCES verdicts(id),
+                        change_reviews TEXT, prior_approval_review TEXT);
+                    CREATE TABLE IF NOT EXISTS finding_amendment_approvals (
+                        finding_id TEXT PRIMARY KEY REFERENCES findings(id),
+                        approval_id TEXT REFERENCES verdicts(id),
+                        public_approval_id TEXT REFERENCES verdicts(id),
+                        receipt_verdict_id TEXT REFERENCES verdicts(id),
+                        receipt_status TEXT,
+                        correction_id TEXT REFERENCES verdicts(id));
+                    """)
             with self._tx():
                 value = _json(binding.as_dict())
                 row = self.db.execute("SELECT value FROM binding WHERE id=1").fetchone()
@@ -257,6 +355,12 @@ class DeliveryStore:
             raise ValueError("existing delivery public-text schema is incomplete")
         if binding.grounded_public_text and "verdict_approval_basis" not in tables:
             raise ValueError("existing delivery approval-basis schema is incomplete")
+        if binding.amendment_public_text and not {
+            "verification_amendments",
+            "verdict_amendments",
+            "finding_amendment_approvals",
+        }.issubset(tables):
+            raise ValueError("existing delivery amendment schema is incomplete")
         return cls(database_path, binding, _must_exist=True)
 
     def close(self) -> None:
@@ -420,9 +524,9 @@ class DeliveryStore:
     def list_sources(self) -> list[dict[str, Any]]:
         return [self.get_source(row["id"]) for row in self.db.execute("SELECT id FROM sources ORDER BY rowid")]
 
-    def _accessible_sources(self, session_id: str):
-        """One recovery verifier may read supplements from its own and earlier attempts of this revision."""
-        return self.db.execute(
+    def _accessible_sources(self, session_id: str) -> list[str]:
+        """Scope supplements to a recovery chain or the current proposal's prior approval."""
+        recovery = self.db.execute(
             "SELECT earlier.source_id FROM recovery_evidence AS earlier "
             "JOIN verifications AS prior ON earlier.verification_id=prior.id "
             "JOIN verifications AS current ON current.finding_id=prior.finding_id "
@@ -431,9 +535,25 @@ class DeliveryStore:
             "WHERE current.session_id=? AND earlier.rowid<=active.rowid ORDER BY earlier.rowid",
             (session_id,),
         )
+        ids = [row[0] for row in recovery]
+        if self.binding.amendment_public_text:
+            amendments = self.db.execute(
+                "SELECT r.source_id FROM verifications AS current "
+                "JOIN findings AS f ON f.id=current.finding_id AND f.revision=current.finding_revision "
+                "JOIN finding_amendment_approvals AS active ON active.finding_id=f.id "
+                "JOIN verification_amendments AS a ON a.task_id=current.id "
+                "JOIN json_each(a.context,'$.approved_baseline.source_ids') AS cited "
+                "JOIN recovery_evidence AS r ON r.source_id=cited.value "
+                "JOIN verifications AS origin ON origin.id=r.verification_id AND origin.finding_id=f.id "
+                "WHERE current.session_id=? AND current.status='open' "
+                "AND active.approval_id=json_extract(a.context,'$.approved_baseline.verdict_id') ORDER BY r.rowid",
+                (session_id,),
+            )
+            ids.extend(row[0] for row in amendments if row[0] not in ids)
+        return ids
 
     def list_session_sources(self, session_id: str) -> list[dict[str, Any]]:
-        accessible = {row[0] for row in self._accessible_sources(session_id)}
+        accessible = set(self._accessible_sources(session_id))
         return [
             self.get_source(row["id"])
             for row in self.db.execute(
@@ -444,9 +564,9 @@ class DeliveryStore:
         ]
 
     def require_source_access(self, session_id: str, source_id: str) -> None:
-        if self.db.execute("SELECT 1 FROM recovery_evidence WHERE source_id=?", (source_id,)).fetchone() and all(
-            row[0] != source_id for row in self._accessible_sources(session_id)
-        ):
+        if self.db.execute(
+            "SELECT 1 FROM recovery_evidence WHERE source_id=?", (source_id,)
+        ).fetchone() and source_id not in self._accessible_sources(session_id):
             raise ValueError("unknown source for this session")
 
     def record_delivery(self, session_id: str, source_ids: list[str] | tuple[str, ...]) -> None:
@@ -610,6 +730,49 @@ class DeliveryStore:
     def list_findings(self) -> list[dict[str, Any]]:
         return self._list("findings")
 
+    def _amendment_approval(self, finding_id: str) -> dict[str, Any]:
+        row = self.db.execute("SELECT * FROM finding_amendment_approvals WHERE finding_id=?", (finding_id,)).fetchone()
+        return dict(row) if row else {}
+
+    def _approval_view(self, verdict_id: str | None, published: bool) -> dict[str, Any] | None:
+        if verdict_id is None:
+            return None
+        verdict = self.get_verdict(verdict_id)
+        return {
+            "finding_revision": verdict["finding_revision"],
+            "verdict_id": verdict_id,
+            "text": verdict["approved_text"],
+            "published": published,
+            **{key: verdict[key] for key in ("approval_basis", "reason", "source_ids")},
+        }
+
+    def approved_baseline(self, finding_id: str) -> dict[str, Any] | None:
+        if not self.binding.amendment_public_text:
+            return None
+        approval = self._amendment_approval(finding_id)
+        return self._approval_view(
+            approval.get("approval_id"), approval.get("approval_id") == approval.get("public_approval_id")
+        )
+
+    def _park_pending_approval(self, finding_id: str, item: dict[str, Any] | None) -> None:
+        if not self.binding.amendment_public_text or not item or item["status"] == "delivered":
+            return
+        approval = self._amendment_approval(finding_id)
+        receipt = approval.get("receipt_verdict_id")
+        if item["verdict_id"] == receipt or self.get_verdict(item["verdict_id"])["verdict"] != "accept":
+            return
+        # An accepted revision that never reached the comment must not publish after a later draft.
+        if not receipt:
+            self.db.execute("DELETE FROM outbox WHERE finding_id=?", (finding_id,))
+            return
+        verdict = self.get_verdict(receipt)
+        revision = verdict["finding_revision"]
+        claim = self.get_finding_revision(finding_id, revision)["claim"]
+        self.db.execute(
+            "UPDATE outbox SET finding_revision=?,verdict_id=?,approved_payload=?,body=?,status=? WHERE finding_id=?",
+            (revision, receipt, _json(claim), item["last_delivered_body"], approval["receipt_status"], finding_id),
+        )
+
     def revision_request(self, finding_id: str, revision: int) -> dict[str, Any]:
         row = self.db.execute(
             "SELECT id FROM verdicts WHERE finding_id=? AND finding_revision=? AND verdict='revise' "
@@ -633,10 +796,14 @@ class DeliveryStore:
             ids = self._sources(source_ids)
             same_claim = finding["claim"] == claim
             if self.binding.exact_public_text:
-                same_claim = render_public_text(finding["claim"]).strip() == render_public_text(claim).strip()
+                current_text, proposed_text = render_public_text(finding["claim"]), render_public_text(claim)
+                if not self.binding.amendment_public_text:
+                    current_text, proposed_text = current_text.strip(), proposed_text.strip()
+                same_claim = current_text == proposed_text
             if same_claim:
                 return finding
             _nonempty(same_defect_reason, "same_defect_reason")
+            self._park_pending_approval(finding_id, old_outbox)
             rev = finding["revision"] + 1
             self.db.execute(
                 "UPDATE findings SET revision=?,claim=?,source_ids=?,state='open' WHERE id=?",
@@ -662,19 +829,31 @@ class DeliveryStore:
                         raise ValueError("challenge id already used")
                     return json.loads(prior["result"])
             finding = self.get_finding(finding_id)
-            if finding["state"] == "revise":
+            baseline = self.approved_baseline(finding_id)
+            if finding["state"] == "revise" and baseline is None:
                 raise ValueError("revise the current public text before verifying this finding again")
             old_outbox = self.get_outbox(finding_id)
             if old_outbox and old_outbox["status"] == "uncertain":
                 raise ValueError("reconcile uncertain delivery before changing finding")
-            ids = self._sources(source_ids) if source_ids is not None else finding["source_ids"]
+            claim = finding["claim"]
+            if self.binding.amendment_public_text:
+                if not source_ids:
+                    raise ValueError("challenge requires original counterevidence")
+                target = self.get_finding_revision(finding_id, baseline["finding_revision"]) if baseline else finding
+                claim = target["claim"]
+                original_ids = baseline["source_ids"] if baseline else []
+                ids = self._sources([*target["source_ids"], *original_ids, *source_ids])
+            else:
+                ids = self._sources(source_ids) if source_ids is not None else finding["source_ids"]
+            self._park_pending_approval(finding_id, old_outbox)
             rev = finding["revision"] + 1
             self.db.execute(
-                "UPDATE findings SET revision=?,source_ids=?,state='open' WHERE id=?", (rev, _json(ids), finding_id)
+                "UPDATE findings SET revision=?,claim=?,source_ids=?,state='open' WHERE id=?",
+                (rev, _json(claim), _json(ids), finding_id),
             )
             self.db.execute(
                 "INSERT INTO finding_history VALUES (?,?,?,?,?)",
-                (finding_id, rev, _json(finding["claim"]), _json(ids), reason),
+                (finding_id, rev, _json(claim), _json(ids), reason),
             )
             result = self.get_finding(finding_id)
             if challenge_id is not None:
@@ -714,6 +893,11 @@ class DeliveryStore:
         return self.get_verification(task_id)
 
     def _insert_verification(self, finding: dict[str, Any], session_id: str) -> str:
+        if (
+            self.binding.amendment_public_text
+            and self.db.execute("SELECT 1 FROM verifications WHERE session_id=?", (session_id,)).fetchone()
+        ):
+            raise ValueError("public-text-4 requires a fresh independent verifier session for each verification")
         task_id = _id("V")
         self.db.execute(
             "INSERT INTO verifications VALUES (?,?,?,?,'open')",
@@ -722,7 +906,42 @@ class DeliveryStore:
         if self.binding.exact_public_text:
             text = render_public_text(finding["claim"])
             self.db.execute("INSERT INTO verification_public_text VALUES (?,?)", (task_id, text))
+            if self.binding.amendment_public_text:
+                context = self._freeze_amendment(finding, text)
+                self.db.execute("INSERT INTO verification_amendments VALUES (?,?)", (task_id, _json(context)))
         return task_id
+
+    def _freeze_amendment(self, finding: dict[str, Any], text: str) -> dict[str, Any]:
+        finding_id = finding["id"]
+        approved = self.approved_baseline(finding_id)
+        approval = self._amendment_approval(finding_id)
+        public_id = approval.get("public_approval_id")
+        last_public = self._approval_view(public_id, True)
+        previous = None
+        if finding["revision"] > 1:
+            revision = finding["revision"] - 1
+            prior = self.get_finding_revision(finding_id, revision)
+            row = self.db.execute(
+                "SELECT id FROM verdicts WHERE finding_id=? AND finding_revision=? ORDER BY rowid DESC LIMIT 1",
+                (finding_id, revision),
+            ).fetchone()
+            previous = {
+                "finding_revision": revision,
+                "text": render_public_text(prior["claim"]),
+                "verdict": self.get_verdict(row[0]) if row else None,
+            }
+        comparisons = {
+            "approved_baseline": approved,
+            "previous_candidate": previous,
+            "last_public_approval": last_public,
+        }
+        return {**comparisons, "changes": _public_text_changes(text, comparisons)}
+
+    def verification_amendment(self, task_id: str) -> dict[str, Any]:
+        row = self.db.execute("SELECT context FROM verification_amendments WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise ValueError("verification has no frozen amendment context")
+        return json.loads(row[0])
 
     def _queue_recovery(
         self,
@@ -863,8 +1082,8 @@ class DeliveryStore:
             **recovery,
             **disposition,
             "sources": [
-                {k: v for k, v in self.get_source(row[0]).items() if k != "content"}
-                for row in self._accessible_sources(recovery["session_id"])
+                {k: v for k, v in self.get_source(source_id).items() if k != "content"}
+                for source_id in self._accessible_sources(recovery["session_id"])
             ],
         }
 
@@ -904,6 +1123,12 @@ class DeliveryStore:
             if row is None:
                 raise ValueError("verdict has no persisted approval basis")
             verdict["approval_basis"] = json.loads(row[0])
+        if self.binding.amendment_public_text:
+            row = self.db.execute(
+                "SELECT change_reviews,prior_approval_review FROM verdict_amendments WHERE verdict_id=?", (verdict_id,)
+            ).fetchone()
+            if row:
+                verdict.update({key: json.loads(row[key]) for key in row.keys() if row[key] is not None})
         return verdict
 
     def list_verdicts(self) -> list[dict[str, Any]]:
@@ -935,6 +1160,27 @@ class DeliveryStore:
             raise ValueError("scope manifest differs from frozen snapshot binding")
         return files
 
+    def _intend_accepted_publication(self, finding: dict[str, Any], verdict_id: str) -> None:
+        marker_hash = hashlib.sha256(
+            _json([self.binding.repo, self.binding.pr_number, self.binding.head_sha, finding["id"]]).encode()
+        ).hexdigest()
+        marker = f"<!-- reviewforge-finding:{marker_hash} -->"
+        self.db.execute(
+            """INSERT INTO outbox VALUES (?,?,?,?,?,NULL,'intended',NULL,NULL)
+            ON CONFLICT(finding_id) DO UPDATE SET finding_revision=excluded.finding_revision,
+            verdict_id=excluded.verdict_id,approved_payload=excluded.approved_payload,
+            body=NULL,status='intended'""",
+            (finding["id"], finding["revision"], verdict_id, _json(finding["claim"]), marker),
+        )
+
+    def _pending_correction(self, item: dict[str, Any] | None) -> bool:
+        return bool(
+            self.binding.amendment_public_text
+            and item
+            and item["status"] in {"intended", "uncertain"}
+            and item["verdict_id"] == self._amendment_approval(item["finding_id"]).get("correction_id")
+        )
+
     def record_verdict(
         self,
         task_id: str,
@@ -950,13 +1196,18 @@ class DeliveryStore:
         approved_text: str | None = None,
         revision_request: dict[str, Any] | None = None,
         approval_basis: dict[str, Any] | None = None,
+        change_reviews: list[dict[str, Any]] | None = None,
+        prior_approval_review: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         exact = self.binding.exact_public_text
+        amendment = self.binding.amendment_public_text
+        if not amendment and (change_reviews is not None or prior_approval_review is not None):
+            raise ValueError("amendment review requires public-text-4")
         if verdict not in {"accept", "reject", "needs_evidence"} and (verdict != "revise" or not exact):
             raise ValueError("invalid verdict")
         if verdict in {"accept", "reject"} and not reason:
             raise ValueError("verdict requires reason")
-        if verdict == "needs_evidence" and not (missing_fact and attempted and recovery_condition):
+        if verdict == "needs_evidence" and not (missing_fact and (amendment or attempted) and recovery_condition):
             raise ValueError("needs_evidence requires missing_fact, attempted and recovery_condition")
         if (approved_text is not None and (verdict != "accept" or not exact)) or (
             revision_request is not None and verdict != "revise"
@@ -969,10 +1220,10 @@ class DeliveryStore:
             if approved_payload is not None:
                 raise ValueError("public-text approval cannot submit replacement payload")
             if verdict == "needs_evidence" and (
-                not isinstance(attempted, list)
+                (not amendment and not isinstance(attempted, list))
                 or any(
                     not isinstance(value, str) or not value.strip()
-                    for value in [missing_fact, recovery_condition, *attempted]
+                    for value in [missing_fact, recovery_condition, *([] if amendment else attempted)]
                 )
             ):
                 raise ValueError("needs_evidence requires a concrete fact, attempted sources and recovery condition")
@@ -1007,6 +1258,10 @@ class DeliveryStore:
             finding = self.get_finding(task["finding_id"])
             if task["finding_revision"] != finding["revision"]:
                 raise ValueError("stale verification")
+            if amendment and verdict == "needs_evidence":
+                from .attempts import attempted_sources
+
+                attempted = attempted_sources(self, task["session_id"])
             ids = self._sources(source_ids)
             delivered = set(self.delivered_sources(task["session_id"]))
             if not set(ids).issubset(delivered):
@@ -1046,8 +1301,13 @@ class DeliveryStore:
                             )
             if verdict == "accept" and not ids:
                 raise ValueError("accept requires delivered original evidence")
+            sources = {sid: self.get_source(sid) for sid in ids} if amendment or verdict == "accept" else {}
+            if amendment:
+                amendment_context = self.verification_amendment(task_id)
+                _validate_amendment_verdict(
+                    verdict, amendment_context, text, change_reviews, prior_approval_review, sources
+                )
             if verdict == "accept":
-                sources = {sid: self.get_source(sid) for sid in ids}
                 if requires_basis:
                     _validate_approval_basis(approval_basis, sources)
                 if any(source["kind"] == "machine_check" for source in sources.values()):
@@ -1108,6 +1368,11 @@ class DeliveryStore:
                         raise ValueError("verification already decided with a different public-text disposition")
                     if prior.get("approval_basis") != approval_basis:
                         raise ValueError("verification already decided with a different approval basis")
+                    if (
+                        prior.get("change_reviews") != change_reviews
+                        or prior.get("prior_approval_review") != prior_approval_review
+                    ):
+                        raise ValueError("verification already decided with a different amendment review")
                     return prior
                 return self._decode(previous)
             # Only explicit intake can retry a current revise. A later needs_evidence
@@ -1125,6 +1390,22 @@ class DeliveryStore:
             old = self.get_outbox(finding["id"])
             if old and old["status"] == "uncertain":
                 raise ValueError("reconcile uncertain prior delivery before new verdict")
+            if amendment:
+                baseline = amendment_context["approved_baseline"]
+                approval_state = self._amendment_approval(finding["id"])
+                if (baseline or {}).get("verdict_id") != approval_state.get("approval_id"):
+                    raise ValueError("verification prior approval differs from the current finding")
+                if (
+                    baseline
+                    and baseline["published"]
+                    and (
+                        not old
+                        or not old["remote_id"]
+                        or not old["last_delivered_body"]
+                        or approval_state.get("receipt_verdict_id") != baseline["verdict_id"]
+                    )
+                ):
+                    raise ValueError("frozen public approval has no matching publication receipt")
             verdict_id = _id("D")
             self.db.execute(
                 "INSERT INTO verdicts VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -1138,20 +1419,46 @@ class DeliveryStore:
                 )
             if requires_basis:
                 self.db.execute("INSERT INTO verdict_approval_basis VALUES (?,?)", (verdict_id, _json(approval_basis)))
+            if amendment:
+                self.db.execute(
+                    "INSERT INTO verdict_amendments VALUES (?,?,?)",
+                    (
+                        verdict_id,
+                        _json(change_reviews) if change_reviews is not None else None,
+                        _json(prior_approval_review) if prior_approval_review is not None else None,
+                    ),
+                )
             self.db.execute("UPDATE verifications SET status=? WHERE id=?", (verdict, task_id))
             self.db.execute("UPDATE findings SET state=? WHERE id=?", (verdict, finding["id"]))
             if verdict == "accept":
-                marker_hash = hashlib.sha256(
-                    _json([self.binding.repo, self.binding.pr_number, self.binding.head_sha, finding["id"]]).encode()
-                ).hexdigest()
-                marker = f"<!-- reviewforge-finding:{marker_hash} -->"
-                self.db.execute(
-                    """INSERT INTO outbox VALUES (?,?,?,?,?,NULL,'intended',NULL,NULL)
-                    ON CONFLICT(finding_id) DO UPDATE SET finding_revision=excluded.finding_revision,
-                    verdict_id=excluded.verdict_id,approved_payload=excluded.approved_payload,
-                    body=NULL,status='intended'""",
-                    (finding["id"], finding["revision"], verdict_id, _json(payload), marker),
-                )
+                if amendment and not (amendment_context["approved_baseline"] or {}).get("published"):
+                    self.db.execute(
+                        "INSERT INTO finding_amendment_approvals (finding_id,approval_id) VALUES (?,?) "
+                        "ON CONFLICT(finding_id) DO UPDATE SET approval_id=excluded.approval_id",
+                        (finding["id"], verdict_id),
+                    )
+                # A correction can still reach a closed or changed PR. Keep its intent
+                # available until its receipt allows the replacement approval to proceed.
+                if not self._pending_correction(old):
+                    self._intend_accepted_publication(finding, verdict_id)
+            elif amendment:
+                if prior_approval_review and prior_approval_review["disposition"] == "invalidate":
+                    if amendment_context["approved_baseline"]["published"]:
+                        self.db.execute(
+                            "UPDATE finding_amendment_approvals SET approval_id=NULL,correction_id=? "
+                            "WHERE finding_id=?",
+                            (verdict_id, finding["id"]),
+                        )
+                        self.db.execute(
+                            "UPDATE outbox SET finding_revision=?,verdict_id=?,approved_payload=?,body=NULL,"
+                            "status='intended' WHERE finding_id=?",
+                            (finding["revision"], verdict_id, _json(finding["claim"]), finding["id"]),
+                        )
+                    else:
+                        self.db.execute(
+                            "UPDATE finding_amendment_approvals SET approval_id=NULL WHERE finding_id=?",
+                            (finding["id"],),
+                        )
             elif verdict == "reject":
                 if old and old["remote_id"]:
                     self.db.execute(
@@ -1178,11 +1485,24 @@ class DeliveryStore:
             "WHERE o.finding_id=?",
             (finding_id,),
         ).fetchone()
-        return self._decode(row) if row else None
+        return self._outbox_view(row) if row else None
+
+    def _outbox_view(self, row: sqlite3.Row) -> dict[str, Any]:
+        result = self._decode(row)
+        if self._pending_correction(result):
+            approval = self.db.execute(
+                "SELECT v.id AS verdict_id,v.finding_revision FROM verdicts AS v "
+                "JOIN findings AS f ON f.id=v.finding_id AND f.revision=v.finding_revision "
+                "WHERE f.id=? AND v.verdict='accept' AND f.state='accept'",
+                (result["finding_id"],),
+            ).fetchone()
+            if approval:
+                result["deferred_approval"] = dict(approval)
+        return result
 
     def list_outbox(self) -> list[dict[str, Any]]:
         return [
-            self._decode(row)
+            self._outbox_view(row)
             for row in self.db.execute(
                 "SELECT o.*,c.retry_not_before FROM outbox o LEFT JOIN delivery_cooldowns c USING(finding_id) "
                 "ORDER BY o.rowid"
@@ -1273,4 +1593,24 @@ class DeliveryStore:
                 "THEN body ELSE last_delivered_body END WHERE finding_id=?",
                 (status, remote_id, status, status, remote_id, remote_id, finding_id),
             )
+            confirmed = status == "delivered" or (status == "head_changed" and remote_id is not None)
+            if self.binding.amendment_public_text and confirmed and item["body"]:
+                decision = self.get_verdict(item["verdict_id"])
+                if decision["verdict"] == "accept":
+                    self.db.execute(
+                        "UPDATE finding_amendment_approvals SET approval_id=?,public_approval_id=?,"
+                        "receipt_verdict_id=?,receipt_status=?,correction_id=NULL WHERE finding_id=?",
+                        (decision["id"], decision["id"], decision["id"], status, finding_id),
+                    )
+                else:
+                    self.db.execute(
+                        "UPDATE finding_amendment_approvals SET receipt_verdict_id=?,receipt_status=? "
+                        "WHERE finding_id=?",
+                        (decision["id"], status, finding_id),
+                    )
+                    deferred = item.get("deferred_approval")
+                    if deferred:
+                        receipt = self.get_outbox(finding_id)
+                        self._intend_accepted_publication(self.get_finding(finding_id), deferred["verdict_id"])
+                        return receipt  # type: ignore[return-value]
             return self.get_outbox(finding_id)  # type: ignore[return-value]

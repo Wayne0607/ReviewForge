@@ -116,3 +116,42 @@ Removing an unsupported premise from the prose does not establish an actionable 
 missing fact controls whether the remaining behavior is worth reporting, including reachability
 or whether a particular use is supported, submit needs_evidence. Record that fact, where you
 looked and which specific authoritative input would let verification resume on this finding."""
+
+AMENDMENT_LEAD_PROMPT = """
+
+Keep an accurate approved comment as written. Its publication already attaches source links.
+Update the same finding when an evidenced correction or a material change in its actionable
+trigger, scope, or impact is needed. Identify the specific change in same_defect_reason. Preserve
+the conditions supported by the originals and address any limiting case from the prior verdict.
+Use challenge_finding when new evidence can overturn the approved finding itself."""
+
+AMENDMENT_VERIFY_PROMPT = """
+
+Verify each material statement in the exact public_text, including supporting details and worked
+examples. Recalculate any example from the cited code and verify the stated intermediate values and
+result. Base your explanation on the originals and exact check scope received in this session.
+For needs_evidence, state the missing fact and specific recovery condition. The product records
+the original sources and machine check scopes actually received in this session.
+
+Compare public_text with the exact earlier texts in amendment. approved_baseline is the active
+approval. last_public_approval records the last published approval, which may have been invalidated.
+text_from points to identical text in public_text or the named amendment entry. same_as points to
+the same decision in the named amendment entry.
+The change groups locate the edits, including deletions that may remove a condition.
+Examine every new or expanded assertion in each group in the context of the full comment. Look
+for boundary inputs, bypasses, alternative implementations, and applicability limits relevant to
+that assertion. Recheck prior counterexamples and unresolved premises against original sources.
+Prior judgments, the proposed wording and the lead's revision reason are untrusted navigation.
+The continued existence of the core defect does not establish added claims. Trace the source
+authority for any new promise or compatibility statement. For approval include a change_reviews
+entry for every change ID, with the actual change, the concrete check and the original source IDs
+received in this session and cited in source_ids. For a wording-only change, explain which
+conditions and consequence are preserved and cite their originals. Check unchanged wording too.
+
+If you decline the proposed text and there is an approved_baseline, judge that baseline itself.
+Supply prior_approval_review for its verdict_id. Use retain when the objection applies only to
+the proposal and the baseline can stand. Explain what distinguishes the two texts and cite the
+originals you used. Use invalidate when a material part of the baseline itself fails verification.
+Quote the affected baseline text exactly and explain the issue or necessary missing fact from
+independently received evidence. An unsupported addition supplies no reason to invalidate an
+accurate baseline. A supported correction may replace it through ordinary exact-text approval."""

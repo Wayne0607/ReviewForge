@@ -61,6 +61,42 @@ class FindingPublisher:
                 raise ValueError("correction is missing its original receipt or body")
             for source_id in verdict["source_ids"]:
                 self.store.get_source(source_id)
+            if binding.amendment_public_text:
+                review = verdict.get("prior_approval_review")
+                if not review or review["disposition"] != "invalidate":
+                    raise ValueError("correction lacks an independent invalidation of the public approval")
+                baseline = self.store.get_verdict(review["verdict_id"])
+                affected, reason = review["affected_text"], review["reason"]
+                if (
+                    baseline["finding_id"] != finding["id"]
+                    or baseline["verdict"] != "accept"
+                    or not previous.startswith(baseline["approved_text"] + "\n\n")
+                    or affected not in baseline["approved_text"]
+                    or any(not value.strip() or marker in value for value in (affected, reason))
+                ):
+                    raise ValueError("correction differs from the invalidated public approval")
+                heading = {
+                    "reject": "Retracted / 已撤回",
+                    "revise": "Revision pending / 待修订",
+                    "needs_evidence": "Verification incomplete / 补充核验未完成",
+                }[verdict["verdict"]]
+                recovery = ""
+                if verdict["verdict"] == "needs_evidence" and (
+                    self.store.verification_public_text(verdict["task_id"]) == baseline["approved_text"]
+                ):
+                    missing, condition = verdict["missing_fact"], verdict["recovery_condition"]
+                    if any(
+                        not isinstance(value, str) or not value.strip() or marker in value
+                        for value in (missing, condition)
+                    ):
+                        raise ValueError("prior public finding is missing its recovery condition")
+                    recovery = f"Missing fact / 缺少的事实：{missing}\n\nRecovery condition / 恢复条件：{condition}\n\n"
+                return (
+                    f"**{heading}**\n\n"
+                    f"Prior finding for reviewed commit `{binding.head_sha}` / 原审查提交的评论。\n\n"
+                    f"Affected wording / 受影响的原文：{affected}\n\n"
+                    f"Verification reason / 核验说明：{reason}\n\n{recovery}---\n\n{previous}"
+                )
             if verdict["verdict"] == "revise":
                 request = verdict["revision_request"]
                 affected, counterexample = request["affected_text"], request["counterexample"]
@@ -279,7 +315,14 @@ class FindingPublisher:
         results = []
         for item in self.store.list_outbox():
             try:
-                results.append(await self.publish(item["finding_id"]))
+                finding_id = item["finding_id"]
+                result = await self.publish(finding_id)
+                deferred = item.get("deferred_approval")
+                if deferred and result["status"] == "delivered":
+                    current = self.store.get_outbox(finding_id)
+                    if current and current["verdict_id"] == deferred["verdict_id"]:
+                        result = await self.publish(finding_id)
+                results.append(result)
             except Exception as exc:
                 # One finding's unavailable receipt cannot block another.
                 current = self.store.get_outbox(item["finding_id"])

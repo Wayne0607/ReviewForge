@@ -280,3 +280,59 @@ VERIFY_GROUNDED_REVISION_PUBLIC_TEXT = [
     ),
     VERIFY_GROUNDED_PUBLIC_TEXT[2],
 ]
+
+_CHANGE_REVIEW = {
+    "type": "array",
+    "description": "One independent check per change ID in the task, required when the task lists changes.",
+    "items": {
+        "type": "object",
+        "properties": {
+            "change_id": STR,
+            "reason": {**STR, "description": "What changed, the concrete check, and why the exact text holds."},
+            "source_ids": {**REFS, "minItems": 1, "description": "Independently received originals in source_ids."},
+        },
+        "required": ["change_id", "reason", "source_ids"],
+        "additionalProperties": False,
+    },
+}
+_PRIOR_APPROVAL_REVIEW = {
+    "type": "object",
+    "description": "Required when declining a proposal with an approved baseline. Judge its exact text separately.",
+    "properties": {
+        "verdict_id": STR,
+        "disposition": {"type": "string", "enum": ["retain", "invalidate"]},
+        "reason": STR,
+        "source_ids": {**REFS, "minItems": 1, "description": "Independently received originals in source_ids."},
+        "affected_text": {**STR, "description": "For invalidate, quote the affected baseline text exactly."},
+    },
+    "required": ["verdict_id", "disposition", "reason", "source_ids"],
+    "additionalProperties": False,
+}
+
+_APPROVE, _REVISE, _SUBMIT = [item["function"] for item in VERIFY_GROUNDED_REVISION_PUBLIC_TEXT]
+VERIFY_AMENDMENT_PUBLIC_TEXT = [
+    spec(
+        _APPROVE["name"],
+        _APPROVE["description"] + " Independently account for each change group and cite originals for its assertions.",
+        {**_APPROVE["parameters"]["properties"], "change_reviews": _CHANGE_REVIEW},
+        _APPROVE["parameters"]["required"],
+    ),
+    spec(
+        _REVISE["name"],
+        _REVISE["description"] + " When the task includes an approved baseline, give its separate assessment.",
+        {**_REVISE["parameters"]["properties"], "prior_approval_review": _PRIOR_APPROVAL_REVIEW},
+        _REVISE["parameters"]["required"],
+    ),
+    spec(
+        _SUBMIT["name"],
+        "Reject a refuted claim, or record the specific missing fact and recovery condition when an unknown fact "
+        "controls the judgment. The product records the originals and machine check scopes received. Cite "
+        "independently received evidence and declare essential absence premises. When the task includes an "
+        "approved baseline, give its separate assessment.",
+        {
+            **{key: value for key, value in _SUBMIT["parameters"]["properties"].items() if key != "attempted"},
+            "prior_approval_review": _PRIOR_APPROVAL_REVIEW,
+        },
+        _SUBMIT["parameters"]["required"],
+    ),
+]

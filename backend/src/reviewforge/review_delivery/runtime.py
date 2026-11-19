@@ -25,6 +25,8 @@ from reviewforge.review_v42.snapshot import snapshot_identity
 from reviewforge.tools.workspace import WorkspaceUnavailable
 
 from .agents import (
+    AMENDMENT_LEAD_PROMPT,
+    AMENDMENT_VERIFY_PROMPT,
     GROUNDED_APPROVAL_PROMPT,
     GROUNDED_REVISION_PROMPT,
     LEAD_PROMPT,
@@ -52,6 +54,7 @@ from .tools import (
     PAGED_COMMON,
     RESEARCH,
     VERIFY,
+    VERIFY_AMENDMENT_PUBLIC_TEXT,
     VERIFY_GROUNDED_PUBLIC_TEXT,
     VERIFY_GROUNDED_REVISION_PUBLIC_TEXT,
     VERIFY_PUBLIC_TEXT,
@@ -62,6 +65,39 @@ VERDICT_ACTIONS = {"submit_verdict", "approve_public_text", "request_finding_rev
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _project_amendment(amendment, public_text):
+    """Keep exact distinct texts and decisions in the model task, with references for repetitions."""
+    projected = {"changes": amendment["changes"]}
+    text_refs = {public_text: "public_text"}
+    approval_refs = {}
+    for key in ("approved_baseline", "last_public_approval", "previous_candidate"):
+        comparison = amendment[key]
+        if comparison is None:
+            projected[key] = None
+            continue
+        if key != "previous_candidate":
+            verdict_id = comparison["verdict_id"]
+            if verdict_id in approval_refs:
+                projected[key] = {"verdict_id": verdict_id, "same_as": approval_refs[verdict_id]}
+                continue
+            approval_refs[verdict_id] = key
+        view = dict(comparison)
+        text = view["text"]
+        if text in text_refs:
+            del view["text"]
+            view["text_from"] = text_refs[text]
+        else:
+            text_refs[text] = key
+        if key == "previous_candidate" and (verdict := view["verdict"]):
+            verdict_id = verdict["id"]
+            if verdict_id in approval_refs:
+                view["verdict"] = {"verdict_id": verdict_id, "same_as": approval_refs[verdict_id]}
+            else:
+                view["verdict"] = {k: v for k, v in verdict.items() if k not in {"approved_text", "approved_payload"}}
+        projected[key] = view
+    return projected
 
 
 def _visible(response: AIMessage) -> AIMessage:
@@ -126,6 +162,8 @@ class DeliveryRuntime:
             return LEAD
         if role == "research":
             return RESEARCH
+        if self.store.binding.amendment_public_text:
+            return VERIFY_AMENDMENT_PUBLIC_TEXT
         if self.store.binding.grounded_revision:
             return VERIFY_GROUNDED_REVISION_PUBLIC_TEXT
         if self.store.binding.grounded_public_text:
@@ -133,6 +171,10 @@ class DeliveryRuntime:
         return VERIFY_PUBLIC_TEXT if self.store.binding.exact_public_text else VERIFY
 
     def _finding_view(self, finding):
+        if self.store.binding.amendment_public_text:
+            baseline = self.store.approved_baseline(finding["id"])
+            if baseline and baseline["finding_revision"] != finding["revision"]:
+                finding = {**finding, "approved_baseline": baseline}
         if finding["state"] == "revise":
             request = self.store.revision_request(finding["id"], finding["revision"])
             return {**finding, "revision_request": request}
@@ -242,6 +284,11 @@ class DeliveryRuntime:
             projected["finding_index"] = [
                 {
                     **{key: f[key] for key in ("id", "state", "revision_request") if key in f},
+                    **(
+                        {"approved_revision": f["approved_baseline"]["finding_revision"]}
+                        if "approved_baseline" in f
+                        else {}
+                    ),
                     "title": f["claim"].get("title", ""),
                 }
                 for f in map(self._finding_view, findings)
@@ -314,6 +361,10 @@ class DeliveryRuntime:
         }
         if self.store.binding.exact_public_text:
             context["public_text"] = self.store.verification_public_text(item["id"])
+        if self.store.binding.amendment_public_text:
+            context["amendment"] = _project_amendment(
+                self.store.verification_amendment(item["id"]), context["public_text"]
+            )
         recovery = self.store.verification_recovery(item["id"])
         if recovery:
             if "disputed_premise" in recovery:
@@ -354,6 +405,9 @@ class DeliveryRuntime:
             prompts["verifier"] += GROUNDED_APPROVAL_PROMPT
         if self.store.binding.grounded_revision:
             prompts["verifier"] += GROUNDED_REVISION_PROMPT
+        if self.store.binding.amendment_public_text:
+            prompts["lead"] += AMENDMENT_LEAD_PROMPT
+            prompts["verifier"] += AMENDMENT_VERIFY_PROMPT
         schemas = [
             *self._gateway_specs(),
             *self._common_specs(),
@@ -770,12 +824,28 @@ class DeliveryRuntime:
             if not args["source_ids"] or not set(args["source_ids"]).issubset(self.store.delivered_sources(session)):
                 raise ValueError("counterevidence must first be delivered to the lead session")
             ident = "challenge_" + hashlib.sha256(invocation.encode()).hexdigest()[:24]
-            current = self.store.get_finding(args["finding_id"])
-            all_sources = list(dict.fromkeys([*current["source_ids"], *args["source_ids"]]))
-            finding = self.store.challenge_finding(args["finding_id"], args["reason"], all_sources, challenge_id=ident)
-            verifier_session = self.store.create_session("verifier", session_id=ident + "_session")
-            verification = self.store.create_verification(finding["id"], verifier_session["id"])
-            result = await self._verification_result(verification)
+            source_ids = args["source_ids"]
+            if not self.store.binding.amendment_public_text:
+                current = self.store.get_finding(args["finding_id"])
+                source_ids = list(dict.fromkeys([*current["source_ids"], *source_ids]))
+            finding = self.store.challenge_finding(args["finding_id"], args["reason"], source_ids, challenge_id=ident)
+            verifier_session_id = ident + "_session"
+            if self.store.binding.amendment_public_text:
+                existing = next(
+                    (v for v in self.store.list_verifications() if v["session_id"] == verifier_session_id), None
+                )
+            else:
+                existing = None
+            if existing:
+                result = await self._verification_result(existing)
+            elif self.store.binding.amendment_public_text and (
+                self.store.get_finding(finding["id"])["revision"] != finding["revision"]
+            ):
+                result = {"status": "stale", "finding_id": finding["id"]}
+            else:
+                verifier_session = self.store.create_session("verifier", session_id=verifier_session_id)
+                verification = self.store.create_verification(finding["id"], verifier_session["id"])
+                result = await self._verification_result(verification)
             return {"finding_id": finding["id"], "revision": finding["revision"], "verification": result}, [], False
         if role == "lead" and name == "retry_verification":
             finding = self.store.get_finding(args["finding_id"])
@@ -840,6 +910,7 @@ class DeliveryRuntime:
                 approved_text=approved_text,
                 revision_request=revision_request,
                 approval_basis=args.get("approval_basis"),
+                **{key: args[key] for key in ("change_reviews", "prior_approval_review") if key in args},
             )
             if self.publisher:
                 await self.publisher()

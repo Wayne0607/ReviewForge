@@ -46,6 +46,27 @@ from .store import DeliveryStore
 _LOCKS: dict[str, asyncio.Lock] = {}
 
 
+def _reported_findings(store: DeliveryStore) -> tuple[list[dict], int]:
+    findings = store.list_findings()
+    if not store.binding.amendment_public_text:
+        return findings, sum(finding["state"] == "accept" for finding in findings)
+    confirmed = 0
+    for finding in findings:
+        baseline = store.approved_baseline(finding["id"])
+        finding["effective_approval"] = (
+            {key: baseline[key] for key in ("finding_revision", "verdict_id", "published")} if baseline else None
+        )
+        if baseline:
+            confirmed += 1
+    return findings, confirmed
+
+
+def _comments_sent(store: DeliveryStore, deliveries: list[dict]) -> int:
+    if store.binding.amendment_public_text:
+        return sum(bool(item["remote_id"] and item["last_delivered_body"]) for item in deliveries)
+    return sum(item["status"] == "delivered" for item in deliveries)
+
+
 def _directory(orchestrator: Any) -> Path:
     database = getattr(orchestrator, "_db", None)
     return Path(
@@ -311,7 +332,7 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
                 "recovery": "Resume this same state directory and frozen configuration; pending work is persisted.",
             }
         deliveries = store.list_outbox()
-        findings = store.list_findings()
+        findings, confirmed = _reported_findings(store)
         undelivered = [item for item in deliveries if item["status"] != "delivered"]
         remote_incomplete = github is not None and bool(undelivered)
         summary = {
@@ -321,9 +342,9 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
             "mode": "review_delivery",
             "run_id": run_id,
             "local_only": github is None,
-            "confirmed": sum(item["state"] == "accept" for item in findings),
+            "confirmed": confirmed,
             "total_findings": len(findings),
-            "comments_sent": sum(item["status"] == "delivered" for item in deliveries),
+            "comments_sent": _comments_sent(store, deliveries),
             "pending_comments": len(undelivered),
             "recovered_corrections": corrections,
             "runtime": runtime,
@@ -370,12 +391,11 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
             if store is None and (root / "review.sqlite").is_file():
                 store = DeliveryStore.reopen(root / "review.sqlite")
             if store is not None:
-                failure["findings"] = store.list_findings()
+                failure["findings"], failure["confirmed"] = _reported_findings(store)
                 failure["verdicts"] = store.list_verdicts()
                 failure["deliveries"] = store.list_outbox()
-                failure["confirmed"] = sum(item["state"] == "accept" for item in failure["findings"])
                 failure["total_findings"] = len(failure["findings"])
-                failure["comments_sent"] = sum(item["status"] == "delivered" for item in failure["deliveries"])
+                failure["comments_sent"] = _comments_sent(store, failure["deliveries"])
                 rows = PhysicalMeter(root / "requests.jsonl", store.binding.as_dict()).requests()
             else:
                 rows = []

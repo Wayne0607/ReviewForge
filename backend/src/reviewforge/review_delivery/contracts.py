@@ -13,7 +13,10 @@ AMENDMENT_PUBLIC_TEXT_CONTRACT = "public-text-4"
 INHERITED_PREMISE_PUBLIC_TEXT_CONTRACT = "public-text-5"
 EDITORIAL_PUBLIC_TEXT_CONTRACT = "public-text-6"
 FOCUSED_EDITORIAL_PUBLIC_TEXT_CONTRACT = "public-text-7"
-EDITORIAL_PUBLIC_TEXT_CONTRACTS = frozenset({EDITORIAL_PUBLIC_TEXT_CONTRACT, FOCUSED_EDITORIAL_PUBLIC_TEXT_CONTRACT})
+PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACT = "public-text-8"
+EDITORIAL_PUBLIC_TEXT_CONTRACTS = frozenset(
+    {EDITORIAL_PUBLIC_TEXT_CONTRACT, FOCUSED_EDITORIAL_PUBLIC_TEXT_CONTRACT, PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACT}
+)
 INHERITED_PREMISE_PUBLIC_TEXT_CONTRACTS = frozenset(
     {INHERITED_PREMISE_PUBLIC_TEXT_CONTRACT, *EDITORIAL_PUBLIC_TEXT_CONTRACTS}
 )
@@ -114,6 +117,10 @@ class Binding:
     @property
     def focused_editorial_public_text(self) -> bool:
         return self.verdict_text_contract == FOCUSED_EDITORIAL_PUBLIC_TEXT_CONTRACT
+
+    @property
+    def paragraph_editorial_public_text(self) -> bool:
+        return self.verdict_text_contract == PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACT
 
     @property
     def revision_request_fields(self) -> tuple[str, ...]:

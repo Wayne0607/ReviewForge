@@ -1689,7 +1689,13 @@ class DeliveryStore:
                 # Replay the same check before comparing a verdict that it may have
                 # changed from the first verifier's tool arguments.
                 self._require_editorial_check(
-                    task, amendment_context, premise_reviews, prior_approval_review, sources, approval_basis
+                    task,
+                    amendment_context,
+                    premise_reviews,
+                    prior_approval_review,
+                    sources,
+                    approval_basis,
+                    has_title=bool(finding["claim"].get("title")),
                 )
             if previous:
                 prior = self.get_verdict(previous["id"])
@@ -1810,7 +1816,7 @@ class DeliveryStore:
         return self.get_verdict(verdict_id)
 
     def _require_editorial_check(
-        self, task, amendment, premise_reviews, prior_approval_review, sources, approval_basis
+        self, task, amendment, premise_reviews, prior_approval_review, sources, approval_basis, *, has_title
     ) -> None:
         removed = [review for review in premise_reviews or [] if review["disposition"] == "dependency_removed"]
         if removed:
@@ -1852,6 +1858,10 @@ class DeliveryStore:
                 ],
             }
         )
+        if removed and self.binding.paragraph_editorial_public_text:
+            mechanism_ids = [*approval_basis["trigger_source_ids"], *approval_basis["limiting_source_ids"]]
+            self._require_paragraph_editorial_checks(check.paragraphs(mechanism_ids, has_title=has_title))
+            return
         if removed and self.binding.focused_editorial_public_text:
             selected = self._editorial_result(check.selection())
             mechanism_ids = [*approval_basis["trigger_source_ids"], *approval_basis["limiting_source_ids"]]
@@ -1859,6 +1869,24 @@ class DeliveryStore:
         result = self._editorial_result(check)
         if result["verdict"] != "supported":
             raise EditorialTextWithheldError(check, result)
+
+    def _require_paragraph_editorial_checks(self, paragraphs: Iterator[EditorialCheck]) -> None:
+        objections = []
+        for check in paragraphs:
+            if objections and check.task["paragraph_id"] == "title":
+                break
+            result = self._editorial_result(check)
+            rows = {row["unit_id"]: row for row in result["unit_reviews"]}
+            for unit in check.task["units"]:
+                row = rows[unit["unit_id"]]
+                if row["verdict"] in {"revise", "needs_evidence"}:
+                    objections.append((check, row))
+        if objections:
+            check, row = max(
+                objections,
+                key=lambda objection: (bool(objection[1]["premise_ids"]), objection[1]["verdict"] == "revise"),
+            )
+            raise EditorialTextWithheldError(check, check.objection(row))
 
     def _editorial_result(self, check: EditorialCheck) -> dict[str, Any]:
         row = self.db.execute(

@@ -47,6 +47,13 @@ from .context import (
     reading_cycle,
     resident_sources,
 )
+from .editorial import (
+    EDITORIAL_PROMPT,
+    EDITORIAL_REVISION,
+    EDITORIAL_TOOLS,
+    EditorialCheckRequiredError,
+    EditorialTextWithheldError,
+)
 from .evidence import IncompleteScopeError, check_text
 from .excerpts import original_ranges
 from .receipts import PAGED_EVIDENCE, ReceiptPageError, is_receipt_source, project_receipt, read_receipt_page
@@ -177,6 +184,11 @@ class DeliveryRuntime:
         if self.store.binding.grounded_public_text:
             return VERIFY_GROUNDED_PUBLIC_TEXT
         return VERIFY_PUBLIC_TEXT if self.store.binding.exact_public_text else VERIFY
+
+    def _session_specs(self, role):
+        if role == "editorial":
+            return EDITORIAL_TOOLS
+        return [*self._gateway_specs(), *self._common_specs(), *self._role_specs(role)]
 
     def _finding_view(self, finding):
         if self.store.binding.amendment_public_text:
@@ -411,9 +423,60 @@ class DeliveryRuntime:
             return self.store.verdict_for_task(item["id"])
         return item
 
-    async def _session(self, session, role, task, task_id=None):
-        protocol = self.conversation_protocols.get(role, {})
-        prompts = {"lead": LEAD_PROMPT, "verifier": VERIFY_PROMPT, "research": RESEARCH_PROMPT}
+    async def _record_verdict(self, task_id, verdict, **fields):
+        while True:
+            try:
+                return self.store.record_verdict(task_id, verdict, **fields)
+            except EditorialCheckRequiredError as exc:
+                check = exc.check
+                self.store.create_session("editorial", session_id=check.session_id)
+                result = await self._session(check.session_id, "editorial", _json(check.task), editorial_check=check)
+                if result.get("status") == "partial":
+                    return {
+                        "error": "The independent editorial session did not return a valid decision.",
+                        "editorial_session_id": check.session_id,
+                    }
+            except EditorialTextWithheldError as exc:
+                objection = exc.result
+                if exc.check.task["target"] == "approved_baseline" and objection["verdict"] == "revise":
+                    fields["prior_approval_review"] = {
+                        "verdict_id": fields["prior_approval_review"]["verdict_id"],
+                        "disposition": "invalidate",
+                        "reason": objection["counterexample"],
+                        "affected_text": objection["affected_text"],
+                        "source_ids": objection["source_ids"],
+                    }
+                elif (
+                    exc.check.task["target"] == "candidate"
+                    and not self.store.verification_amendment(task_id)["approved_baseline"]
+                ):
+                    verdict = objection["verdict"]
+                    fields = {"source_ids": objection["source_ids"], "absence_claims": []}
+                    if verdict == "revise":
+                        fields["revision_request"] = {key: objection[key] for key in EDITORIAL_REVISION}
+                    else:
+                        fields.update(
+                            reason=objection["reason"],
+                            missing_fact=objection["missing_fact"],
+                            recovery_condition=objection["recovery_condition"],
+                        )
+                else:
+                    return {
+                        "error": "The independent editorial check found an unsupported assertion.",
+                        "editorial_session_id": exc.check.session_id,
+                        "target": exc.check.task["target"],
+                        "editorial_decision": objection,
+                    }
+
+    async def _session(self, session, role, task, task_id=None, *, editorial_check=None):
+        model_role = "verifier" if editorial_check else role
+        protocol = self.conversation_protocols.get(model_role, {})
+        prompts = {
+            "lead": LEAD_PROMPT,
+            "verifier": VERIFY_PROMPT,
+            "research": RESEARCH_PROMPT,
+            "editorial": EDITORIAL_PROMPT,
+        }
         if self.store.binding.exact_public_text:
             prompts["lead"] += PUBLIC_TEXT_LEAD_PROMPT
             prompts["verifier"] += PUBLIC_TEXT_VERIFY_PROMPT
@@ -427,17 +490,12 @@ class DeliveryRuntime:
         if self.store.binding.inherited_premises:
             prompts["lead"] += INHERITED_PREMISES_LEAD_PROMPT
             prompts["verifier"] += INHERITED_PREMISES_VERIFY_PROMPT
-        schemas = [
-            *self._gateway_specs(),
-            *self._common_specs(),
-            *self._role_specs(role),
-        ]
-        model = self.models[role].bind_tools(schemas, tool_choice="auto")
+        model = self.models[model_role].bind_tools(self._session_specs(role), tool_choice="auto")
         failed = None
         failures = 0
         while True:
             events = self._events(session)
-            completed = next((e for e in reversed(events) if e.get("type") == "complete"), None)
+            completed = next((e for e in reversed(events) if e.get("type") in {"complete", "editorial_halt"}), None)
             if completed:
                 return completed["result"]
             halted = next(
@@ -465,15 +523,19 @@ class DeliveryRuntime:
                     for receipt in receipts:
                         for key, seq in receipt.get("note_watermarks", {}).items():
                             note_watermarks[key] = max(note_watermarks.get(key, 0), seq)
-                working_set, retained = self._working_set(session, role)
+                working_set, retained = (
+                    ({"retained_sources": []}, []) if editorial_check else self._working_set(session, role)
+                )
                 if last and response_event:
                     previous += [projected_receipt(e, retained) for e in receipts]
                 delivered = list(dict.fromkeys([*delivered, *retained]))
                 receipt_fields = {}
-                if self.paged_evidence:
+                if editorial_check:
+                    delivered = editorial_check.original_ids
+                elif self.paged_evidence:
                     compact, delivered = self._partition_delivery(delivered)
                     receipt_fields["receipt_source_ids"] = compact
-                prompt = prompts[role] + (PAGED_RECEIPTS_PROMPT if self.paged_evidence else "")
+                prompt = prompts[role] + (PAGED_RECEIPTS_PROMPT if self.paged_evidence and not editorial_check else "")
                 chat = [SystemMessage(content=prompt), HumanMessage(content=task)]
                 native_fields = {}
                 if protocol.get("native_history"):
@@ -486,6 +548,8 @@ class DeliveryRuntime:
                     previous = native_history(events, self.store.delivered_sources(session))
                     chat += [*messages_from_dict(previous), *updates]
                     native_fields = {"context_state": state, "context_messages": messages_to_dict(updates)}
+                elif editorial_check:
+                    chat += messages_from_dict(previous)
                 else:
                     chat += [
                         HumanMessage(
@@ -524,7 +588,10 @@ class DeliveryRuntime:
                 }
                 self._append(session, response_event, "response:" + request_id)
             # Credit independent evidence only once a response to the actual request is durable.
-            self.store.record_delivery(session, [*last.get("source_ids", []), *last.get("receipt_source_ids", [])])
+            if editorial_check:
+                self.store.record_editorial_delivery(editorial_check, last["source_ids"])
+            else:
+                self.store.record_delivery(session, [*last.get("source_ids", []), *last.get("receipt_source_ids", [])])
             if last.get("note_watermarks"):
                 self.store.record_note_reads(session, last["note_watermarks"])
             response = messages_from_dict(response_event["message"])[0]
@@ -550,6 +617,9 @@ class DeliveryRuntime:
                     and role == "verifier"
                     and sum(call["name"] in VERDICT_ACTIONS for call in calls) > 1
                 )
+                conflicting_checks = (
+                    editorial_check and sum(call["name"] == "submit_editorial_check" for call in calls) > 1
+                )
                 for index, call in enumerate(calls):
                     existing = next(
                         (
@@ -569,8 +639,16 @@ class DeliveryRuntime:
                     try:
                         if conflicting_verdicts and call["name"] in VERDICT_ACTIONS:
                             raise ValueError("choose one public-text disposition for this finding")
+                        if conflicting_checks:
+                            raise ValueError("submit exactly one editorial decision")
                         result, source_ids, finished = await self._tool(
-                            role, session, task_id, call["name"], call.get("args") or {}, f"{request_id}:{index}"
+                            role,
+                            session,
+                            task_id,
+                            call["name"],
+                            call.get("args") or {},
+                            f"{request_id}:{index}",
+                            editorial_check=editorial_check,
                         )
                         ok = not (isinstance(result, dict) and result.get("error"))
                     except IncompleteScopeError as exc:
@@ -611,14 +689,21 @@ class DeliveryRuntime:
             if cycle and cycle["status"] == "halt":
                 return self._cycle_result(session)
             if all_failed:
-                failures = failures + 1 if failed == calls_signature else 1
+                failures = failures + 1 if editorial_check or failed == calls_signature else 1
                 failed = calls_signature
                 if failures >= 3:
-                    return {
+                    result = {
                         "status": "partial",
-                        "reason": "repeated identical failed tool batch",
+                        "reason": (
+                            "editorial decision failed validation"
+                            if editorial_check
+                            else "repeated identical failed tool batch"
+                        ),
                         "batch": calls_signature,
                     }
+                    if editorial_check:
+                        self._append(session, {"type": "editorial_halt", "result": result}, "editorial_halt")
+                    return result
             else:
                 failures, failed = 0, None
 
@@ -719,18 +804,17 @@ class DeliveryRuntime:
                 gaps.append({**request, "reason": str(exc), "error_type": type(exc).__name__})
         return originals, list(dict.fromkeys(identities)), gaps
 
-    async def _tool(self, role, session, task_id, name, args, invocation):
-        permitted = [
-            *self._gateway_specs(),
-            *self._common_specs(),
-            *self._role_specs(role),
-        ]
+    async def _tool(self, role, session, task_id, name, args, invocation, *, editorial_check=None):
+        permitted = self._session_specs(role)
         schema = next((item["function"]["parameters"] for item in permitted if item["function"]["name"] == name), None)
         if schema is None:
             raise ValueError(f"unknown or unavailable tool: {name}")
         errors = sorted(Draft202012Validator(schema).iter_errors(args), key=lambda error: str(list(error.path)))
         if errors:
             raise ValueError("invalid tool arguments: " + errors[0].message)
+        if role == "editorial":
+            editorial_check.validate(args)
+            return args, [], True
         if name == "read_receipt_page":
             self.store.require_source_access(session, args["source_id"])
             return read_receipt_page(self.store, **args), [], False
@@ -917,10 +1001,10 @@ class DeliveryRuntime:
             elif name == "request_finding_revision":
                 verdict = "revise"
                 revision_request = {key: args[key] for key in self.store.binding.revision_request_fields}
-            result = self.store.record_verdict(
+            result = await self._record_verdict(
                 task_id,
                 verdict,
-                args["source_ids"],
+                source_ids=args["source_ids"],
                 missing_fact=args.get("missing_fact"),
                 attempted=args.get("attempted"),
                 recovery_condition=args.get("recovery_condition"),
@@ -935,6 +1019,8 @@ class DeliveryRuntime:
                     if key in args
                 },
             )
+            if result.get("error"):
+                return result, [], False
             if self.publisher:
                 await self.publisher()
             return result, [], True

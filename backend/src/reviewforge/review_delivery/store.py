@@ -22,6 +22,7 @@ from .contracts import (
     delivery_kernel_digest,
     render_public_text,
 )
+from .editorial import EditorialCheck, EditorialCheckRequiredError, EditorialTextWithheldError
 from .evidence import manifest_digest, validate_absence
 
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?])(?=[ \t]+\S)|(?<=[。！？])(?=[^\s。！？])")
@@ -768,6 +769,22 @@ class DeliveryStore:
                 self.get_source(source_id)
                 self.db.execute("INSERT OR IGNORE INTO deliveries VALUES (?,?)", (session_id, source_id))
 
+    def record_editorial_delivery(self, check: EditorialCheck, source_ids: list[str]) -> None:
+        """Credit only the verifier's cited originals that reached this editorial session."""
+        with self._tx():
+            session = self.get_session(check.session_id)
+            verifier = self.get_verification(check.task["verification_id"])
+            if (
+                session["role"] != "editorial"
+                or source_ids != check.original_ids
+                or not set(source_ids).issubset(self.delivered_sources(verifier["session_id"]))
+            ):
+                raise ValueError("editorial originals differ from independent verifier deliveries")
+            for source_id in source_ids:
+                if not _is_original_material(self.get_source(source_id)):
+                    raise ValueError("editorial delivery requires original evidence")
+                self.db.execute("INSERT OR IGNORE INTO deliveries VALUES (?,?)", (session["id"], source_id))
+
     def delivered_sources(self, session_id: str) -> list[str]:
         self.get_session(session_id)
         return [
@@ -1490,11 +1507,11 @@ class DeliveryStore:
         amendment = self.binding.amendment_public_text
         inherited = self.binding.inherited_premises
         if premise_reviews is not None and (not inherited or verdict != "accept"):
-            raise ValueError("premise_reviews is only accepted for a public-text-5 approval")
+            raise ValueError("premise_reviews requires the inherited-premise approval contract")
         if inherited and verdict == "accept" and premise_reviews is None:
             premise_reviews = []
         if not amendment and (change_reviews is not None or prior_approval_review is not None):
-            raise ValueError("amendment review requires public-text-4 or public-text-5")
+            raise ValueError("amendment review requires an amendment public-text contract")
         if verdict not in {"accept", "reject", "needs_evidence"} and (verdict != "revise" or not exact):
             raise ValueError("invalid verdict")
         if verdict in {"accept", "reject"} and not reason:
@@ -1629,6 +1646,49 @@ class DeliveryStore:
                 recovery_condition,
                 reason,
             )
+            if amendment:
+                amendment_context = self.verification_amendment(task_id)
+                _validate_amendment_verdict(
+                    verdict, amendment_context, text, change_reviews, prior_approval_review, sources
+                )
+                if premise_reviews is not None:
+                    _validate_inherited_premises(premise_reviews, amendment_context, sources, self._novel_proof)
+            if not previous:
+                # Only explicit intake can retry a current revise. A later needs_evidence
+                # disposition owns its ordinary retry path even if a revise preceded it.
+                supersedes_revision_request = self.binding.grounded_revision and (
+                    revise_recovery or finding["state"] == "needs_evidence"
+                )
+                decisive = self.db.execute(
+                    "SELECT id FROM verdicts WHERE finding_id=? AND finding_revision=? "
+                    "AND (verdict IN ('accept','reject') OR (verdict='revise' AND NOT ?))",
+                    (finding["id"], finding["revision"], supersedes_revision_request),
+                ).fetchone()
+                if decisive:
+                    raise ValueError("finding revision already decided")
+                old = self.get_outbox(finding["id"])
+                if old and old["status"] == "uncertain":
+                    raise ValueError("reconcile uncertain prior delivery before new verdict")
+                if amendment:
+                    baseline = amendment_context["approved_baseline"]
+                    approval_state = self._amendment_approval(finding["id"])
+                    if (baseline or {}).get("verdict_id") != approval_state.get("approval_id"):
+                        raise ValueError("verification prior approval differs from the current finding")
+                    if (
+                        baseline
+                        and baseline["published"]
+                        and (
+                            not old
+                            or not old["remote_id"]
+                            or not old["last_delivered_body"]
+                            or approval_state.get("receipt_verdict_id") != baseline["verdict_id"]
+                        )
+                    ):
+                        raise ValueError("frozen public approval has no matching publication receipt")
+            if self.binding.editorial_public_text:
+                # Replay the same check before comparing a verdict that it may have
+                # changed from the first verifier's tool arguments.
+                self._require_editorial_check(task, amendment_context, premise_reviews, prior_approval_review, sources)
             if previous:
                 prior = self.get_verdict(previous["id"])
                 prior_premises = prior.get("absence_claims", [])
@@ -1664,44 +1724,6 @@ class DeliveryStore:
                         raise ValueError("verification already decided with different inherited-premise reviews")
                     return prior
                 return self._decode(previous)
-            if amendment:
-                amendment_context = self.verification_amendment(task_id)
-                _validate_amendment_verdict(
-                    verdict, amendment_context, text, change_reviews, prior_approval_review, sources
-                )
-                if premise_reviews is not None:
-                    _validate_inherited_premises(premise_reviews, amendment_context, sources, self._novel_proof)
-            # Only explicit intake can retry a current revise. A later needs_evidence
-            # disposition owns its ordinary retry path even if a revise preceded it.
-            supersedes_revision_request = self.binding.grounded_revision and (
-                revise_recovery or finding["state"] == "needs_evidence"
-            )
-            decisive = self.db.execute(
-                "SELECT id FROM verdicts WHERE finding_id=? AND finding_revision=? "
-                "AND (verdict IN ('accept','reject') OR (verdict='revise' AND NOT ?))",
-                (finding["id"], finding["revision"], supersedes_revision_request),
-            ).fetchone()
-            if decisive:
-                raise ValueError("finding revision already decided")
-            old = self.get_outbox(finding["id"])
-            if old and old["status"] == "uncertain":
-                raise ValueError("reconcile uncertain prior delivery before new verdict")
-            if amendment:
-                baseline = amendment_context["approved_baseline"]
-                approval_state = self._amendment_approval(finding["id"])
-                if (baseline or {}).get("verdict_id") != approval_state.get("approval_id"):
-                    raise ValueError("verification prior approval differs from the current finding")
-                if (
-                    baseline
-                    and baseline["published"]
-                    and (
-                        not old
-                        or not old["remote_id"]
-                        or not old["last_delivered_body"]
-                        or approval_state.get("receipt_verdict_id") != baseline["verdict_id"]
-                    )
-                ):
-                    raise ValueError("frozen public approval has no matching publication receipt")
             verdict_id = _id("D")
             self.db.execute(
                 "INSERT INTO verdicts VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -1784,6 +1806,60 @@ class DeliveryStore:
                 elif not old["remote_id"]:
                     self.db.execute("DELETE FROM outbox WHERE finding_id=?", (finding["id"],))
         return self.get_verdict(verdict_id)
+
+    def _require_editorial_check(self, task, amendment, premise_reviews, prior_approval_review, sources) -> None:
+        removed = [review for review in premise_reviews or [] if review["disposition"] == "dependency_removed"]
+        if removed:
+            target = "candidate"
+            units = amendment["candidate_units"]
+            unit_citations = [
+                {
+                    "premise_id": review["premise_id"],
+                    "prior_affected_text": review["affected_text"],
+                    "citations": {unit["unit_id"]: unit["source_ids"] for unit in review["unit_reviews"]},
+                }
+                for review in removed
+            ]
+        elif (prior_approval_review or {}).get("disposition") == "retain":
+            target = "approved_baseline"
+            units = [
+                {"unit_id": f"baseline:{index}", "text": text}
+                for index, text in enumerate(_public_text_units(amendment["approved_baseline"]["text"]), 1)
+            ]
+            unit_citations = [{"source_ids": prior_approval_review["source_ids"]}]
+        else:
+            return
+        premise_fields = ("premise_id", "missing_fact", "recovery_condition")
+        check = EditorialCheck(
+            {
+                "target": target,
+                "finding_id": task["finding_id"],
+                "finding_revision": task["finding_revision"],
+                "verification_id": task["id"],
+                "units": units,
+                "inherited_premises": [
+                    {key: premise[key] for key in premise_fields} for premise in amendment["inherited_premises"]
+                ],
+                "unit_citations": unit_citations,
+                "originals": [
+                    {**source, "content": source["content"].decode("utf-8")}
+                    for _, source in sorted(sources.items())
+                    if _is_original_material(source)
+                ],
+            }
+        )
+        row = self.db.execute(
+            "SELECT payload FROM turns WHERE id=? AND session_id=?",
+            (check.session_id + ":complete", check.session_id),
+        ).fetchone()
+        if not row:
+            raise EditorialCheckRequiredError(check)
+        if set(self.delivered_sources(check.session_id)) != set(check.original_ids):
+            raise ValueError("editorial check lacks independent original delivery")
+        result = json.loads(row[0])["result"]
+        check.validate(result)
+        if result["verdict"] != "supported":
+            raise EditorialTextWithheldError(check, result)
 
     def get_outbox(self, finding_id: str) -> dict[str, Any] | None:
         row = self.db.execute(

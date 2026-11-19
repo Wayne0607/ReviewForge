@@ -7,7 +7,7 @@ import re
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from difflib import SequenceMatcher
 from itertools import zip_longest
@@ -241,6 +241,84 @@ def _validate_amendment_verdict(
     _validate_amendment_citations(prior_review, sources)
 
 
+def _concrete_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_dependency_removal(
+    review: dict[str, Any], premise: dict[str, Any], context: dict[str, Any], sources: dict[str, Any]
+) -> None:
+    if set(review) != {"premise_id", "disposition", "reason", "affected_text", "unit_reviews"}:
+        raise ValueError("dependency removal requires affected_text and a review of every candidate text unit")
+    prior_text = premise["prior_text"]
+    affected = review["affected_text"]
+    if not _concrete_text(affected) or affected not in prior_text:
+        raise ValueError("dependency removal requires an exact excerpt of the earlier dependent wording")
+    units = context["candidate_units"]
+    if "".join(unit["text"] for unit in units) == prior_text:
+        raise ValueError("unchanged public text requires new original support for its inherited premise")
+    unit_reviews = review["unit_reviews"]
+    expected = {unit["unit_id"] for unit in units}
+    if not isinstance(unit_reviews, list) or any(
+        not isinstance(unit, dict)
+        or set(unit) != {"unit_id", "disposition", "reason", "source_ids"}
+        or not isinstance(unit["unit_id"], str)
+        or unit["disposition"] not in ("independent", "conditional")
+        or not _concrete_text(unit["reason"])
+        for unit in unit_reviews
+    ):
+        raise ValueError("candidate text units require an independent or conditional assessment with a reason")
+    if len(unit_reviews) != len(expected) or {unit["unit_id"] for unit in unit_reviews} != expected:
+        raise ValueError("dependency removal requires exactly one review for every frozen candidate text unit")
+    for unit in unit_reviews:
+        refs = unit["source_ids"]
+        if not isinstance(refs, list) or any(
+            not isinstance(ref, str) or ref not in sources or not _is_original_material(sources[ref]) for ref in refs
+        ):
+            raise ValueError("candidate text unit citations must be delivered originals in the verdict's source_ids")
+        if unit["disposition"] == "conditional" and not any(_is_pinned_original(sources[ref]) for ref in refs):
+            raise ValueError("conditional candidate text units require pinned original source citations")
+    if not any(_is_pinned_original(sources[ref]) for unit in unit_reviews for ref in unit["source_ids"]):
+        raise ValueError("dependency removal must establish the retained defect using pinned original source citations")
+
+
+def _validate_inherited_premises(
+    reviews: list[dict[str, Any]],
+    context: dict[str, Any],
+    sources: dict[str, Any],
+    novel_proof: Callable[[str, dict[str, Any], bytes], bool],
+) -> None:
+    premises = {item["premise_id"]: item for item in context["inherited_premises"]}
+    if not isinstance(reviews, list) or any(
+        not isinstance(review, dict) or not isinstance(review.get("premise_id"), str) for review in reviews
+    ):
+        raise ValueError("premise_reviews requires decisions for the frozen inherited premise IDs")
+    if len(reviews) != len(premises) or {review["premise_id"] for review in reviews} != premises.keys():
+        raise ValueError("approval requires exactly one review for every frozen inherited premise")
+    for review in reviews:
+        premise_id = review["premise_id"]
+        if not _concrete_text(review.get("reason")):
+            raise ValueError("inherited premise review requires a concrete reason")
+        disposition = review.get("disposition")
+        if disposition == "dependency_removed":
+            _validate_dependency_removal(review, premises[premise_id], context, sources)
+        elif disposition == "supported":
+            if set(review) != {"premise_id", "disposition", "reason", "source_id", "source_excerpt"}:
+                raise ValueError("supported premise review requires a source ID and exact proof excerpt")
+            source_id, excerpt = review["source_id"], review["source_excerpt"]
+            source = sources.get(source_id) if isinstance(source_id, str) else None
+            if source is None or not _is_original_material(source):
+                raise ValueError(
+                    "supported premise requires an original independently delivered and cited in the verdict"
+                )
+            if not _concrete_text(excerpt) or excerpt.encode() not in source["content"]:
+                raise ValueError("supported premise requires an exact excerpt from the cited original")
+            if not novel_proof(premise_id, source, excerpt.encode()):
+                raise ValueError("supported premise requires materially new evidence beyond the original gap's sources")
+        else:
+            raise ValueError("inherited premise review requires supported or dependency_removed")
+
+
 class DeliveryStore:
     """A run-bound durable ledger; navigation, evidence and semantic revisions stay separate."""
 
@@ -376,6 +454,14 @@ class DeliveryStore:
                         receipt_status TEXT,
                         correction_id TEXT REFERENCES verdicts(id));
                     """)
+                if binding.inherited_premises:
+                    self.db.executescript("""
+                    CREATE TABLE IF NOT EXISTS verdict_premises (
+                        verdict_id TEXT PRIMARY KEY REFERENCES verdicts(id),
+                        known_original_ids TEXT,
+                        reviews TEXT,
+                        CHECK((known_original_ids IS NULL) != (reviews IS NULL)));
+                    """)
             with self._tx():
                 value = _json(binding.as_dict())
                 row = self.db.execute("SELECT value FROM binding WHERE id=1").fetchone()
@@ -452,6 +538,8 @@ class DeliveryStore:
             "finding_amendment_approvals",
         }.issubset(tables):
             raise ValueError("existing delivery amendment schema is incomplete")
+        if binding.inherited_premises and "verdict_premises" not in tables:
+            raise ValueError("existing delivery inherited-premise schema is incomplete")
         return cls(database_path, binding, _must_exist=True)
 
     def close(self) -> None:
@@ -641,6 +729,18 @@ class DeliveryStore:
                 (session_id,),
             )
             ids.extend(row[0] for row in amendments if row[0] not in ids)
+        if self.binding.inherited_premises:
+            inherited = self.db.execute(
+                "SELECT r.source_id FROM verifications AS current "
+                "JOIN findings AS f ON f.id=current.finding_id AND f.revision=current.finding_revision "
+                "JOIN verification_amendments AS a ON a.task_id=current.id "
+                "JOIN verifications AS origin ON origin.finding_id=current.finding_id AND origin.rowid<current.rowid "
+                "JOIN recovery_evidence AS r ON r.verification_id=origin.id "
+                "WHERE current.session_id=? AND current.status='open' "
+                "AND json_array_length(a.context,'$.inherited_premises')>0 ORDER BY r.rowid",
+                (session_id,),
+            )
+            ids.extend(row[0] for row in inherited if row[0] not in ids)
         return ids
 
     def list_session_sources(self, session_id: str) -> list[dict[str, Any]]:
@@ -988,7 +1088,10 @@ class DeliveryStore:
             self.binding.amendment_public_text
             and self.db.execute("SELECT 1 FROM verifications WHERE session_id=?", (session_id,)).fetchone()
         ):
-            raise ValueError("public-text-4 requires a fresh independent verifier session for each verification")
+            raise ValueError(
+                f"{self.binding.verdict_text_contract} requires a fresh independent verifier session "
+                "for each verification"
+            )
         task_id = _id("V")
         self.db.execute(
             "INSERT INTO verifications VALUES (?,?,?,?,'open')",
@@ -1026,7 +1129,94 @@ class DeliveryStore:
             "previous_candidate": previous,
             "last_public_approval": last_public,
         }
-        return {**comparisons, "changes": _public_text_changes(text, comparisons)}
+        context = {**comparisons, "changes": _public_text_changes(text, comparisons)}
+        if self.binding.inherited_premises:
+            gaps = self.inherited_premises(finding_id)
+            context["inherited_premises"] = gaps
+            context["candidate_units"] = (
+                [
+                    {"unit_id": f"candidate:{index}", "text": unit}
+                    for index, unit in enumerate(_public_text_units(text), 1)
+                ]
+                if gaps
+                else []
+            )
+        return context
+
+    def inherited_premises(self, finding_id: str) -> list[dict[str, Any]]:
+        """Read outstanding historical gaps for the finding's next independent verification."""
+        if not self.binding.inherited_premises:
+            return []
+        gaps = self.db.execute(
+            "SELECT gap.id AS premise_id,gap.finding_revision,gap.missing_fact,gap.recovery_condition,"
+            "gap.attempted,gap.source_ids,text.text AS prior_text "
+            "FROM verdicts AS gap JOIN verification_public_text AS text USING(task_id) "
+            "WHERE gap.finding_id=? AND gap.verdict='needs_evidence' ORDER BY gap.rowid",
+            (finding_id,),
+        ).fetchall()
+        if not gaps:
+            return []
+        supports = self.db.execute(
+            "WITH invalidations AS ("
+            "SELECT later.id,amendment.prior_approval_review AS review FROM verdict_amendments AS amendment "
+            "JOIN verdicts AS later ON later.id=amendment.verdict_id WHERE later.finding_id=:finding_id "
+            "AND json_extract(amendment.prior_approval_review,'$.disposition')='invalidate') "
+            "SELECT approved.id AS support_id,review.value AS support,invalidations.id AS invalidation_id,"
+            "invalidations.review AS invalidation FROM verdicts AS approved "
+            "JOIN verdict_premises AS proof ON proof.verdict_id=approved.id "
+            "JOIN json_each(proof.reviews) AS review "
+            "LEFT JOIN invalidations ON json_extract(invalidations.review,'$.verdict_id')=approved.id "
+            "WHERE approved.finding_id=:finding_id AND approved.verdict='accept' "
+            "AND json_extract(review.value,'$.disposition')='supported' ORDER BY approved.rowid",
+            {"finding_id": finding_id},
+        )
+        supported = set()
+        invalidated: dict[str, list[dict[str, Any]]] = {}
+        for row in supports:
+            proof = json.loads(row["support"])
+            premise_id = proof["premise_id"]
+            if row["invalidation_id"]:
+                invalidated.setdefault(premise_id, []).append(
+                    {
+                        "support_verdict_id": row["support_id"],
+                        "source_id": proof["source_id"],
+                        "invalidation_verdict_id": row["invalidation_id"],
+                        "prior_approval_review": json.loads(row["invalidation"]),
+                    }
+                )
+            else:
+                supported.add(premise_id)
+        inherited = []
+        for row in gaps:
+            premise_id = row["premise_id"]
+            if premise_id not in supported:
+                gap = self._decode(row)
+                if premise_id in invalidated:
+                    gap["invalidated_support"] = invalidated[premise_id]
+                inherited.append(gap)
+        return inherited
+
+    def _known_original_ids(self, task: dict[str, Any]) -> list[str]:
+        # Freeze the verifier deliveries known when this gap was decided. A later
+        # receipt cannot change whether evidence was new to that decision.
+        rows = self.db.execute(
+            "SELECT DISTINCT s.id FROM verifications AS v JOIN deliveries AS d USING(session_id) "
+            "JOIN sources AS s ON s.id=d.source_id WHERE v.finding_id=? AND s.kind='original' ORDER BY s.rowid",
+            (task["finding_id"],),
+        )
+        return [row[0] for row in rows]
+
+    def _novel_proof(self, premise_id: str, source: dict[str, Any], excerpt: bytes) -> bool:
+        row = self.db.execute(
+            "SELECT known_original_ids FROM verdict_premises WHERE verdict_id=?", (premise_id,)
+        ).fetchone()
+        if row is None or row[0] is None:
+            raise ValueError("inherited premise has no frozen original-source history")
+        for source_id in json.loads(row[0]):
+            known = self.get_source(source_id)
+            if known["sha256"] == source["sha256"] or excerpt in known["content"]:
+                return False
+        return True
 
     def verification_amendment(self, task_id: str) -> dict[str, Any]:
         row = self.db.execute("SELECT context FROM verification_amendments WHERE task_id=?", (task_id,)).fetchone()
@@ -1220,6 +1410,11 @@ class DeliveryStore:
             ).fetchone()
             if row:
                 verdict.update({key: json.loads(row[key]) for key in row.keys() if row[key] is not None})
+        if self.binding.inherited_premises and verdict["verdict"] == "accept":
+            row = self.db.execute("SELECT reviews FROM verdict_premises WHERE verdict_id=?", (verdict_id,)).fetchone()
+            if row is None or row[0] is None:
+                raise ValueError("approval has no frozen inherited-premise disposition")
+            verdict["premise_reviews"] = json.loads(row[0])
         return verdict
 
     def list_verdicts(self) -> list[dict[str, Any]]:
@@ -1289,11 +1484,17 @@ class DeliveryStore:
         approval_basis: dict[str, Any] | None = None,
         change_reviews: list[dict[str, Any]] | None = None,
         prior_approval_review: dict[str, Any] | None = None,
+        premise_reviews: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         exact = self.binding.exact_public_text
         amendment = self.binding.amendment_public_text
+        inherited = self.binding.inherited_premises
+        if premise_reviews is not None and (not inherited or verdict != "accept"):
+            raise ValueError("premise_reviews is only accepted for a public-text-5 approval")
+        if inherited and verdict == "accept" and premise_reviews is None:
+            premise_reviews = []
         if not amendment and (change_reviews is not None or prior_approval_review is not None):
-            raise ValueError("amendment review requires public-text-4")
+            raise ValueError("amendment review requires public-text-4 or public-text-5")
         if verdict not in {"accept", "reject", "needs_evidence"} and (verdict != "revise" or not exact):
             raise ValueError("invalid verdict")
         if verdict in {"accept", "reject"} and not reason:
@@ -1459,6 +1660,8 @@ class DeliveryStore:
                         or prior.get("prior_approval_review") != prior_approval_review
                     ):
                         raise ValueError("verification already decided with a different amendment review")
+                    if inherited and prior.get("premise_reviews") != premise_reviews:
+                        raise ValueError("verification already decided with different inherited-premise reviews")
                     return prior
                 return self._decode(previous)
             if amendment:
@@ -1466,6 +1669,8 @@ class DeliveryStore:
                 _validate_amendment_verdict(
                     verdict, amendment_context, text, change_reviews, prior_approval_review, sources
                 )
+                if premise_reviews is not None:
+                    _validate_inherited_premises(premise_reviews, amendment_context, sources, self._novel_proof)
             # Only explicit intake can retry a current revise. A later needs_evidence
             # disposition owns its ordinary retry path even if a revise preceded it.
             supersedes_revision_request = self.binding.grounded_revision and (
@@ -1518,6 +1723,16 @@ class DeliveryStore:
                         _json(change_reviews) if change_reviews is not None else None,
                         _json(prior_approval_review) if prior_approval_review is not None else None,
                     ),
+                )
+            if inherited and verdict == "needs_evidence":
+                self.db.execute(
+                    "INSERT INTO verdict_premises (verdict_id,known_original_ids) VALUES (?,?)",
+                    (verdict_id, _json(self._known_original_ids(task))),
+                )
+            if premise_reviews is not None:
+                self.db.execute(
+                    "INSERT INTO verdict_premises (verdict_id,reviews) VALUES (?,?)",
+                    (verdict_id, _json(premise_reviews)),
                 )
             self.db.execute("UPDATE verifications SET status=? WHERE id=?", (verdict, task_id))
             self.db.execute("UPDATE findings SET state=? WHERE id=?", (verdict, finding["id"]))

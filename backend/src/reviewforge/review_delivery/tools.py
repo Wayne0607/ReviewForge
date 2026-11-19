@@ -370,3 +370,59 @@ VERIFY_AMENDMENT_PUBLIC_TEXT = [
         _SUBMIT["parameters"]["required"],
     ),
 ]
+
+_PREMISE_REVIEWS = {
+    "type": "array",
+    "description": "Exactly one independent review per ID in amendment.inherited_premises when approving.",
+    "items": {
+        "type": "object",
+        "properties": {
+            "premise_id": STR,
+            "disposition": {"type": "string", "enum": ["supported", "dependency_removed"]},
+            "reason": {
+                **STR,
+                "description": "For supported, establish the new original's authority and applicability. For "
+                "dependency_removed, explain why the exact candidate no longer relies on the missing fact.",
+            },
+            "source_id": {**STR, "description": "For supported, a materially new original received and cited here."},
+            "source_excerpt": {**STR, "description": "For supported, quote the original words establishing the fact."},
+            "affected_text": {**STR, "description": "For dependency_removed, quote the exact prior dependent wording."},
+            "unit_reviews": {
+                "type": "array",
+                "description": "For dependency_removed, review every candidate unit ID, including unchanged text.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "unit_id": STR,
+                        "disposition": {"type": "string", "enum": ["independent", "conditional"]},
+                        "reason": {
+                            **STR,
+                            "description": "Explain why the unit is independent, or how its exact written "
+                            "condition and stated outcome are supported by original code.",
+                        },
+                        "source_ids": {
+                            **REFS,
+                            "description": "Independently received originals in source_ids. Conditional units "
+                            "require original code for the allowed input or reachable path and outcome.",
+                        },
+                    },
+                    "required": ["unit_id", "disposition", "reason", "source_ids"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["premise_id", "disposition", "reason"],
+        "additionalProperties": False,
+    },
+}
+
+_AMENDMENT_APPROVE = VERIFY_AMENDMENT_PUBLIC_TEXT[0]["function"]
+VERIFY_INHERITED_PREMISES_PUBLIC_TEXT = [
+    spec(
+        _AMENDMENT_APPROVE["name"],
+        _AMENDMENT_APPROVE["description"] + " Resolve each inherited premise when the task lists one.",
+        {**_AMENDMENT_APPROVE["parameters"]["properties"], "premise_reviews": _PREMISE_REVIEWS},
+        _AMENDMENT_APPROVE["parameters"]["required"],
+    ),
+    *VERIFY_AMENDMENT_PUBLIC_TEXT[1:],
+]

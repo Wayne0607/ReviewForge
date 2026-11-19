@@ -65,10 +65,18 @@ Replacing an approved text requires the verifier to identify the affected passag
 
 For a v4 missing-evidence verdict, the ledger derives `attempted` from delivered sources in the independent session. It records the snapshot side and original ranges, literal check scopes and counts, and other receipt IDs. The model supplies the missing fact and recovery condition. Check artifacts retain their own completeness and gap counts. These records describe the evidence available to the verifier, while the verifier remains responsible for interpreting its meaning.
 
+### Evidence gaps across revisions of a finding
+
+Set `REVIEWFORGE_DELIVERY_VERDICT_TEXT=public-text-5` on a new `review_delivery` run to enable this rule. A persisted `needs_evidence` verdict identifies a fact that the independent verifier could not establish. Later verification of the same finding receives the originating verdict ID, missing fact, recovery condition and original candidate wording. An intervening request to revise the draft cannot settle that fact. The review also receives the complete current candidate in individually addressable text units.
+
+Before accepting, the verifier accounts for each inherited premise. To establish a premise, it cites independently delivered original material, quotes the passage that supplies new evidence, and explains its applicability. To approve a draft that no longer relies on the premise, it identifies the affected wording in the originating draft and reviews every unit of the current text, including the title and unchanged statements. A conditional defect needs original code supporting the conditional consequence. This judgment applies to the exact approved text. A subsequent edit that restores dependence on the premise needs its own justification.
+
+The ledger checks identities, independent delivery, exact quotations and completeness of the submitted reviews when it commits the verdict and publication intent. The independent verifier judges whether the passage actually establishes the fact and whether the candidate still asserts it anywhere. Saved positive and negative controls exercise those judgments separately.
+
 ### Supplying material for a current finding
 
 Use the run directory, finding ID and revision, and current verdict ID from the local report. For `needs_evidence`,
-the verdict identifies the fact to establish. With `public-text-3` or `public-text-4`, the same command also accepts a current `revise`
+the verdict identifies the fact to establish. With `public-text-3`, `public-text-4` or `public-text-5`, the same command also accepts a current `revise`
 verdict when the submitter names the disputed premise of the original public text in `--disputed-premise`.
 Capture the versioned external document as UTF-8 and use the SHA-256 of its exact bytes.
 

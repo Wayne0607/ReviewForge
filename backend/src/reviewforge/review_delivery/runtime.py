@@ -29,6 +29,8 @@ from .agents import (
     AMENDMENT_VERIFY_PROMPT,
     GROUNDED_APPROVAL_PROMPT,
     GROUNDED_REVISION_PROMPT,
+    INHERITED_PREMISES_LEAD_PROMPT,
+    INHERITED_PREMISES_VERIFY_PROMPT,
     LEAD_PROMPT,
     PAGED_RECEIPTS_PROMPT,
     PUBLIC_TEXT_LEAD_PROMPT,
@@ -57,6 +59,7 @@ from .tools import (
     VERIFY_AMENDMENT_PUBLIC_TEXT,
     VERIFY_GROUNDED_PUBLIC_TEXT,
     VERIFY_GROUNDED_REVISION_PUBLIC_TEXT,
+    VERIFY_INHERITED_PREMISES_PUBLIC_TEXT,
     VERIFY_PUBLIC_TEXT,
 )
 
@@ -70,6 +73,9 @@ def _json(value: Any) -> str:
 def _project_amendment(amendment, public_text):
     """Keep exact distinct texts and decisions in the model task, with references for repetitions."""
     projected = {"changes": amendment["changes"]}
+    for key in ("inherited_premises", "candidate_units"):
+        if key in amendment:
+            projected[key] = amendment[key]
     text_refs = {public_text: "public_text"}
     approval_refs = {}
     for key in ("approved_baseline", "last_public_approval", "previous_candidate"):
@@ -162,6 +168,8 @@ class DeliveryRuntime:
             return LEAD
         if role == "research":
             return RESEARCH
+        if self.store.binding.inherited_premises:
+            return VERIFY_INHERITED_PREMISES_PUBLIC_TEXT
         if self.store.binding.amendment_public_text:
             return VERIFY_AMENDMENT_PUBLIC_TEXT
         if self.store.binding.grounded_revision:
@@ -175,6 +183,14 @@ class DeliveryRuntime:
             baseline = self.store.approved_baseline(finding["id"])
             if baseline and baseline["finding_revision"] != finding["revision"]:
                 finding = {**finding, "approved_baseline": baseline}
+        if self.store.binding.inherited_premises and finding["state"] in {"needs_evidence", "revise"}:
+            premises = self.store.inherited_premises(finding["id"])
+            if premises:
+                keys = ("premise_id", "finding_revision", "missing_fact", "recovery_condition")
+                finding = {
+                    **finding,
+                    "inherited_premises": [{key: premise[key] for key in keys} for premise in premises],
+                }
         if finding["state"] == "revise":
             request = self.store.revision_request(finding["id"], finding["revision"])
             return {**finding, "revision_request": request}
@@ -283,7 +299,7 @@ class DeliveryRuntime:
             findings = self.store.list_findings()
             projected["finding_index"] = [
                 {
-                    **{key: f[key] for key in ("id", "state", "revision_request") if key in f},
+                    **{key: f[key] for key in ("id", "state", "revision_request", "inherited_premises") if key in f},
                     **(
                         {"approved_revision": f["approved_baseline"]["finding_revision"]}
                         if "approved_baseline" in f
@@ -408,6 +424,9 @@ class DeliveryRuntime:
         if self.store.binding.amendment_public_text:
             prompts["lead"] += AMENDMENT_LEAD_PROMPT
             prompts["verifier"] += AMENDMENT_VERIFY_PROMPT
+        if self.store.binding.inherited_premises:
+            prompts["lead"] += INHERITED_PREMISES_LEAD_PROMPT
+            prompts["verifier"] += INHERITED_PREMISES_VERIFY_PROMPT
         schemas = [
             *self._gateway_specs(),
             *self._common_specs(),
@@ -910,7 +929,11 @@ class DeliveryRuntime:
                 approved_text=approved_text,
                 revision_request=revision_request,
                 approval_basis=args.get("approval_basis"),
-                **{key: args[key] for key in ("change_reviews", "prior_approval_review") if key in args},
+                **{
+                    key: args[key]
+                    for key in ("change_reviews", "prior_approval_review", "premise_reviews")
+                    if key in args
+                },
             )
             if self.publisher:
                 await self.publisher()

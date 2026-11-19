@@ -169,3 +169,37 @@ or lack of material correction and cite originals. Use request_finding_revision 
 if an actionable correction itself remains unresolved. Use invalidate when a material part of
 the baseline fails verification. Quote that baseline wording exactly and establish the problem
 or specific missing fact with independently received evidence."""
+
+INHERITED_PREMISES_LEAD_PROMPT = """
+
+Before updating a finding, check inherited_premises in its finding index entry. For each missing
+fact, obtain an applicable original using the recovery condition, or revise the title and body
+to make a warranted claim independent of that fact. Record the concrete gap if neither is possible."""
+
+INHERITED_PREMISES_VERIFY_PROMPT = """
+
+Resolve each entry in amendment.inherited_premises before approving. A later revision request,
+rejection or rewording does not settle an earlier missing fact. The recorded gaps and prior text
+are navigation. Independently check originals in this session and submit one premise review per ID.
+
+Use supported only when a materially new original establishes the missing fact. Quote the exact
+supporting words in source_excerpt and explain the source's authority, version and applicability
+to the fact. Runtime code can establish a mechanism or actual wiring. A description of capability,
+or an interface's requirements, cannot establish an external policy or what particular implementations
+or deployments actually do. If an earlier support decision was invalidated, recheck its cited
+original and the reason for invalidation before relying on that original again.
+
+Use dependency_removed when the complete exact candidate is supportable without the fact. Quote
+the old dependency in affected_text and review every candidate_units entry, including the title and
+unchanged statements. Judge each assertion in context. A qualified trigger in one sentence cannot
+limit a separate unqualified claim about what actually happens. For a conditional unit, identify the
+condition in the published wording and cite originals showing an allowed input or reachable path and
+its stated consequence. A genuinely supported conditional defect can stand without proving that the
+condition occurs in particular deployments. Explain why other units are independent. Judge meaning
+rather than searching for qualifying words. If any assertion still relies on an unestablished fact,
+use needs_evidence, or request revision when originals already establish a narrower actionable defect.
+
+When rejecting an unnecessary expansion and retaining an approval, confine your prior approval review
+to the exact approved baseline. In the proposal decision, explain why the change is unnecessary or
+unsupported, and only affirm claims you independently established. Distinguish what a requirement
+permits or obliges from what particular implementations and deployments actually do."""

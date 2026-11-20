@@ -61,3 +61,50 @@ D 有一条已发布的旧评论。新稿继续声称旧版插件只实现了 `n
 `8fe01b6` 对已有引用的非事实单元保存原句、分类原回执和现有引用，在一次响应后因这条具体关联冲突暂停。离线重放 D 的第 18 个物理请求证实它不会批准新稿或更改旧评论。正确提交新稿判决和旧批准失效判断时，`public-text-11` 的正常投递测试能更正原 ID。Windows 交付专项 194 项通过。D 缺少的业务反证没有被补记。[原评论更正对照](../backend/tests/test_review_delivery_proof_references.py)
 
 C 没有政策时，实际落盘第三稿 `revise`，零评论。通过普通补证入口加入适用于同一版本的 RF-PROVIDER-2 后，同一发现第三稿重新核验。实际回复将政策引入相应推断并引用原文，但运行时仍要求它出现在代码触发依据里。多次收到相同错误后在请求边界排空。补证前 10 个完整响应、223,189 已知 tokens，补证尝试另有 12 个完整响应、485,653 已知 tokens。C 合计 0.03218442 美元已知 Go 额度，零未知或在途。没有补证后批准、评论或终态重启结果。四个固定样本的已完成交付处置为 2/4，另有 C 的前半项成功。此轮四例共 66 个完整响应、2,034,127 已知 tokens、0.22776540 美元已知 Go 额度，未进入完整 PR。
+
+### 当前缺口与历史缺口
+
+C 的最后一次真实提案把政策放进了触发依据，随后遇到第二个问题。第一稿的缺口来自 `public-text-3`，原协议没有保存判断新证据时所用的旧原文清单。第三稿的补证任务指向另一条具体退稿判决。把第一稿判决中引用的六份材料当作它看过的所有材料，会漏掉一份已送达的 base 原文。
+
+只读核对历史归档、请求正文与判决时间顺序后，可以复现第一稿在判决前收到的七个原文 ID。这个清单只用于新建的 C 验证账本，记录来源协议和每份材料的摘要。归档保持原样，第一稿没有被补记为签署过后来的协议。第三稿补证核验仍须单独确认新文件是否直接解决这次退稿的具体争议。若同一推断能回答两条缺口，各自的用途均应核验。[历史送达核对脚本](../.reviewforge/benchmarks/finding-delivery-policy-lineage-20261120/verify_historical_originals.py) · [逐项回执](../.reviewforge/benchmarks/finding-delivery-policy-lineage-20261120/historical-originals.json)
+
+### 已保存退稿在新补证协议下的复演
+
+`2657a21` 的 `public-text-12` 分别核验代码触发路径和新文件对当前退稿前提的证明。补证获准时，独立核验须引用实际补入的文件和逐字摘录。同一份推断可以用于历史前提及当前退稿，两处用途各自接受核验。Windows 交付专项 198 项通过。
+
+将 C 在旧协议补证前的十个实际响应送入新协议的正常入口，第三稿再次落盘 `revise`，零评论。九次主核验的任务和消息一致，独立签署输入仅核验任务 ID 不同，签署的原文、推断及用途一致。重启未调用模型或写入评论，数据库字节一致。原退稿理由中仍有可能让人误解成“两次调用都已执行”的说法，复演没有更正这项判断。
+
+从这份退稿复制两个相同的账本，分别补入插件政策 RF-PROVIDER-2 和控制台说明 RF-CONSOLE-2。两份材料均为原发现、原第三稿、原缺口创建了核验任务，重复提交复用了各自任务，均未提前创建评论。这项结果证明历史退稿和新材料能交到正确的任务。两种材料是否应产生不同的判决，需另由真实模型验证。[离线退稿回执](../.reviewforge/benchmarks/finding-delivery-saved-hold-20261120/run-02/offline-result.json) · [两种材料入队回执](../.reviewforge/benchmarks/finding-delivery-saved-hold-20261120/run-02/offline-intake-controls.json)
+
+### 新协议的真实 C 与进程中断
+
+在提交 `2657a21` 的新账本，主核验把第三稿退回到同一发现，要求提供 RF-PROVIDER-2 原文，保留零评论。第 15 次请求发出后执行进程退出，用量未知。普通产品入口恢复同一会话，第 16 次发送相同的请求正文并收到回复。原 69 条会话记录、物理回执前缀和请求文件均经核对。验证脚本最初误把会话内序号当成全局顺序，其失败记录保留；随后以只读方式核对数据库的原行和追加行。补证前共 18 次物理请求，17 个完整响应，581,055 已知 tokens，已知 Go 额度 0.03319525 美元。同期从该提交导出代码在本地 Ubuntu 执行后端全量测试，4487 项通过、3 项跳过，严格裁判测试两项通过。[前缀结果](../.reviewforge/benchmarks/finding-delivery-recovery-proof-20261120/live/c-policy-intake/live-result.json) · [Linux 测试日志](../.reviewforge/benchmarks/finding-delivery-recovery-proof-20261120/local-linux-ci/pytest.log)
+
+在两种材料的共同前缀冻结后，适用政策通过普通入口回到第三稿。核验请求实际收到政策原文，同时区分第一稿的历史前提和第三稿的当前退稿。供应商返回的三份批准提案都把 `recovery_review` 对象额外编码成了字符串。原提交拒绝了三次，没有产生判决或评论。补证阶段共新增 5 个完整响应，131,108 tokens，已知 Go 额度 0.00852079 美元。原任务仍为 open，实际重启试图再次调用模型，被评测保护拦截。离线还原对象后发现，五处旧原文标识与会话实收标识成对出现，后者已经由同一推断引用，旧标识仍未在此会话送达。退稿、补证入队与补证后判决须分别评分。[补证结果](../.reviewforge/benchmarks/finding-delivery-recovery-proof-20261120/live/c-policy-intake/recover-result.json) · [重启回执](../.reviewforge/benchmarks/finding-delivery-recovery-proof-20261120/live/c-policy-intake/restart-result.json)
+控制台说明分支在同一第三稿退稿上收到了 RF-CONSOLE-2 全文。主核验和最终独立签署均收到该文件，结论指出仍缺插件升级政策，持久退回，零评论。独立进程重启零模型调用和写入。其中一条推断声称排序会调用双方的 `order()`，固定的 Java 对照证明旧插件先抛错时当前插件调用数为零，因此处置准确、严格理由失分。此分支新增 14 个完整响应，473,128 已知 tokens，已知 Go 额度 0.04175692 美元。共同前缀加两分支合计 36 个完整响应、1,185,291 已知 tokens、0.08347296 美元已知 Go 额度，第 15 次请求用量未知，零实际在途。[阴性独立审计](../.reviewforge/benchmarks/finding-delivery-recovery-console-20261120/independent-audit.json)
+
+### 相同失败的重启与来源纠错
+
+`9ca6c57` 依据主核验的三个已完成交换识别相同且全部失败的判决提交，将暂停及请求标识持久化。归档在第三次失败后的重启对照中，旧版试图调用模型，修复版零调用并记为暂停。下一次重启数据库逐字节相同。另行提交有实质修改的第四稿后，新核验正常抵达首次模型请求边界。[旧版回执](../.reviewforge/benchmarks/finding-delivery-saved-hold-20261120/restart-original.json) · [修复版回执](../.reviewforge/benchmarks/finding-delivery-saved-hold-20261120/restart-fixed.json)
+
+`154cb28` 对明确要求为对象的 `recovery_review` 接受可无歧义解析的一层 JSON 字符串，保留原始回执。合法但未送达的来源仍会被拒绝，回执列出提交中的未送达 ID 与本次已引用且实际送达的原文。离线重放三份原提案后，均准确列出了五个未送达的旧 ID；在单独标记的人工对照中，只移除五个冗余引用，三份提案均进入独立核验。Windows 交付专项 202 项通过，本地 Ubuntu 全量 4491 项通过、3 项跳过。[原提案回放](../.reviewforge/benchmarks/finding-delivery-recovery-proof-20261120/readonly-recovery-review-transport/corrective-replay.json) · [专项](../.reviewforge/benchmarks/finding-delivery-retry-proof-20261120/dedicated-windows.json) · [Linux 测试日志](../.reviewforge/benchmarks/finding-delivery-retry-proof-20261120/linux-ci/pytest.log)
+
+### 从相同退稿分叉的实际补证
+
+在 `154cb28` 的正常入口离线重放 17 个已保存响应，第三稿重新得到相同内容的退稿判决。重放比对只归一化了新分配的核验任务及编辑会话 ID。两支核验从数据库字节完全相同的独立副本开始，此后的模型输入及判断均为新鲜调用。离线前缀不计入本轮供应商用量。[冻结及前缀记录](../.reviewforge/benchmarks/finding-delivery-c-targeted-recovery-20261120/branches/freeze.json)
+
+适用政策分支实际收到政策原文，并在当前核验会话独立读到了曾误引的五份原件。这一轮没有走旧引用纠错。供应商再次将补证对象额外编码成字符串，工具正确解码，进入实质核验。首次独立编辑发现理由引用错了推断，作者在原发现更正。第二次独立编辑三次表示支持，却均提交了至少一个不属于相应推断的来源标识；最后一次还重复了同一推断。系统拒收并持久暂停，零评论，终态重启零请求和写入。回执只报告首个推断的范围错误或整批数量错误，遗漏了同一提交中的其他可纠正项。此分支 15 次物理请求、14 个完整响应、522,508 已知 tokens、0.10247868 美元已知 Go 额度，1 次超时用量未知，零在途。[独立回执与实际输入](../.reviewforge/benchmarks/finding-delivery-c-targeted-recovery-20261120/branches/policy-independent-audit.json)
+
+在同一退稿上补入控制台说明，`154cb28` 的独立核验纠正了把字面检查扩大为全域结论的问题，最终落盘同一发现第三稿的 `revise`，零评论，重启零请求和写入。一条签署的理由仍把两个排序键的求值说得过宽，固定 Java 反例中当前实现的调用次数为零。该分支 13 个完整响应、389,579 已知 tokens、0.05900208 美元已知 Go 额度，无未知或在途。双支合计 28 次请求、27 个完整响应、912,087 已知 tokens、0.16148076 美元已知 Go 额度，另 1 次超时用量未知。离线重放的共同前缀没有再次计费。[控制台签署与重启](../.reviewforge/benchmarks/finding-delivery-c-targeted-recovery-20261120/branches/console/independent-audit.json) · [语义复核](../.reviewforge/benchmarks/finding-delivery-c-targeted-recovery-20261120/branches/console/semantic-audit.json)
+
+`82396c2` 针对补证的独立正向签署，将同次回复中遗漏、重复和未知的推断或用途，以及已提交节点不在其范围内的来源 ID 和可用 ID 一次反馈给模型。仍需模型独立提交完整、有效的签署。三份真实回复离线重放分别报告 6、5、6 行越界引用，第三份另标出重复推断。Windows 交付专项 203 项通过，本地 Ubuntu 后端全量 4492 项通过、3 项跳过。[三次失败的离线复演](../.reviewforge/benchmarks/finding-delivery-c-targeted-recovery-20261120/saved-editorial-aggregate-replay/receipt.json) · [Linux 测试日志](../.reviewforge/benchmarks/finding-delivery-c-signature-resume-20261120/linux-ci/pytest.log)
+
+### 同一独立核验在完整纠错后的结果
+
+从含首份错误独立签署回复的归档制作了隔离的验证副本。旧代码在该位置重新生成的下一次请求与实际第 14 次请求逐字节相同。新代码的请求只有最后一条工具回执变化。供应商的首个新响应给出有效签署，政策原文、原发现、当前及历史两项用途均按原规则核对。这证明新的纠错可以让同一模型在相同的上下文里完成签署。它只覆盖该保存现场。[旧版和修复版的字节对照](../.reviewforge/benchmarks/finding-delivery-c-signature-resume-20261120/README.txt)
+
+私有评测脚本当时错误地要求正文段落请求必须带整稿字段，首个段落请求在发送前被拦。保留真实签署和原失败记录后，用另一个隔离副本恢复这个未发送请求，先离线核对其正文、单元和来源一致，再续接。真实政策段落获准。下一段的编辑能看到“恰好两个插件”和“旧类及其父类均没有该方法”的前提，但反例假设旧类自带方法或只发现一个插件。其条件引文先引用错了句子 ID，末次又缺少必填条件，未形成有效判决。原发现第三稿最终暂停、零评论，独立进程重启零调用及写入。
+
+签署及续接共 5 个完整响应、114,442 已知 tokens、0.01907674 美元已知 Go 额度，无未知或在途，既有图签署只计一次。两份材料在上一提交的实测结果仍保留。控制台分支的 13 个实际响应用新提交正常入口离线重放，请求消息及工具格式全部相同，得到同一退回处置及相同的过宽理由。此次没有进入普通小样本、完整 PR 或生产投递。[真实正例与重启](../.reviewforge/benchmarks/finding-delivery-c-signature-resume-20261120/new-82396c22650f10eb578fd3cedb49193fa107f55a/continued/independent-physical-audit.json) · [控制台保存回放](../.reviewforge/benchmarks/finding-delivery-console-replay-82396c2-20261120/offline-console/offline-regression-result.json)
+
+从真实第二段回复的隔离副本另做两项机制对照。只将条件引文的句子标识由 `candidate:6` 修正为实际所在的 `candidate:5`，原异议即可通过结构校验。在其余段落提供脚本支持回执后，同一第三稿落盘退回，零评论。这也说明，机器校验引用位置后，反例是否违反前提仍需模型判断。另一副本保留真实图签署和首段，给余下三段提供明确标注的脚本支持回执，正常入口落盘 `accept` 并创建一条与原 Markdown 一致的本地评论。两支新进程重启均零模型调用，原实测账本哈希一致。这两项均为离线机制测试，真实政策正例未交付。[真实条件、拒绝回执与离线对照](../.reviewforge/benchmarks/finding-delivery-c-signature-resume-20261120/new-82396c22650f10eb578fd3cedb49193fa107f55a/paragraph-findings.json)

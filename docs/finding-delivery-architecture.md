@@ -91,10 +91,12 @@ The verdict and its inferences are saved together. When rendering a comment or a
 
 With `public-text-11`, the first independent reviewer sees the exact body units alongside their proposed inference references. Before signing, this reviewer can identify a unit that needs an additional inference already in the proposal. The author confirms the specific additions, and the updated graph goes through independent review. A signed graph is immutable. Each paragraph reviewer sees the verdict's frozen original evidence and the distinction between inferences linked to the paragraph and other available inferences. A missing link discovered after signing can pause the verification. It cannot by itself establish that the public wording is false.
 
+With `public-text-12`, approval after supplemental input identifies the inference and exact source excerpt that resolve the active evidence gap. The controller binds this use to the finding, its current revision, the prior verdict that opened recovery and the actual supplemental document. A supported inherited premise can supply the same inference and excerpt. The independent reviewer must sign its application to the active gap and cite the supplemental original. Ordinary approvals have no recovery step.
+
 ### Supplying material for a current finding
 
 Use the run directory, finding ID and revision, and current verdict ID from the local report. For `needs_evidence`,
-the verdict identifies the fact to establish. From `public-text-3` through `public-text-11`, the same command also accepts a current `revise`
+the verdict identifies the fact to establish. From `public-text-3` through `public-text-12`, the same command also accepts a current `revise`
 verdict when the submitter names the disputed premise of the original public text in `--disputed-premise`.
 Capture the versioned external document as UTF-8 and use the SHA-256 of its exact bytes.
 

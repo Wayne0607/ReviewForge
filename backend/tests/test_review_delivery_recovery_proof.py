@@ -39,7 +39,7 @@ def needs_evidence(source):
     }
 
 
-@pytest.mark.parametrize("route", ["direct", "reuse", "unrelated", "active-missing"])
+@pytest.mark.parametrize("route", ["direct", "encoded", "reuse", "unrelated", "active-missing"])
 async def test_active_recovery_uses_an_independently_signed_proof(tmp_path, monkeypatch, route):
     monkeypatch.setenv(PUBLIC_TEXT_ENV, RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT)
     monkeypatch.setattr(
@@ -50,11 +50,29 @@ async def test_active_recovery_uses_an_independently_signed_proof(tmp_path, monk
     before_revision = route == "active-missing"
     reuse = route in {"reuse", "active-missing"}
     first_steps = {}
+    other_session_ids = []
 
     def reviewer(messages, turn):
         if turn == 1:
-            return call("read_source", {"path": "logic.py"}, turn)
+            response = call("read_source", {"path": "logic.py"}, turn)
+            if route == "encoded":
+                response.tool_calls[:0] = [
+                    {
+                        "name": "read_source",
+                        "args": {"side": side, "path": "logic.py", "start_line": 1, "end_line": 1},
+                        "id": f"historical-{side}",
+                    }
+                    for side in ("base", "head")
+                ]
+            return response
         if turn == 2:
+            if route == "encoded":
+                other_session_ids.extend(
+                    json.loads(message.content)["source_id"]
+                    for message in messages
+                    if getattr(message, "tool_call_id", "") in {"historical-base", "historical-head"}
+                )
+                assert len(set(other_session_ids)) == 2
             return call("submit_finding", {"claim": historical, "source_ids": [source_id(messages)]}, turn)
         if turn == 3 and not before_revision:
             previous = last_result(messages)
@@ -118,6 +136,20 @@ async def test_active_recovery_uses_an_independently_signed_proof(tmp_path, monk
         excerpt = text.splitlines()[-1]
         graph = []
         primary_step = 0
+        direct_review = {"inference_id": "policy", "source_excerpt": excerpt}
+        encoded_review = json.dumps(direct_review)
+        type_error = "is not of type 'object'"
+        bad_encodings = (
+            (encoded_review[:-1] + ', "inference_id": "policy"}', type_error),
+            (encoded_review + " {}", type_error),
+            ("[]", type_error),
+            (json.dumps(encoded_review), type_error),
+            (json.dumps({**direct_review, "extra": True}), "Additional properties are not allowed"),
+            (
+                json.dumps({**direct_review, "source_excerpt": "The policy never says this."}),
+                "must quote the exact supplied original",
+            ),
+        )
 
         def recovered_verifier(messages, turn):
             nonlocal primary_step
@@ -167,7 +199,7 @@ async def test_active_recovery_uses_an_independently_signed_proof(tmp_path, monk
                     answer["supported_use_ids"].remove(RECOVERY_REVIEW_USE)
                 elif len(graph) == 2:
                     assert "every exact formal use" in last_result(messages)["error"]
-                    if route == "direct":
+                    if route in {"direct", "encoded"}:
                         policy_check = next(
                             row for row in answer["inference_checks"] if row["inference_id"] == "policy"
                         )
@@ -187,9 +219,14 @@ async def test_active_recovery_uses_an_independently_signed_proof(tmp_path, monk
             primary_step += 1
             if primary_step == 1:
                 return call("read_saved_source", {"source_id": code_id}, turn)
-            if primary_step == 3 and route == "direct":
-                assert "source not delivered to verifier" in last_result(messages)["error"]
-            if primary_step == (3 if route == "direct" else 2):
+            if primary_step == 3 and route in {"direct", "encoded"}:
+                error = last_result(messages)["error"]
+                assert "source not delivered to verifier" in error
+                if route == "encoded":
+                    undelivered, delivered = error.split("Submitted originals delivered to this verifier:")
+                    assert all(source_id in undelivered for source_id in [supplement, *other_session_ids])
+                    assert code_id in delivered and '"path":"logic.py"' in delivered
+            if primary_step == (3 if route in {"direct", "encoded"} else 2):
                 return call("read_saved_source", {"source_id": supplement}, turn)
 
             proposal = {
@@ -222,7 +259,7 @@ async def test_active_recovery_uses_an_independently_signed_proof(tmp_path, monk
                     {"change_id": row["id"], "reason": "combined"} for row in task["amendment"]["changes"]
                 ],
             }
-            if route == "direct":
+            if route in {"direct", "encoded"}:
                 proposal["inferences"][1]["source_ids"].append(code_id)
             direct = {"inference_id": "policy", "source_excerpt": excerpt}
             if route == "direct":
@@ -244,7 +281,17 @@ async def test_active_recovery_uses_an_independently_signed_proof(tmp_path, monk
                 assert receipt["objections"][0]["use_id"] == RECOVERY_REVIEW_USE
                 args = {**needs_evidence(supplement), "source_ids": receipt["frozen_source_ids"]}
                 return call("submit_verdict", args, turn)
-            proposal["recovery_review"] = {"reuse_premise_id": history["id"]} if reuse else direct
+            if route == "encoded":
+                index = primary_step - 4
+                if primary_step == 2:
+                    proposal["inferences"][1]["source_ids"].extend(other_session_ids)
+                if index > 0:
+                    assert bad_encodings[index - 1][1] in last_result(messages)["error"]
+                proposal["recovery_review"] = (
+                    bad_encodings[index][0] if 0 <= index < len(bad_encodings) else encoded_review
+                )
+            else:
+                proposal["recovery_review"] = {"reuse_premise_id": history["id"]} if reuse else direct
             return call("approve_public_text", proposal, turn)
 
         code_id = gap["source_ids"][0]
@@ -268,6 +315,15 @@ async def test_active_recovery_uses_an_independently_signed_proof(tmp_path, monk
             }
             assert supplement in store.delivered_sources(material["session_id"])
             assert supplement in store.delivered_sources(EditorialCheck(graph[0]).session_id)
+            if route == "encoded":
+                proposals = [
+                    call["args"]["recovery_review"]
+                    for turn in store.list_turns(material["session_id"])
+                    if turn["payload"]["type"] == "response"
+                    for call in turn["payload"]["raw_message"][0]["data"]["tool_calls"]
+                    if call["name"] == "approve_public_text"
+                ]
+                assert proposals == [encoded_review, *(text for text, _ in bad_encodings), encoded_review]
         if route == "unrelated":
             assert current["verdict"] == "needs_evidence" and "recovery_review" not in current
         else:

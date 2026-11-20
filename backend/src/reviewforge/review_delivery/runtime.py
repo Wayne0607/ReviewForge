@@ -21,6 +21,7 @@ from langchain_core.messages import (
     messages_to_dict,
 )
 
+from reviewforge.engine.native_submission import _invalid_constant, _unique_object
 from reviewforge.review_v42.snapshot import snapshot_identity
 from reviewforge.tools.workspace import WorkspaceUnavailable
 
@@ -1121,6 +1122,22 @@ class DeliveryRuntime:
         schema = next((item["function"]["parameters"] for item in permitted if item["function"]["name"] == name), None)
         if schema is None:
             raise ValueError(f"unknown or unavailable tool: {name}")
+        if (
+            name == "approve_public_text"
+            and schema["properties"].get("recovery_review", {}).get("type") == "object"
+            and isinstance(args, dict)
+            and isinstance(args.get("recovery_review"), str)
+        ):
+            try:
+                review = json.loads(
+                    args["recovery_review"], object_pairs_hook=_unique_object, parse_constant=_invalid_constant
+                )
+            except (ValueError, RecursionError):
+                pass  # Let the existing schema reject the unchanged string.
+            else:
+                if isinstance(review, dict):
+                    # Normalize only the dispatch copy. The native response and replay history stay intact.
+                    args = {**args, "recovery_review": review}
         errors = sorted(Draft202012Validator(schema).iter_errors(args), key=lambda error: str(list(error.path)))
         if (
             editorial_check

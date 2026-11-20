@@ -1762,7 +1762,30 @@ class DeliveryStore:
                 attempted = attempted_sources(self, task["session_id"])
             ids = self._sources(source_ids)
             delivered = set(self.delivered_sources(task["session_id"]))
-            if not set(ids).issubset(delivered):
+            submitted = set(ids)
+            missing = sorted(submitted - delivered)
+            if missing and self.binding.recovery_proof_public_text:
+                originals = []
+                for source_id in sorted(submitted & delivered):
+                    source = self.get_source(source_id)
+                    if _is_original_material(source):
+                        metadata = source["metadata"]
+                        originals.append(
+                            {
+                                "source_id": source_id,
+                                "snapshot_side": source["snapshot_side"],
+                                "path": metadata.get("path"),
+                                "revision": metadata.get("revision"),
+                                "start_line": metadata.get("start_line"),
+                                "end_line": metadata.get("end_line"),
+                            }
+                        )
+                raise ValueError(
+                    f"source not delivered to verifier. Undelivered source IDs: {_json(missing)}. "
+                    f"Submitted originals delivered to this verifier: {_json(originals)}. "
+                    "Cite delivered originals. Use read_saved_source or read_source for any additional original needed."
+                )
+            if missing:
                 raise ValueError("source not delivered to verifier")
             recovery = self._recovery_record(verification_id=task_id)
             revise_recovery = recovery is not None and "disputed_premise" in recovery

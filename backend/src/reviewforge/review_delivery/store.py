@@ -2295,6 +2295,11 @@ class DeliveryStore:
         evidence_ids = {source["id"] for source in originals} | {source["source_id"] for source in literal_checks}
         uses = inference_uses(fields, inferences)
         validate_inferences(inferences, body_inferences, uses, units, sources, evidence_ids)
+        check_premises = bool(target and self.binding.decisive_premise_public_text)
+        if check_premises and not any(row["inference_ids"] for row in body_inferences):
+            raise ValueError(
+                "body_inferences must link at least one exact assertion in the public text to its evidence"
+            )
         nodes = {item["inference_id"]: item for item in inferences}
         if verdict == "accept":
             basis = fields["approval_basis"]["reachable_trigger"]
@@ -2366,7 +2371,7 @@ class DeliveryStore:
                     if target and self.binding.body_alignment_public_text
                     else {}
                 ),
-                **({"check_decisive_premises": True} if target and self.binding.decisive_premise_public_text else {}),
+                **({"check_decisive_premises": True} if check_premises else {}),
             }
         )
         result = self._editorial_result(check)
@@ -2383,11 +2388,7 @@ class DeliveryStore:
                     "disputes": disputes,
                     "originals": originals,
                     "literal_checks": literal_checks,
-                    **(
-                        {"condition_bindings": result["condition_bindings"]}
-                        if self.binding.decisive_premise_public_text
-                        else {}
-                    ),
+                    **({"condition_bindings": result["condition_bindings"]} if check_premises else {}),
                 }
             )
             mechanism_ids = (

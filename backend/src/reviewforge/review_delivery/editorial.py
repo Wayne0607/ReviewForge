@@ -608,9 +608,13 @@ class EditorialCheck:
                 empty = {"governing_conditions", "premise_ids", "source_ids", "original_excerpts"}
                 unexpected = extra - {key for key in empty if row.get(key) == []}
                 if unexpected:
+                    required = (
+                        "unit_id, verdict, reason and premise_checks"
+                        if verdict == "supported" and "condition_bindings" in self.task
+                        else "unit_id and verdict"
+                    )
                     raise ValueError(
-                        f"{row['unit_id']} {verdict} has unexpected fields {sorted(unexpected)}; "
-                        "submit only unit_id and verdict"
+                        f"{row['unit_id']} {verdict} has unexpected fields {sorted(unexpected)}; submit only {required}"
                     )
                 if verdict == "non_assertive" and "other_inferences" in self.task:
                     # The store records any links on this classified unit as a blocking conflict.

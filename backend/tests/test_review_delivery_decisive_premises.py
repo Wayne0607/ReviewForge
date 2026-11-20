@@ -3,13 +3,14 @@ from contextlib import closing
 
 import pytest
 
-from reviewforge.review_delivery.contracts import DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT, PUBLIC_TEXT_ENV
-from reviewforge.review_delivery.editorial import EditorialCheck
+from reviewforge.review_delivery.contracts import DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT, PUBLIC_TEXT_ENV, Binding
+from reviewforge.review_delivery.editorial import EditorialCheck, EditorialCheckRequiredError
 from reviewforge.review_delivery.shared_inferences import SHARED_INFERENCE_CHECK, SHARED_INFERENCE_PARAGRAPH
 from reviewforge.review_delivery.store import DeliveryStore
 from tests.test_review_delivery_amendment_runtime import propose_update
-from tests.test_review_delivery_entry import NativeModel, Workspace, call, product, source_id, state
-from tests.test_review_delivery_proof_references import inference, support_inferences
+from tests.test_review_delivery_amendment_store import verify
+from tests.test_review_delivery_entry import BASE, HEAD, NativeModel, Workspace, call, product, source_id, state
+from tests.test_review_delivery_proof_references import inference, record_check, support_inferences
 from tests.test_review_delivery_public_text import last_result, public_text
 
 CODE = "def parse(value):\n    return value.strip()\n"
@@ -33,7 +34,7 @@ def support(unit, reason, checks):
     return {"unit_reviews": [{"unit_id": unit, "verdict": "supported", "reason": reason, "premise_checks": checks}]}
 
 
-def approve(task, trigger, turn, limit="A string provides the strip method."):
+def approve(task, trigger, turn, *, non_assertive, limit="A string provides the strip method.", unbound=False):
     sid = task["lead_source_ids"][0]
     amendment = task["amendment"]
     return call(
@@ -50,7 +51,7 @@ def approve(task, trigger, turn, limit="A string provides the strip method."):
             "body_inferences": [
                 {
                     "unit_id": unit["unit_id"],
-                    "inference_ids": [] if unit["text"].startswith("**Check ") else ["reachable"],
+                    "inference_ids": [] if unbound or unit["text"].strip() == non_assertive else ["reachable"],
                 }
                 for unit in amendment["candidate_units"]
             ],
@@ -109,8 +110,70 @@ def test_counterexample_requires_the_frozen_condition_and_concrete_application()
     check.validate({"unit_reviews": [{**objection, "premise_checks": [original, conditional]}]})
 
 
-async def test_first_draft_requires_an_original_for_a_direct_code_fact(tmp_path, monkeypatch, profile):
-    claim = {"title": "Check exported values", "body": "The head assigns zero to result."}
+def test_retaining_an_earlier_approval_requires_at_least_one_exact_assertion(tmp_path):
+    binding = Binding(
+        "run", "example/repo", 7, BASE, HEAD, {}, {"verdict_text_contract": DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT}
+    )
+    with closing(DeliveryStore(tmp_path / "retain.sqlite", binding)) as ledger:
+        ledger.create_session("lead", "lead")
+        sid = ledger.put_source("original", "head", CODE.encode(), {"path": "logic.py", "revision": HEAD})["id"]
+        statement = "The parser calls strip on its argument."
+        finding = ledger.create_finding({"body": statement}, [sid], "lead")
+        task_id = verify(ledger, finding, sid)
+        (unit,) = ledger.verification_amendment(task_id)["candidate_units"]
+        proposal = {
+            "source_ids": [sid],
+            "reason": "strip",
+            "approval_basis": {"reachable_trigger": "strip", "limiting_case": "strip", "compatibility": "strip"},
+            "approved_text": ledger.verification_public_text(task_id),
+            "inferences": [inference("strip", statement, sid)],
+            "body_inferences": [{"unit_id": unit["unit_id"], "inference_ids": ["strip"]}],
+        }
+        with pytest.raises(EditorialCheckRequiredError) as graph:
+            ledger.record_verdict(task_id, "accept", **proposal)
+        record_check(
+            ledger, graph.value.check, {**support_inferences(graph.value.check.task), "condition_bindings": []}
+        )
+        with pytest.raises(EditorialCheckRequiredError) as paragraph:
+            ledger.record_verdict(task_id, "accept", **proposal)
+        proof = support(unit["unit_id"], statement, [source_witness(statement, sid, "value.strip()")])
+        legacy_fields = {"unit_reviews": [{**proof["unit_reviews"][0], "source_ids": [sid]}]}
+        with pytest.raises(ValueError, match="submit only unit_id, verdict, reason and premise_checks"):
+            paragraph.value.check.validate(legacy_fields)
+        record_check(ledger, paragraph.value.check, proof)
+        approved = ledger.record_verdict(task_id, "accept", **proposal)
+
+        changed = ledger.update_finding(finding["id"], {"body": "Every parser input fails."}, [sid], "Proposed rewrite")
+        retained_task = verify(ledger, changed, sid)
+        (baseline,) = ledger.verification_amendment(retained_task)["baseline_units"]
+        assert baseline["text"] == statement
+        retention = {
+            **{key: proposal[key] for key in ("source_ids", "reason", "inferences")},
+            "prior_approval_review": {"verdict_id": approved["id"], "disposition": "retain", "reason": "strip"},
+            "body_inferences": [{"unit_id": baseline["unit_id"], "inference_ids": []}],
+        }
+        previous_outbox = ledger.list_outbox()
+        with pytest.raises(ValueError, match="at least one exact assertion"):
+            ledger.record_verdict(retained_task, "reject", **retention)
+        assert ledger.list_verdicts() == [approved]
+        assert ledger.list_outbox() == previous_outbox
+        retention["body_inferences"][0]["inference_ids"] = ["strip"]
+        with pytest.raises(EditorialCheckRequiredError) as retained_graph:
+            ledger.record_verdict(retained_task, "reject", **retention)
+        assert retained_graph.value.check.task["units"] == [baseline]
+        assert retained_graph.value.check.task["check_decisive_premises"]
+
+
+@pytest.mark.parametrize("assertion_field", ["body", "title"])
+async def test_first_draft_requires_an_original_for_a_direct_code_fact(tmp_path, monkeypatch, profile, assertion_field):
+    assertion = "The head assigns zero to result."
+    suggestion = "Check exported values"
+    claim = (
+        {"title": suggestion, "body": assertion}
+        if assertion_field == "body"
+        else {"title": assertion, "body": suggestion}
+    )
+    non_assertive = f"**{suggestion}**" if assertion_field == "body" else suggestion
     proofs = []
 
     def reviewer(messages, turn):
@@ -131,7 +194,7 @@ async def test_first_draft_requires_an_original_for_a_direct_code_fact(tmp_path,
             with closing(DeliveryStore.reopen(next(tmp_path.rglob("review.sqlite")))) as ledger:
                 assert ledger.get_outbox(task["finding_id"]) is None
             (unit,) = task["units"]
-            if task["paragraph_id"] == "title":
+            if unit["text"].strip() == non_assertive:
                 return call(
                     "submit_inference_paragraph",
                     {"unit_reviews": [{"unit_id": unit["unit_id"], "verdict": "non_assertive"}]},
@@ -143,7 +206,7 @@ async def test_first_draft_requires_an_original_for_a_direct_code_fact(tmp_path,
                 checks = []
             elif len(proofs) == 2:
                 assert "premise_checks" in last_result(messages)["error"]
-                checks = [source_witness("Result is zero", head["id"], claim["body"])]
+                checks = [source_witness("Result is zero", head["id"], assertion)]
             else:
                 assert "independently supplied original" in last_result(messages)["error"]
                 checks = [source_witness("The head assignment is zero", head["id"], "result = 0")]
@@ -154,7 +217,16 @@ async def test_first_draft_requires_an_original_for_a_direct_code_fact(tmp_path,
             )
         if turn == 1:
             return call("read_saved_source", {"source_id": task["lead_source_ids"][0]}, turn)
-        return approve(task, claim["body"], turn, limit="The separate assignment to other is outside this claim.")
+        if turn == 3:
+            assert "at least one exact assertion" in last_result(messages)["error"]
+        return approve(
+            task,
+            assertion,
+            turn,
+            non_assertive=non_assertive,
+            limit="The separate assignment to other is outside this claim.",
+            unbound=turn == 2,
+        )
 
     lead, independent = NativeModel(reviewer), NativeModel(verifier)
     entry, remote, github = product(tmp_path, monkeypatch, lead, independent)
@@ -265,7 +337,12 @@ async def test_undeclared_runtime_assumption_returns_to_same_finding_and_narrows
         primary_steps[revision] = primary_steps.get(revision, 0) + 1
         if primary_steps[revision] == 1:
             return call("read_saved_source", {"source_id": task["lead_source_ids"][0]}, turn)
-        return approve(task, "An integer input raises AttributeError at the strip call.", turn)
+        return approve(
+            task,
+            "An integer input raises AttributeError at the strip call.",
+            turn,
+            non_assertive="**Check parser inputs**",
+        )
 
     lead, independent = NativeModel(reviewer), NativeModel(verifier)
     entry, remote, github = product(tmp_path, monkeypatch, lead, independent)

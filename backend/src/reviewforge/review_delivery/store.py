@@ -16,6 +16,7 @@ from typing import Any
 
 from .contracts import (
     CORRECTION_VERDICTS,
+    PUBLIC_TEXT_CONTRACTS,
     REVISION_REQUEST_FIELDS,
     Binding,
     FindingRevisionConflictError,
@@ -25,6 +26,14 @@ from .contracts import (
 from .decision_reason import DECISION_REASON_CHECK, operative_fields
 from .editorial import EditorialCheck, EditorialCheckRequiredError, EditorialTextWithheldError
 from .evidence import manifest_digest, validate_absence
+from .shared_inferences import (
+    SHARED_INFERENCE_CHECK,
+    SHARED_INFERENCE_PARAGRAPH,
+    derive_change_reviews,
+    inference_text,
+    inference_uses,
+    validate_inferences,
+)
 
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?])(?=[ \t]+\S)|(?<=[。！？])(?=[^\s。！？])")
 _CODE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -118,6 +127,10 @@ def _public_text_units(text: str) -> list[str]:
         else:
             units.append("".join(layout))
     return units
+
+
+def _named_text_units(text: str, prefix: str) -> list[dict[str, str]]:
+    return [{"unit_id": f"{prefix}:{index}", "text": unit} for index, unit in enumerate(_public_text_units(text), 1)]
 
 
 def _equal_edges(before: Sequence[str], after: Sequence[str]) -> tuple[int, int]:
@@ -248,9 +261,14 @@ def _concrete_text(value: Any) -> bool:
 
 
 def _validate_dependency_removal(
-    review: dict[str, Any], premise: dict[str, Any], context: dict[str, Any], sources: dict[str, Any]
+    review: dict[str, Any], premise: dict[str, Any], context: dict[str, Any], sources: dict[str, Any], *, shared: bool
 ) -> None:
-    if set(review) != {"premise_id", "disposition", "reason", "affected_text", "unit_reviews"}:
+    required = {"premise_id", "disposition", "reason", "affected_text"}
+    if not shared:
+        required.add("unit_reviews")
+    if set(review) != required:
+        if shared:
+            raise ValueError("dependency removal uses affected_text and the shared body_inferences")
         raise ValueError("dependency removal requires affected_text and a review of every candidate text unit")
     prior_text = premise["prior_text"]
     affected = review["affected_text"]
@@ -259,6 +277,8 @@ def _validate_dependency_removal(
     units = context["candidate_units"]
     if "".join(unit["text"] for unit in units) == prior_text:
         raise ValueError("unchanged public text requires new original support for its inherited premise")
+    if shared:
+        return
     unit_reviews = review["unit_reviews"]
     expected = {unit["unit_id"] for unit in units}
     if not isinstance(unit_reviews, list) or any(
@@ -289,6 +309,8 @@ def _validate_inherited_premises(
     context: dict[str, Any],
     sources: dict[str, Any],
     novel_proof: Callable[[str, dict[str, Any], bytes], bool],
+    *,
+    shared: bool = False,
 ) -> None:
     premises = {item["premise_id"]: item for item in context["inherited_premises"]}
     if not isinstance(reviews, list) or any(
@@ -303,7 +325,7 @@ def _validate_inherited_premises(
             raise ValueError("inherited premise review requires a concrete reason")
         disposition = review.get("disposition")
         if disposition == "dependency_removed":
-            _validate_dependency_removal(review, premises[premise_id], context, sources)
+            _validate_dependency_removal(review, premises[premise_id], context, sources, shared=shared)
         elif disposition == "supported":
             if set(review) != {"premise_id", "disposition", "reason", "source_id", "source_excerpt"}:
                 raise ValueError("supported premise review requires a source ID and exact proof excerpt")
@@ -464,6 +486,14 @@ class DeliveryStore:
                         reviews TEXT,
                         CHECK((known_original_ids IS NULL) != (reviews IS NULL)));
                     """)
+                if binding.shared_inference_public_text:
+                    self.db.executescript("""
+                    CREATE TABLE IF NOT EXISTS verdict_inferences (
+                        verdict_id TEXT PRIMARY KEY REFERENCES verdicts(id),
+                        inferences TEXT, body_inferences TEXT, imported_contract TEXT,
+                        CHECK((imported_contract IS NULL AND inferences IS NOT NULL AND body_inferences IS NOT NULL)
+                            OR (imported_contract IS NOT NULL AND inferences IS NULL AND body_inferences IS NULL)));
+                    """)
             with self._tx():
                 value = _json(binding.as_dict())
                 row = self.db.execute("SELECT value FROM binding WHERE id=1").fetchone()
@@ -542,6 +572,8 @@ class DeliveryStore:
             raise ValueError("existing delivery amendment schema is incomplete")
         if binding.inherited_premises and "verdict_premises" not in tables:
             raise ValueError("existing delivery inherited-premise schema is incomplete")
+        if binding.shared_inference_public_text and "verdict_inferences" not in tables:
+            raise ValueError("existing delivery shared-inference schema is incomplete")
         return cls(database_path, binding, _must_exist=True)
 
     def close(self) -> None:
@@ -784,7 +816,8 @@ class DeliveryStore:
             for source_id in source_ids:
                 source = self.get_source(source_id)
                 if not _is_original_material(source) and not (
-                    check.task.get("phase") == DECISION_REASON_CHECK
+                    check.task.get("phase")
+                    in {DECISION_REASON_CHECK, SHARED_INFERENCE_CHECK, SHARED_INFERENCE_PARAGRAPH}
                     and source["metadata"].get("metadata", {}).get("check_type") == "closed-text-1"
                 ):
                     raise ValueError("editorial delivery requires original evidence")
@@ -956,7 +989,7 @@ class DeliveryStore:
             "verdict_id": verdict_id,
             "text": verdict["approved_text"],
             "published": published,
-            **{key: verdict[key] for key in ("approval_basis", "reason", "source_ids")},
+            **{key: verdict[key] for key in ("approval_basis", "reason", "source_ids", "inferences") if key in verdict},
         }
 
     def approved_baseline(self, finding_id: str) -> dict[str, Any] | None:
@@ -995,7 +1028,15 @@ class DeliveryStore:
         if row is None:
             raise ValueError("finding revision request is unavailable")
         verdict = self.get_verdict(row[0])
-        return {**verdict["revision_request"], "source_ids": verdict["source_ids"]}
+        return self._rendered_revision_request(verdict)
+
+    @staticmethod
+    def _rendered_revision_request(verdict: dict[str, Any]) -> dict[str, Any]:
+        request = {**verdict["revision_request"], "source_ids": verdict["source_ids"]}
+        for key in ("counterexample", "narrower_defect"):
+            if key in request:
+                request[key] = inference_text(verdict, request[key])
+        return request
 
     def update_finding(
         self, finding_id: str, claim: dict[str, Any], source_ids: list[str], same_defect_reason: str | None = None
@@ -1172,13 +1213,10 @@ class DeliveryStore:
             gaps = self.inherited_premises(finding_id)
             context["inherited_premises"] = gaps
             context["candidate_units"] = (
-                [
-                    {"unit_id": f"candidate:{index}", "text": unit}
-                    for index, unit in enumerate(_public_text_units(text), 1)
-                ]
-                if gaps
-                else []
+                _named_text_units(text, "candidate") if gaps or self.binding.shared_inference_public_text else []
             )
+        if self.binding.shared_inference_public_text and approved:
+            context["baseline_units"] = _named_text_units(approved["text"], "baseline")
         return context
 
     def inherited_premises(self, finding_id: str) -> list[dict[str, Any]]:
@@ -1214,12 +1252,16 @@ class DeliveryStore:
             proof = json.loads(row["support"])
             premise_id = proof["premise_id"]
             if row["invalidation_id"]:
+                prior_review = json.loads(row["invalidation"])
+                if self.binding.shared_inference_public_text:
+                    invalidation = self.get_verdict(row["invalidation_id"])
+                    prior_review["reason"] = inference_text(invalidation, prior_review["reason"])
                 invalidated.setdefault(premise_id, []).append(
                     {
                         "support_verdict_id": row["support_id"],
                         "source_id": proof["source_id"],
                         "invalidation_verdict_id": row["invalidation_id"],
-                        "prior_approval_review": json.loads(row["invalidation"]),
+                        "prior_approval_review": prior_review,
                     }
                 )
             else:
@@ -1393,7 +1435,7 @@ class DeliveryStore:
             return None
         gap = self.get_verdict(recovery["gap_verdict_id"])
         disposition = (
-            {"revision_request": {**gap["revision_request"], "source_ids": gap["source_ids"]}}
+            {"revision_request": self._rendered_revision_request(gap)}
             if "disputed_premise" in recovery
             else {k: gap[k] for k in ("missing_fact", "attempted", "recovery_condition")}
         )
@@ -1453,6 +1495,20 @@ class DeliveryStore:
             if row is None or row[0] is None:
                 raise ValueError("approval has no frozen inherited-premise disposition")
             verdict["premise_reviews"] = json.loads(row[0])
+        if self.binding.shared_inference_public_text:
+            row = self.db.execute(
+                "SELECT inferences,body_inferences,imported_contract FROM verdict_inferences WHERE verdict_id=?",
+                (verdict_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("verdict has no frozen shared inference graph or documented historical import")
+            historical = row["imported_contract"]
+            if historical is None:
+                verdict.update({key: json.loads(row[key]) for key in ("inferences", "body_inferences")})
+            elif historical in PUBLIC_TEXT_CONTRACTS and historical != self.binding.verdict_text_contract:
+                verdict["imported_contract"] = historical
+            else:
+                raise ValueError("invalid imported historical verdict contract")
         return verdict
 
     def list_verdicts(self) -> list[dict[str, Any]]:
@@ -1525,10 +1581,19 @@ class DeliveryStore:
         premise_reviews: list[dict[str, Any]] | None = None,
         editorial_disposition: bool = False,
         editorial_prior_reason: bool = False,
+        inferences: list[dict[str, Any]] | None = None,
+        body_inferences: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         exact = self.binding.exact_public_text
         amendment = self.binding.amendment_public_text
         inherited = self.binding.inherited_premises
+        shared = self.binding.shared_inference_public_text
+        if shared and inferences is None:
+            raise ValueError("this verdict requires explicit inferences")
+        if not shared and (inferences is not None or body_inferences is not None):
+            raise ValueError("inference references require the shared-inference contract")
+        if shared and body_inferences is None:
+            body_inferences = []
         if premise_reviews is not None and (not inherited or verdict != "accept"):
             raise ValueError("premise_reviews requires the inherited-premise approval contract")
         if inherited and verdict == "accept" and premise_reviews is None:
@@ -1671,11 +1736,32 @@ class DeliveryStore:
             )
             if amendment:
                 amendment_context = self.verification_amendment(task_id)
+                if shared and verdict == "accept":
+                    change_reviews = (
+                        derive_change_reviews(
+                            amendment_context["changes"],
+                            amendment_context["candidate_units"],
+                            body_inferences,
+                            inferences,
+                            change_reviews,
+                        )
+                        or None
+                    )
+                    expected_changes = {row["id"] for row in amendment_context["changes"]}
+                    supplied_changes = {row["change_id"] for row in change_reviews or []}
+                    if expected_changes != supplied_changes:
+                        raise ValueError(
+                            f"change_reviews missing IDs {sorted(expected_changes - supplied_changes)}; "
+                            f"unexpected IDs {sorted(supplied_changes - expected_changes)}; "
+                            f"available IDs {sorted(expected_changes)}"
+                        )
                 _validate_amendment_verdict(
                     verdict, amendment_context, text, change_reviews, prior_approval_review, sources
                 )
                 if premise_reviews is not None:
-                    _validate_inherited_premises(premise_reviews, amendment_context, sources, self._novel_proof)
+                    _validate_inherited_premises(
+                        premise_reviews, amendment_context, sources, self._novel_proof, shared=shared
+                    )
             if not previous:
                 # Only explicit intake can retry a current revise. A later needs_evidence
                 # disposition owns its ordinary retry path even if a revise preceded it.
@@ -1708,7 +1794,7 @@ class DeliveryStore:
                         )
                     ):
                         raise ValueError("frozen public approval has no matching publication receipt")
-            if self.binding.editorial_public_text:
+            if self.binding.editorial_public_text and not shared:
                 # Replay the same check before comparing a verdict that it may have
                 # changed from the first verifier's tool arguments.
                 self._require_editorial_check(
@@ -1719,6 +1805,34 @@ class DeliveryStore:
                     sources,
                     approval_basis,
                     has_title=bool(finding["claim"].get("title")),
+                )
+            if shared:
+                if previous:
+                    prior = self.get_verdict(previous["id"])
+                    if prior.get("inferences") != inferences or prior.get("body_inferences") != body_inferences:
+                        raise ValueError("verification already decided with a different shared inference graph")
+                self._require_shared_inference_check(
+                    task,
+                    verdict,
+                    text,
+                    amendment_context,
+                    sources,
+                    inferences,
+                    body_inferences,
+                    {
+                        "source_ids": ids,
+                        "reason": None if revision_request else reason,
+                        "missing_fact": missing_fact,
+                        "recovery_condition": recovery_condition,
+                        "approval_basis": approval_basis,
+                        "change_reviews": change_reviews,
+                        "premise_reviews": premise_reviews,
+                        "prior_approval_review": prior_approval_review,
+                        "absence_claims": premises,
+                        "revision_request": revision_request,
+                    },
+                    has_title=bool(finding["claim"].get("title")),
+                    editorial_disposition=editorial_disposition,
                 )
             if (
                 self.binding.decision_reason_public_text
@@ -1792,6 +1906,11 @@ class DeliveryStore:
                 (verdict_id, task_id, finding["id"], finding["revision"], *fields),
             )
             self.db.execute("INSERT INTO verdict_absence VALUES (?,?)", (verdict_id, _json(premises)))
+            if shared:
+                self.db.execute(
+                    "INSERT INTO verdict_inferences (verdict_id,inferences,body_inferences) VALUES (?,?,?)",
+                    (verdict_id, _json(inferences), _json(body_inferences)),
+                )
             if exact and verdict in {"accept", "revise"}:
                 revision_json = _json(revision_request) if revision_request is not None else None
                 self.db.execute(
@@ -1955,10 +2074,8 @@ class DeliveryStore:
         check.validate(result)
         return result
 
-    def _require_decision_reason_check(self, task, verdict, text, baseline, sources, fields) -> None:
-        assessed = operative_fields(fields)
-        if not assessed:
-            return
+    @staticmethod
+    def _editorial_evidence(sources):
         originals, literal_checks = [], []
         for source_id, source in sorted(sources.items()):
             if _is_original_material(source):
@@ -1975,6 +2092,128 @@ class DeliveryStore:
                         "file_count": len(proof["files"]),
                     }
                 )
+        return originals, literal_checks
+
+    def _require_shared_inference_check(
+        self,
+        task,
+        verdict,
+        text,
+        amendment,
+        sources,
+        inferences,
+        body_inferences,
+        fields,
+        *,
+        has_title,
+        editorial_disposition,
+    ) -> None:
+        baseline = amendment["approved_baseline"]
+        prior = fields.get("prior_approval_review") or {}
+        target = (
+            "candidate"
+            if verdict == "accept"
+            else "approved_baseline"
+            if prior.get("disposition") == "retain"
+            else None
+        )
+        units = (
+            amendment["candidate_units"]
+            if target == "candidate"
+            else amendment.get("baseline_units", [])
+            if target
+            else []
+        )
+        if target == "approved_baseline":
+            has_title = bool(
+                self.get_finding_revision(task["finding_id"], baseline["finding_revision"])["claim"].get("title")
+            )
+        originals, literal_checks = self._editorial_evidence(sources)
+        evidence_ids = {source["id"] for source in originals} | {source["source_id"] for source in literal_checks}
+        uses = inference_uses(fields)
+        validate_inferences(inferences, body_inferences, uses, units, sources, evidence_ids)
+        nodes = {item["inference_id"]: item for item in inferences}
+        if verdict == "accept":
+            basis = fields["approval_basis"]["reachable_trigger"]
+            if not any(_is_pinned_original(sources[sid]) for sid in nodes[basis]["source_ids"]):
+                raise ValueError(
+                    "approval_basis.reachable_trigger requires a linked inference with pinned original code"
+                )
+            for premise in fields.get("premise_reviews") or []:
+                if (
+                    premise["disposition"] == "supported"
+                    and premise["source_id"] not in nodes[premise["reason"]]["source_ids"]
+                ):
+                    raise ValueError(
+                        f"premise {premise['premise_id']} requires its inference to cite "
+                        "the source of the exact proof excerpt"
+                    )
+        if editorial_disposition:
+            return
+        identity = {
+            "finding_id": task["finding_id"],
+            "finding_revision": task["finding_revision"],
+            "verification_id": task["id"],
+        }
+        disputes = [
+            {key: item[key] for key in ("premise_id", "missing_fact", "recovery_condition")}
+            for item in amendment["inherited_premises"]
+        ]
+        check = EditorialCheck(
+            {
+                **identity,
+                "target": "inferences",
+                "phase": SHARED_INFERENCE_CHECK,
+                "verdict": verdict,
+                "public_text": text,
+                "approved_baseline_text": baseline["text"] if baseline else None,
+                "inferences": inferences,
+                "uses": uses,
+                "obligations": {
+                    "changes": amendment["changes"],
+                    "inherited_premises": disputes,
+                    **{
+                        key: fields[key]
+                        for key in (
+                            "approval_basis",
+                            "change_reviews",
+                            "premise_reviews",
+                            "prior_approval_review",
+                            "absence_claims",
+                            "revision_request",
+                        )
+                    },
+                },
+                "originals": originals,
+                "literal_checks": literal_checks,
+            }
+        )
+        result = self._editorial_result(check)
+        if result["verdict"] != "supported":
+            raise EditorialTextWithheldError(check, result)
+        if target:
+            paragraph = EditorialCheck(
+                {
+                    **identity,
+                    "target": target,
+                    "units": units,
+                    "inferences": inferences,
+                    "body_inferences": body_inferences,
+                    "disputes": disputes,
+                    "originals": originals,
+                    "literal_checks": literal_checks,
+                }
+            )
+            mechanism_ids = (
+                fields["approval_basis"]["trigger_source_ids"] if target == "candidate" else prior["source_ids"]
+            )
+            self._require_paragraph_editorial_checks(paragraph.inference_paragraphs(mechanism_ids, has_title=has_title))
+
+    def _require_decision_reason_check(self, task, verdict, text, baseline, sources, fields) -> None:
+        assessed = operative_fields(fields)
+        if not assessed:
+            return
+        originals, literal_checks = self._editorial_evidence(sources)
         check = EditorialCheck(
             {
                 "target": "decision_reason",

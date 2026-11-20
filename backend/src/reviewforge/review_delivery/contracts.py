@@ -15,8 +15,13 @@ EDITORIAL_PUBLIC_TEXT_CONTRACT = "public-text-6"
 FOCUSED_EDITORIAL_PUBLIC_TEXT_CONTRACT = "public-text-7"
 PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACT = "public-text-8"
 DECISION_REASON_PUBLIC_TEXT_CONTRACT = "public-text-9"
+SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT = "public-text-10"
 PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACTS = frozenset(
-    {PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACT, DECISION_REASON_PUBLIC_TEXT_CONTRACT}
+    {
+        PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACT,
+        DECISION_REASON_PUBLIC_TEXT_CONTRACT,
+        SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT,
+    }
 )
 EDITORIAL_PUBLIC_TEXT_CONTRACTS = frozenset(
     {EDITORIAL_PUBLIC_TEXT_CONTRACT, FOCUSED_EDITORIAL_PUBLIC_TEXT_CONTRACT, *PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACTS}
@@ -129,6 +134,10 @@ class Binding:
     @property
     def decision_reason_public_text(self) -> bool:
         return self.verdict_text_contract == DECISION_REASON_PUBLIC_TEXT_CONTRACT
+
+    @property
+    def shared_inference_public_text(self) -> bool:
+        return self.verdict_text_contract == SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT
 
     @property
     def revision_request_fields(self) -> tuple[str, ...]:

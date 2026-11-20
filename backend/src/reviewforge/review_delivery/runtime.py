@@ -61,6 +61,14 @@ from .editorial import (
 from .evidence import IncompleteScopeError, check_text
 from .excerpts import original_ranges
 from .receipts import PAGED_EVIDENCE, ReceiptPageError, is_receipt_source, project_receipt, read_receipt_page
+from .shared_inferences import (
+    CORRECT_INFERENCES,
+    SHARED_INFERENCE_CHECK,
+    SHARED_INFERENCE_PROMPT,
+    VERIFY_SHARED_INFERENCES,
+    bind_editorial_inferences,
+    edit_inferences,
+)
 from .tools import (
     COMMON,
     LEAD,
@@ -85,7 +93,7 @@ def _json(value: Any) -> str:
 def _project_amendment(amendment, public_text):
     """Keep exact distinct texts and decisions in the model task, with references for repetitions."""
     projected = {"changes": amendment["changes"]}
-    for key in ("inherited_premises", "candidate_units"):
+    for key in ("inherited_premises", "candidate_units", "baseline_units"):
         if key in amendment:
             projected[key] = amendment[key]
     text_refs = {public_text: "public_text"}
@@ -180,6 +188,8 @@ class DeliveryRuntime:
             return LEAD
         if role == "research":
             return RESEARCH
+        if self.store.binding.shared_inference_public_text:
+            return VERIFY_SHARED_INFERENCES
         if self.store.binding.decision_reason_public_text:
             return [*VERIFY_INHERITED_PREMISES_PUBLIC_TEXT, CORRECT_DECISION_REASON_TOOL]
         if self.store.binding.inherited_premises:
@@ -486,29 +496,41 @@ class DeliveryRuntime:
                     }
             except EditorialTextWithheldError as exc:
                 objection = exc.result
-                if exc.check.task.get("phase") == DECISION_REASON_CHECK:
-                    if correcting_reason:
+                phase = exc.check.task.get("phase")
+                if phase in {DECISION_REASON_CHECK, SHARED_INFERENCE_CHECK}:
+                    shared = phase == SHARED_INFERENCE_CHECK
+                    if correcting_reason or (
+                        shared and any("inference_id" not in row for row in objection["objections"])
+                    ):
                         return self._paused_verification(
                             task_id,
                             "The corrected decision explanations did not pass independent verification.",
                             exc.check.session_id,
                             objection["objections"],
                         )
-                    field_ids = [field["field_id"] for field in exc.check.task["fields"]]
+                    correction_tool = CORRECT_INFERENCES if shared else CORRECT_DECISION_REASON
+                    editable = (
+                        [node["inference_id"] for node in exc.check.task["inferences"]]
+                        if shared
+                        else [field["field_id"] for field in exc.check.task["fields"]]
+                    )
                     repair = {
                         "type": "reason_repair",
                         "invocation": invocation,
                         "verdict": verdict,
                         "proposal": fields,
-                        "field_ids": field_ids,
+                        "field_ids": editable,
+                        "tool": correction_tool,
                         "editorial_session_id": exc.check.session_id,
                         "objections": objection["objections"],
                     }
                     self._append(session, repair, "reason_repair")
                     return {
-                        "error": "Independently checked public text and evidence remain frozen. "
-                        "Correct the saved decision explanations with correct_decision_reason.",
-                        "editable_field_ids": field_ids,
+                        "error": (
+                            "Public text and evidence remain frozen. "
+                            f"Correct the saved proposal with {correction_tool}."
+                        ),
+                        "editable_inference_ids" if shared else "editable_field_ids": editable,
                         "editorial_session_id": exc.check.session_id,
                         "objections": objection["objections"],
                     }
@@ -521,6 +543,8 @@ class DeliveryRuntime:
                         "source_ids": objection["source_ids"],
                     }
                     fields["editorial_prior_reason"] = True
+                    if self.store.binding.shared_inference_public_text:
+                        fields = bind_editorial_inferences(fields, {"prior_approval_review.reason"})
                 elif (
                     exc.check.task["target"] == "candidate"
                     and not self.store.verification_amendment(task_id)["approved_baseline"]
@@ -538,6 +562,10 @@ class DeliveryRuntime:
                             reason=objection["reason"],
                             missing_fact=objection["missing_fact"],
                             recovery_condition=objection["recovery_condition"],
+                        )
+                    if self.store.binding.shared_inference_public_text:
+                        fields = bind_editorial_inferences(
+                            fields, {"reason", "revision_request.counterexample", "revision_request.narrower_defect"}
                         )
                 else:
                     return {
@@ -558,16 +586,21 @@ class DeliveryRuntime:
         if self.store.binding.exact_public_text:
             prompts["lead"] += PUBLIC_TEXT_LEAD_PROMPT
             prompts["verifier"] += PUBLIC_TEXT_VERIFY_PROMPT
-        if self.store.binding.grounded_public_text:
+        shared = self.store.binding.shared_inference_public_text
+        if self.store.binding.grounded_public_text and not shared:
             prompts["verifier"] += GROUNDED_APPROVAL_PROMPT
-        if self.store.binding.grounded_revision:
+        if self.store.binding.grounded_revision and not shared:
             prompts["verifier"] += GROUNDED_REVISION_PROMPT
         if self.store.binding.amendment_public_text:
             prompts["lead"] += AMENDMENT_LEAD_PROMPT
-            prompts["verifier"] += AMENDMENT_VERIFY_PROMPT
+            if not shared:
+                prompts["verifier"] += AMENDMENT_VERIFY_PROMPT
         if self.store.binding.inherited_premises:
             prompts["lead"] += INHERITED_PREMISES_LEAD_PROMPT
-            prompts["verifier"] += INHERITED_PREMISES_VERIFY_PROMPT
+            if not shared:
+                prompts["verifier"] += INHERITED_PREMISES_VERIFY_PROMPT
+        if shared:
+            prompts["verifier"] += SHARED_INFERENCE_PROMPT
         model = self.models[model_role].bind_tools(self._session_specs(role, editorial_check), tool_choice="auto")
         failed = None
         failures = sum(event["type"] == "exchange_done" for event in self._events(session)) if editorial_check else 0
@@ -914,12 +947,16 @@ class DeliveryRuntime:
             )
             raise ValueError("invalid tool arguments: " + details)
         repair = None
-        if role == "verifier" and self.store.binding.decision_reason_public_text:
+        if role == "verifier" and (
+            self.store.binding.decision_reason_public_text or self.store.binding.shared_inference_public_text
+        ):
             repair = next(
                 (event for event in reversed(self._events(session)) if event["type"] == "reason_repair"), None
             )
-            if repair and invocation != repair["invocation"] and name != CORRECT_DECISION_REASON:
-                raise ValueError("the saved verdict proposal only accepts correct_decision_reason")
+            if repair:
+                correction = repair.get("tool", CORRECT_DECISION_REASON)
+                if invocation != repair["invocation"] and name != correction:
+                    raise ValueError(f"the saved verdict proposal only accepts {correction}")
         if role == "editorial":
             editorial_check.validate(args)
             return args, [], True
@@ -1093,10 +1130,14 @@ class DeliveryRuntime:
                 raise ValueError("research source not delivered to this session")
             self.store.complete_research(task_id, args)
             return args, [], True
-        if role == "verifier" and name == CORRECT_DECISION_REASON:
+        if role == "verifier" and name in {CORRECT_DECISION_REASON, CORRECT_INFERENCES}:
             if repair is None:
                 raise ValueError("there is no saved decision reason correction to make")
-            proposal = apply_reason_edits(repair["proposal"], repair["field_ids"], args["edits"])
+            proposal = (
+                edit_inferences(repair["proposal"], args["edits"])
+                if name == CORRECT_INFERENCES
+                else apply_reason_edits(repair["proposal"], repair["field_ids"], args["edits"])
+            )
             result = await self._record_verdict(
                 task_id,
                 repair["verdict"],
@@ -1142,7 +1183,13 @@ class DeliveryRuntime:
                 approval_basis=args.get("approval_basis"),
                 **{
                     key: args[key]
-                    for key in ("change_reviews", "prior_approval_review", "premise_reviews")
+                    for key in (
+                        "change_reviews",
+                        "prior_approval_review",
+                        "premise_reviews",
+                        "inferences",
+                        "body_inferences",
+                    )
                     if key in args
                 },
             )

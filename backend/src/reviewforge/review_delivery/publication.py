@@ -12,6 +12,7 @@ from reviewforge.core.change_manifest import valid_path, valid_repo, valid_sha
 from reviewforge.tools.github_api import GitHubAPIError
 
 from .contracts import CORRECTION_VERDICTS, render_public_text
+from .shared_inferences import inference_text
 
 
 class FindingPublisher:
@@ -66,7 +67,7 @@ class FindingPublisher:
                 if not review or review["disposition"] != "invalidate":
                     raise ValueError("correction lacks an independent invalidation of the public approval")
                 baseline = self.store.get_verdict(review["verdict_id"])
-                affected, reason = review["affected_text"], review["reason"]
+                affected, reason = review["affected_text"], inference_text(verdict, review["reason"])
                 if (
                     baseline["finding_id"] != finding["id"]
                     or baseline["verdict"] != "accept"

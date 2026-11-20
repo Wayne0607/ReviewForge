@@ -27,6 +27,12 @@ conditions and revision directions as literal text. For an approval or retention
 supplied candidate or baseline unit ID in body_inferences. An empty inference_ids list means
 the exact unit only presents layout or a suggestion with no factual assertion.
 
+The product derives trigger, limiting-case, change, prior-approval and narrower-defect
+citations from the linked inferences. Omit those duplicate source arrays. Omit top-level
+source_ids unless you intentionally include additional independently received observations.
+Supply explicit scope proof in absence_claims and the exact original source_id and excerpt
+when supporting a historical premise.
+
 Ground the reachable trigger, effect and strongest relevant limiting case in independently
 received originals. Separate what code makes possible from facts about what occurs or what
 an outside contract promises. Include exact original wording for a claimed commitment.
@@ -91,6 +97,7 @@ def _verdict_tools() -> list[dict[str, Any]]:
         properties["body_inferences"] = {"type": "array", "items": _BODY_USE}
         function["parameters"]["required"].append("inferences")
         function["description"] += " Use local inference IDs in explanation fields."
+        _derived_citation(function["parameters"], "source_ids", "the submitted proofs")
         for key in ("reason", "counterexample", "narrower_defect"):
             if key in properties:
                 properties[key] = {**properties[key], "description": "A local inference_id from inferences."}
@@ -98,6 +105,8 @@ def _verdict_tools() -> list[dict[str, Any]]:
             basis = properties["approval_basis"]["properties"]
             for key in ("reachable_trigger", "limiting_case", "compatibility"):
                 basis[key] = {**basis[key], "description": "A local inference_id from inferences."}
+            for key, use in (("trigger_source_ids", "reachable_trigger"), ("limiting_source_ids", "limiting_case")):
+                _derived_citation(properties["approval_basis"], key, use)
         for key in ("change_reviews", "premise_reviews", "prior_approval_review", "absence_claims"):
             if key in properties:
                 item = properties[key].get("items", properties[key])
@@ -106,11 +115,23 @@ def _verdict_tools() -> list[dict[str, Any]]:
                     **item["properties"][slot],
                     "description": "A local inference_id from inferences.",
                 }
+                if key in {"change_reviews", "prior_approval_review"}:
+                    _derived_citation(item, "source_ids", "reason")
+        if "narrower_source_ids" in properties:
+            _derived_citation(function["parameters"], "narrower_source_ids", "narrower_defect")
         if "premise_reviews" in properties:
             del properties["premise_reviews"]["items"]["properties"]["unit_reviews"]
         if function["name"] == "submit_verdict":
             function["parameters"]["required"].remove("reason")
     return tools
+
+
+def _derived_citation(schema, key, reference):
+    schema["required"] = [field for field in schema["required"] if field != key]
+    schema["properties"][key] = {
+        **schema["properties"][key],
+        "description": f"Normally omit. The product derives this from {reference}.",
+    }
 
 
 CORRECT_INFERENCES_TOOL = spec(
@@ -176,7 +197,7 @@ INFERENCE_CHECK_TOOLS = [
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
 
 
-def inference_uses(fields: dict[str, Any]) -> list[dict[str, Any]]:
+def inference_uses(fields: dict[str, Any], inferences=()) -> list[dict[str, Any]]:
     uses = [
         {
             "use_id": item["field_id"],
@@ -189,11 +210,60 @@ def inference_uses(fields: dict[str, Any]) -> list[dict[str, Any]]:
         }
         for item in operative_fields(fields)
     ]
+    citations = {node["inference_id"]: node["source_ids"] for node in inferences}
     for use in uses:
         # A premise assessment can combine the exact supplemental quotation and code.
         if use["use_id"].startswith("premise_reviews.") and use["use_id"].endswith(".reason"):
             use["source_ids"] = fields["source_ids"]
+        if use["use_id"] == "approval_basis.compatibility" and use["inference_id"] in citations:
+            use["source_ids"] = citations[use["inference_id"]]
     return uses
+
+
+def inference_evidence_envelope(inferences, source_ids, premise_reviews, absence_claims) -> list[str]:
+    referenced = list(
+        dict.fromkeys(
+            [
+                *(sid for node in inferences or [] for sid in node["source_ids"]),
+                *(sid for claim in absence_claims or [] for sid in claim["source_ids"]),
+                *(item["source_id"] for item in premise_reviews or [] if "source_id" in item),
+            ]
+        )
+    )
+    if source_ids is None:
+        return referenced
+    missing = set(referenced) - set(source_ids)
+    if missing:
+        raise ValueError(f"source_ids omits proof sources {sorted(missing)}; omit source_ids to derive it")
+    return source_ids
+
+
+def materialize_inference_citations(inferences, basis, changes, prior, revision):
+    nodes = {row["inference_id"]: row["source_ids"] for row in inferences}
+
+    def attach(record, key, reference, scope):
+        identity = record.get(reference)
+        if identity not in nodes:
+            raise ValueError(
+                f"{scope}.{reference} refers to unknown inference {identity!r}; available IDs {sorted(nodes)}"
+            )
+        expected = nodes[identity]
+        if key in record and set(record[key]) != set(expected):
+            raise ValueError(
+                f"{scope}.{key} conflicts with inference {identity}. Omit {key} or use its exact source IDs {expected}"
+            )
+        return {**record, key: expected}
+
+    if basis is not None:
+        basis = attach(basis, "trigger_source_ids", "reachable_trigger", "approval_basis")
+        basis = attach(basis, "limiting_source_ids", "limiting_case", "approval_basis")
+    if changes is not None:
+        changes = [attach(row, "source_ids", "reason", f"change {row['change_id']}") for row in changes]
+    if prior is not None:
+        prior = attach(prior, "source_ids", "reason", "prior_approval_review")
+    if revision is not None:
+        revision = attach(revision, "narrower_source_ids", "narrower_defect", "revision_request")
+    return basis, changes, prior, revision
 
 
 def derive_change_reviews(changes, units, body_inferences, inferences, supplied):

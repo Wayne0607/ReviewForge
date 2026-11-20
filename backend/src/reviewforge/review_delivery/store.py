@@ -30,8 +30,10 @@ from .shared_inferences import (
     SHARED_INFERENCE_CHECK,
     SHARED_INFERENCE_PARAGRAPH,
     derive_change_reviews,
+    inference_evidence_envelope,
     inference_text,
     inference_uses,
+    materialize_inference_citations,
     validate_inferences,
 )
 
@@ -1565,7 +1567,7 @@ class DeliveryStore:
         self,
         task_id: str,
         verdict: str,
-        source_ids: list[str],
+        source_ids: list[str] | None,
         approved_payload: dict[str, Any] | None = None,
         missing_fact: str | None = None,
         attempted: Any = None,
@@ -1594,6 +1596,11 @@ class DeliveryStore:
             raise ValueError("inference references require the shared-inference contract")
         if shared and body_inferences is None:
             body_inferences = []
+        if shared:
+            source_ids = inference_evidence_envelope(inferences, source_ids, premise_reviews, absence_claims)
+            approval_basis, change_reviews, prior_approval_review, revision_request = materialize_inference_citations(
+                inferences, approval_basis, change_reviews, prior_approval_review, revision_request
+            )
         if premise_reviews is not None and (not inherited or verdict != "accept"):
             raise ValueError("premise_reviews requires the inherited-premise approval contract")
         if inherited and verdict == "accept" and premise_reviews is None:
@@ -2130,7 +2137,7 @@ class DeliveryStore:
             )
         originals, literal_checks = self._editorial_evidence(sources)
         evidence_ids = {source["id"] for source in originals} | {source["source_id"] for source in literal_checks}
-        uses = inference_uses(fields)
+        uses = inference_uses(fields, inferences)
         validate_inferences(inferences, body_inferences, uses, units, sources, evidence_ids)
         nodes = {item["inference_id"]: item for item in inferences}
         if verdict == "accept":

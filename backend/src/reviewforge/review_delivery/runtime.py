@@ -70,6 +70,7 @@ from .shared_inferences import (
     bind_editorial_inferences,
     edit_inferences,
     edit_literal_instruction,
+    inference_evidence_envelope,
     shared_inference_repair,
 )
 from .tools import (
@@ -470,6 +471,13 @@ class DeliveryRuntime:
         return result
 
     async def _record_verdict(self, task_id, verdict, *, session, invocation, correcting_reason=False, **fields):
+        if self.store.binding.shared_inference_public_text:
+            fields["source_ids"] = inference_evidence_envelope(
+                fields.get("inferences"),
+                fields.get("source_ids"),
+                fields.get("premise_reviews"),
+                fields.get("absence_claims"),
+            )
         while True:
             try:
                 return self.store.record_verdict(task_id, verdict, **fields)
@@ -971,7 +979,7 @@ class DeliveryRuntime:
                     if name == "submit_verdict" and args["verdict"] != "needs_evidence":
                         raise ValueError("a saved proposal can only be withdrawn as revise or needs_evidence")
                     source_ids = repair["proposal"]["source_ids"]
-                    if set(args["source_ids"]) != set(source_ids):
+                    if "source_ids" in args and set(args["source_ids"]) != set(source_ids):
                         raise ValueError(f"keep the frozen source_ids {source_ids} when withdrawing the proposal")
                     args = {**args, "source_ids": source_ids}
         if role == "editorial":
@@ -1187,14 +1195,14 @@ class DeliveryRuntime:
                 approved_text = self.store.verification_public_text(task_id)
             elif name == "request_finding_revision":
                 verdict = "revise"
-                revision_request = {key: args[key] for key in self.store.binding.revision_request_fields}
+                revision_request = {key: args[key] for key in self.store.binding.revision_request_fields if key in args}
             result = await self._record_verdict(
                 task_id,
                 verdict,
                 session=session,
                 invocation=invocation,
                 correcting_reason=repairing,
-                source_ids=args["source_ids"],
+                source_ids=args.get("source_ids"),
                 missing_fact=args.get("missing_fact"),
                 attempted=args.get("attempted"),
                 recovery_condition=args.get("recovery_condition"),

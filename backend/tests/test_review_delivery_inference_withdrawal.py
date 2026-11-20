@@ -7,6 +7,8 @@ from reviewforge.review_delivery.shared_inferences import (
     CORRECT_LITERAL_INSTRUCTION,
     SHARED_INFERENCE_CHECK,
     SHARED_INFERENCE_PARAGRAPH,
+    inference_uses,
+    materialize_inference_citations,
 )
 from reviewforge.review_delivery.store import DeliveryStore
 from tests.test_review_delivery_amendment_runtime import propose_update
@@ -57,6 +59,44 @@ def configure(monkeypatch):
         "reviewforge.review_delivery.integration.conversation_protocols",
         lambda _: {"verifier": {"provider": "opencode-go", "native_history": True}},
     )
+
+
+def omit_derived_citations(proposal):
+    proposal.pop("source_ids", None)
+    proposal.pop("narrower_source_ids", None)
+    if basis := proposal.get("approval_basis"):
+        basis.pop("trigger_source_ids", None)
+        basis.pop("limiting_source_ids", None)
+    for change in proposal.get("change_reviews", []):
+        change.pop("source_ids", None)
+    if prior := proposal.get("prior_approval_review"):
+        prior.pop("source_ids", None)
+    return proposal
+
+
+def test_explicit_citation_scope_cannot_disagree_with_linked_inference():
+    nodes = [inference("code", CORRECTED, "original-code")]
+    basis = {"reachable_trigger": "code", "limiting_case": "code", "compatibility": "code"}
+    with pytest.raises(ValueError, match=r"approval_basis.trigger_source_ids conflicts with inference code"):
+        materialize_inference_citations(nodes, {**basis, "trigger_source_ids": ["other-source"]}, None, None, None)
+    with pytest.raises(ValueError, match=r"change current.source_ids conflicts with inference code"):
+        materialize_inference_citations(
+            nodes,
+            basis,
+            [{"change_id": "current", "reason": "code", "source_ids": ["other-source"]}],
+            None,
+            None,
+        )
+    nodes.append(inference("compatibility", STRING_CASE, "original-base"))
+    derived, _, _, _ = materialize_inference_citations(
+        nodes, {**basis, "compatibility": "compatibility"}, None, None, None
+    )
+    uses = inference_uses({"source_ids": ["original-code", "original-base"], "approval_basis": derived}, nodes)
+    assert {use["use_id"]: use["source_ids"] for use in uses} == {
+        "approval_basis.reachable_trigger": ["original-code"],
+        "approval_basis.limiting_case": ["original-code"],
+        "approval_basis.compatibility": ["original-base"],
+    }
 
 
 @pytest.mark.parametrize(
@@ -146,7 +186,11 @@ async def test_inference_objection_can_settle_safely_using_the_frozen_evidence(t
         if primary_calls == 2:
             if literal:
                 return call("submit_verdict", gap(sid, original_condition), turn)
-            return call("approve_public_text", approval_proposal(task["amendment"], sid, CORRECTED), turn)
+            return call(
+                "approve_public_text",
+                omit_derived_citations(approval_proposal(task["amendment"], sid, CORRECTED)),
+                turn,
+            )
         assert primary_calls == 3
         receipt = last_result(messages)
         if literal:
@@ -156,9 +200,10 @@ async def test_inference_objection_can_settle_safely_using_the_frozen_evidence(t
                 return call(CORRECT_LITERAL_INSTRUCTION, {"use_id": "recovery_condition", "text": text}, turn)
         if action in {"revise", "invalid_mixed", "literal_switch"}:
             assert "request_finding_revision" in receipt["allowed_actions"]
-            return call("request_finding_revision", revision(sid), turn)
+            return call("request_finding_revision", omit_derived_citations(revision(sid)), turn)
         assert "submit_verdict" in receipt["allowed_actions"]
-        return call("submit_verdict", {**gap(sid), "source_ids": []} if action == "other_sources" else gap(sid), turn)
+        alternative = {**gap(sid), "source_ids": []} if action == "other_sources" else omit_derived_citations(gap(sid))
+        return call("submit_verdict", alternative, turn)
 
     lead, independent = NativeModel(reviewer), NativeModel(verifier)
     entry, remote, github = product(tmp_path, monkeypatch, lead, independent)
@@ -196,6 +241,7 @@ async def test_inference_objection_can_settle_safely_using_the_frozen_evidence(t
                     request = ledger.revision_request(verification["finding_id"], 1)
                     assert request["affected_text"] == OVERSTATEMENT
                     assert request["counterexample"] == STRING_CASE
+                    assert request["narrower_source_ids"] == verdict["source_ids"]
                 else:
                     assert verdict["recovery_condition"] == RECOVERY
             else:
@@ -273,7 +319,9 @@ async def test_withdrawal_cannot_skip_independent_treatment_of_published_comment
             return call("read_saved_source", {"source_id": sid}, turn)
         amendment = task["amendment"]
         if rev == 1:
-            return call("approve_public_text", approval_proposal(amendment, sid, CORRECTED), turn)
+            return call(
+                "approve_public_text", omit_derived_citations(approval_proposal(amendment, sid, CORRECTED)), turn
+            )
         terms = {
             "prior_approval_review": {
                 "verdict_id": amendment["approved_baseline"]["verdict_id"],
@@ -288,17 +336,22 @@ async def test_withdrawal_cannot_skip_independent_treatment_of_published_comment
         if step == 2:
             return call(
                 "submit_verdict",
-                {
-                    "verdict": "reject",
-                    "source_ids": [sid],
-                    "inferences": [inference("integer-input", CORRECTED, sid)],
-                    "reason": "integer-input",
-                    **terms,
-                },
+                omit_derived_citations(
+                    {
+                        "verdict": "reject",
+                        "inferences": [inference("integer-input", CORRECTED, sid)],
+                        "reason": "integer-input",
+                        **terms,
+                    }
+                ),
                 turn,
             )
         assert step == 3 and "request_finding_revision" in last_result(messages)["allowed_actions"]
-        return call("request_finding_revision", {**revision(sid), **(terms if retain else {})}, turn)
+        return call(
+            "request_finding_revision",
+            omit_derived_citations({**revision(sid), **(terms if retain else {})}),
+            turn,
+        )
 
     lead, independent = NativeModel(reviewer), NativeModel(verifier)
     entry, remote, github = product(tmp_path, monkeypatch, lead, independent)

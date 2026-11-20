@@ -85,10 +85,14 @@ With `public-text-8`, the checker covers every body paragraph of a disputed amen
 
 With `public-text-9`, the primary verifier's proposed decision in a disputed amendment can receive an additional review before it becomes the durable verdict. This includes its reason, grounds for approval, change reviews, inherited premise reviews and treatment of an earlier approval as applicable. A separate session checks the proposed statements against the originals. If the proof overstates the evidence, the original verifier can correct the identified reasoning once. The candidate text and cited evidence stay frozen, and completed editorial decisions can be reused. The ledger preserves the original proposal, objections, correction and resulting decision. An exhausted review pauses with the finding and session identifiers. A lead with newly received evidence can use the existing finding challenge to resume.
 
+With `public-text-10`, the proposed verdict defines each inference once, with its text and source IDs. The reason for the verdict, its triggers and limits, and the decisions about changes and inherited premises refer to those definitions. Each material passage in the public comment must have a supported basis. A separate session checks both the definition and how each part of the verdict uses it. A correction to a definition therefore reaches every reference. The verifier can also withdraw a proposed approval when an objection undermines its basis. A grounded objection can return the finding for revision even when the same reply endorses other points. Those endorsements grant no approval.
+
+The verdict and its inferences are saved together. When rendering a comment or a recovery request, the consumer resolves its references against that verdict. A missing reference blocks publication. The controller can verify the identities and the exact text and evidence each reviewer received. A reviewer can still accept an incorrect inference about that evidence. The saved controls score that judgment separately from the persisted disposition and writes. [Implementation and control results](finding-delivery-shared-inference-2026-11-20.md)
+
 ### Supplying material for a current finding
 
 Use the run directory, finding ID and revision, and current verdict ID from the local report. For `needs_evidence`,
-the verdict identifies the fact to establish. From `public-text-3` through `public-text-9`, the same command also accepts a current `revise`
+the verdict identifies the fact to establish. From `public-text-3` through `public-text-10`, the same command also accepts a current `revise`
 verdict when the submitter names the disputed premise of the original public text in `--disputed-premise`.
 Capture the versioned external document as UTF-8 and use the SHA-256 of its exact bytes.
 

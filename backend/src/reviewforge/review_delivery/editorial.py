@@ -17,10 +17,15 @@ from .decision_reason import (
     validate_decision_reason,
 )
 from .shared_inferences import (
+    BINDING_GAP,
+    BODY_ALIGNMENT_CHECK_TOOLS,
+    BODY_ALIGNMENT_FIELDS,
+    BODY_ALIGNMENT_PROMPT,
     INFERENCE_CHECK_PROMPT,
     INFERENCE_CHECK_TOOLS,
     SHARED_INFERENCE_CHECK,
     SHARED_INFERENCE_PARAGRAPH,
+    apply_body_alignment,
     project_inference_rejection,
     validate_inference_decision,
 )
@@ -276,6 +281,19 @@ _INFERENCE_PARAGRAPH_TOOL["description"] = (
 )
 _INFERENCE_PARAGRAPH_TOOL["parameters"]["properties"]["unit_reviews"]["items"]["required"] = ["unit_id", "verdict"]
 
+ENVELOPE_PARAGRAPH_PROMPT = """
+
+The complete frozen evidence bundle is available for testing counterexamples and missing facts.
+Only the author's linked inferences may establish a supported row. If a missing connection to
+another declared inference is the problem, return binding_gap with unit_id, exact affected_text,
+additional inference_ids and reason, and omit other fields. An unlinked inference or original
+does not make the unit supported. Use needs_evidence for a fact the whole supplied bundle cannot
+establish. Any revise counterexample must remain plausible against the whole bundle."""
+ENVELOPE_PARAGRAPH_TOOLS = deepcopy(INFERENCE_PARAGRAPH_TOOLS)
+_ENVELOPE_ROW = ENVELOPE_PARAGRAPH_TOOLS[0]["function"]["parameters"]["properties"]["unit_reviews"]["items"]
+_ENVELOPE_ROW["properties"]["verdict"]["enum"].append(BINDING_GAP)
+_ENVELOPE_ROW["properties"]["inference_ids"] = REFS
+
 _PARAGRAPH_BREAK = re.compile(r"(?:\r?\n[ \t]*){2,}\Z")
 
 
@@ -310,6 +328,10 @@ class EditorialCheck:
 
     @property
     def prompt(self) -> str:
+        if "allow_body_alignment" in self.task:
+            return INFERENCE_CHECK_PROMPT + BODY_ALIGNMENT_PROMPT
+        if "other_inferences" in self.task:
+            return INFERENCE_PARAGRAPH_PROMPT + ENVELOPE_PARAGRAPH_PROMPT
         return {
             ASSERTION_SELECTION: ASSERTION_SELECTION_PROMPT,
             ASSERTION_CHECK: ASSERTION_CHECK_PROMPT,
@@ -321,6 +343,10 @@ class EditorialCheck:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
+        if "allow_body_alignment" in self.task:
+            return BODY_ALIGNMENT_CHECK_TOOLS
+        if "other_inferences" in self.task:
+            return ENVELOPE_PARAGRAPH_TOOLS
         return {
             ASSERTION_SELECTION: ASSERTION_SELECTION_TOOLS,
             ASSERTION_CHECK: ASSERTION_CHECK_TOOLS,
@@ -406,7 +432,9 @@ class EditorialCheck:
                 }
             )
 
-    def inference_paragraphs(self, mechanism_source_ids: list[str], *, has_title: bool) -> Iterator[EditorialCheck]:
+    def inference_paragraphs(
+        self, mechanism_source_ids: list[str], *, has_title: bool, complete_envelope: bool = False
+    ) -> Iterator[EditorialCheck]:
         groups = list(_paragraph_units(self.task["units"]))
         title = groups.pop(0) if has_title else None
         paragraphs = [(f"body:{index}", units) for index, units in enumerate(groups, 1)]
@@ -428,8 +456,19 @@ class EditorialCheck:
                     "disputes": self.task["disputes"],
                     "body_inferences": uses,
                     "inferences": inferences,
-                    "originals": [item for item in self.task["originals"] if item["id"] in source_ids],
-                    "literal_checks": [item for item in self.task["literal_checks"] if item["source_id"] in source_ids],
+                    **(
+                        {"other_inferences": [row for row in self.task["inferences"] if row["inference_id"] not in ids]}
+                        if complete_envelope
+                        else {}
+                    ),
+                    "originals": [
+                        item for item in self.task["originals"] if complete_envelope or item["id"] in source_ids
+                    ],
+                    "literal_checks": [
+                        item
+                        for item in self.task["literal_checks"]
+                        if complete_envelope or item["source_id"] in source_ids
+                    ],
                 }
             )
 
@@ -472,6 +511,13 @@ class EditorialCheck:
         for row in reviews:
             position, unit = units[row["unit_id"]]
             verdict = row["verdict"]
+            if verdict == BINDING_GAP and "other_inferences" in self.task:
+                if set(row) != {"verdict", *BODY_ALIGNMENT_FIELDS}:
+                    raise ValueError(f"binding_gap requires exactly {', '.join(BODY_ALIGNMENT_FIELDS)} and verdict")
+                apply_body_alignment(
+                    {**self.task, "inferences": self.task["inferences"] + self.task["other_inferences"]}, [row]
+                )
+                continue
             if self.task.get("phase") == SHARED_INFERENCE_PARAGRAPH and verdict in {"supported", "non_assertive"}:
                 extra = row.keys() - {"unit_id", "verdict"}
                 empty = {"governing_conditions", "premise_ids", "source_ids", "original_excerpts"}

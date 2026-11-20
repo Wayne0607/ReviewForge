@@ -62,11 +62,16 @@ from .evidence import IncompleteScopeError, check_text
 from .excerpts import original_ranges
 from .receipts import PAGED_EVIDENCE, ReceiptPageError, is_receipt_source, project_receipt, read_receipt_page
 from .shared_inferences import (
+    ALIGN_BODY_USES,
+    BINDING_GAP,
+    CONFIRM_BODY_LINKS,
+    CONFIRM_BODY_LINKS_TOOL,
     CORRECT_INFERENCES,
     CORRECT_LITERAL_INSTRUCTION,
     SHARED_INFERENCE_CHECK,
     SHARED_INFERENCE_PROMPT,
     VERIFY_SHARED_INFERENCES,
+    apply_body_alignment,
     bind_editorial_inferences,
     edit_inferences,
     edit_literal_instruction,
@@ -193,7 +198,11 @@ class DeliveryRuntime:
         if role == "research":
             return RESEARCH
         if self.store.binding.shared_inference_public_text:
-            return VERIFY_SHARED_INFERENCES
+            return (
+                [*VERIFY_SHARED_INFERENCES, CONFIRM_BODY_LINKS_TOOL]
+                if self.store.binding.body_alignment_public_text
+                else VERIFY_SHARED_INFERENCES
+            )
         if self.store.binding.decision_reason_public_text:
             return [*VERIFY_INHERITED_PREMISES_PUBLIC_TEXT, CORRECT_DECISION_REASON_TOOL]
         if self.store.binding.inherited_premises:
@@ -451,7 +460,7 @@ class DeliveryRuntime:
             return self.store.verdict_for_task(item["id"])
         return item
 
-    def _paused_verification(self, task_id, reason, editorial_session_id, objections=()):
+    def _paused_verification(self, task_id, reason, editorial_session_id, objections=(), *, recovery=None):
         task = self.store.get_verification(task_id)
         return {
             "status": "partial",
@@ -462,7 +471,8 @@ class DeliveryRuntime:
             "finding_revision": task["finding_revision"],
             "editorial_session_id": editorial_session_id,
             "objections": list(objections),
-            "recovery": "Use challenge_finding with a new relevant original, or submit a substantive new draft.",
+            "recovery": recovery
+            or "Use challenge_finding with a new relevant original, or submit a substantive new draft.",
         }
 
     def _session_result(self, role, task_id, result):
@@ -470,7 +480,15 @@ class DeliveryRuntime:
             self.store.pause_verification(task_id)
         return result
 
-    async def _record_verdict(self, task_id, verdict, *, session, invocation, correcting_reason=False, **fields):
+    def _save_completion(self, session, result, check):
+        completion = {"type": "complete", "result": result}
+        if check and "allow_body_alignment" in check.task and result.get("verdict") == "supported":
+            completion["signed_body_graph_for"] = check.task["verification_id"]
+        self._append(session, completion, "complete")
+
+    async def _record_verdict(
+        self, task_id, verdict, *, session, invocation, correcting_reason=False, confirming_body=False, **fields
+    ):
         if self.store.binding.shared_inference_public_text:
             fields["source_ids"] = inference_evidence_envelope(
                 fields.get("inferences"),
@@ -481,7 +499,9 @@ class DeliveryRuntime:
             )
         while True:
             try:
-                return self.store.record_verdict(task_id, verdict, **fields)
+                return self.store.record_verdict(
+                    task_id, verdict, allow_body_alignment=not (correcting_reason or confirming_body), **fields
+                )
             except EditorialCheckRequiredError as exc:
                 check = exc.check
                 if correcting_reason and self.store.binding.shared_inference_public_text:
@@ -515,6 +535,42 @@ class DeliveryRuntime:
             except EditorialTextWithheldError as exc:
                 objection = exc.result
                 phase = exc.check.task.get("phase")
+                if objection["verdict"] == BINDING_GAP:
+                    return self._paused_verification(
+                        task_id,
+                        "The signed graph lacks a body evidence connection.",
+                        exc.check.session_id,
+                        objection["objections"],
+                        recovery="The frozen proof is incomplete. No new original was requested.",
+                    )
+                if objection["verdict"] == ALIGN_BODY_USES:
+                    if self.store.has_body_graph_signature(task_id):
+                        return self._paused_verification(
+                            task_id,
+                            "An independently signed graph cannot be realigned.",
+                            exc.check.session_id,
+                            objection["edits"],
+                            recovery="The frozen proof is incomplete. No new original was requested.",
+                        )
+                    proposal = {**fields, "body_inferences": apply_body_alignment(exc.check.task, objection["edits"])}
+                    # Preserve any formal change use derived from the initial links. The new check must judge it again.
+                    if verdict == "accept":
+                        proposal["change_reviews"] = exc.check.task["obligations"]["change_reviews"]
+                    alignment = {
+                        "type": "body_alignment",
+                        "invocation": invocation,
+                        "verdict": verdict,
+                        "proposal": proposal,
+                        "editorial_session_id": exc.check.session_id,
+                        "edits": objection["edits"],
+                    }
+                    self._append(session, alignment, "body_alignment")
+                    return {
+                        "error": "The unsigned proof needs the exact body links below. Confirm once to recheck it.",
+                        "allowed_actions": [CONFIRM_BODY_LINKS],
+                        "editorial_session_id": exc.check.session_id,
+                        "edits": objection["edits"],
+                    }
                 if phase in {DECISION_REASON_CHECK, SHARED_INFERENCE_CHECK}:
                     shared = phase == SHARED_INFERENCE_CHECK
                     if correcting_reason:
@@ -633,6 +689,12 @@ class DeliveryRuntime:
                 prompts["verifier"] += INHERITED_PREMISES_VERIFY_PROMPT
         if shared:
             prompts["verifier"] += SHARED_INFERENCE_PROMPT
+        if self.store.binding.body_alignment_public_text:
+            prompts["verifier"] += (
+                "\nIf an unsigned proposal receives suggested body links, confirm the exact links with "
+                "confirm_body_links and its editorial_session_id only when they fit the exact unit. "
+                "There is one opportunity. All other proposal fields stay fixed."
+            )
         model = self.models[model_role].bind_tools(self._session_specs(role, editorial_check), tool_choice="auto")
         failed = None
         failures = sum(event["type"] == "exchange_done" for event in self._events(session)) if editorial_check else 0
@@ -659,6 +721,18 @@ class DeliveryRuntime:
             )
             done = any(e.get("type") == "exchange_done" and last and e["request_id"] == last["id"] for e in events)
             repair = next((event for event in reversed(events) if event["type"] == "reason_repair"), None)
+            alignment = next((event for event in reversed(events) if event["type"] == "body_alignment"), None)
+            if not repair and alignment and done and last["id"] != alignment["invocation"].split(":", 1)[0]:
+                result = self._paused_verification(
+                    task_id,
+                    "The verifier did not complete the one body-link confirmation.",
+                    alignment["editorial_session_id"],
+                    alignment["edits"],
+                    recovery="The frozen proof is incomplete. No new original was requested.",
+                )
+                self._append(session, {"type": "complete", "result": result}, "complete")
+                return self._session_result(role, task_id, result)
+            confirming_links = alignment and last and last["id"] != alignment["invocation"].split(":", 1)[0]
             repair_origin = repair["invocation"].split(":", 1)[0] if repair else None
             correcting = repair and last and last["id"] != repair_origin
             if correcting and done:
@@ -804,7 +878,7 @@ class DeliveryRuntime:
                     if existing:
                         if existing.get("finished"):
                             result = existing["result"]
-                            self._append(session, {"type": "complete", "result": result}, "complete")
+                            self._save_completion(session, result, editorial_check)
                             return self._session_result(role, task_id, result)
                         outcomes.append(existing)
                         continue
@@ -815,6 +889,8 @@ class DeliveryRuntime:
                             raise ValueError("submit exactly one editorial decision")
                         if correcting and len(calls) != 1:
                             raise ValueError("submit exactly one correction to the saved decision reasons")
+                        if confirming_links and not repair and len(calls) != 1:
+                            raise ValueError("submit exactly one body-link confirmation")
                         result, source_ids, finished = await self._tool(
                             role,
                             session,
@@ -850,7 +926,7 @@ class DeliveryRuntime:
                     self._append(session, receipt, f"receipt:{request_id}:{index}")
                     outcomes.append(receipt)
                     if finished:
-                        self._append(session, {"type": "complete", "result": result}, "complete")
+                        self._save_completion(session, result, editorial_check)
                         return self._session_result(role, task_id, result)
                 all_failed = all(not e["ok"] for e in outcomes)
                 calls_signature = _json([{"name": c["name"], "args": c.get("args")} for c in calls])
@@ -998,6 +1074,11 @@ class DeliveryRuntime:
             raise ValueError("invalid tool arguments: " + details)
         repair = None
         repairing = False
+        alignment = None
+        if role == "verifier" and self.store.binding.body_alignment_public_text:
+            alignment = next(
+                (event for event in reversed(self._events(session)) if event["type"] == "body_alignment"), None
+            )
         if role == "verifier" and (
             self.store.binding.decision_reason_public_text or self.store.binding.shared_inference_public_text
         ):
@@ -1214,7 +1295,27 @@ class DeliveryRuntime:
             if self.publisher:
                 await self.publisher()
             return result, [], True
+        if role == "verifier" and name == CONFIRM_BODY_LINKS:
+            if repair or not alignment or args["editorial_session_id"] != alignment["editorial_session_id"]:
+                raise ValueError("confirm the current unsigned body alignment using its exact editorial_session_id")
+            result = await self._record_verdict(
+                task_id,
+                alignment["verdict"],
+                session=session,
+                invocation=invocation,
+                confirming_body=True,
+                **alignment["proposal"],
+            )
+            if result.get("status") == "partial":
+                return result, [], True
+            if result.get("error"):
+                return result, [], False
+            if self.publisher:
+                await self.publisher()
+            return result, [], True
         if role == "verifier" and name in VERDICT_ACTIONS:
+            if alignment and not repairing and invocation != alignment["invocation"]:
+                raise ValueError(f"confirm the saved unsigned body links with {CONFIRM_BODY_LINKS}")
             for side in {claim["scope"]["side"] for claim in args["absence_claims"]}:
                 workspace = self.gateway.workspace if side == "head" else self.gateway.base_workspace
                 if workspace is None:

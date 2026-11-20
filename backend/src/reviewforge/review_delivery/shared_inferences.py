@@ -15,6 +15,9 @@ SHARED_INFERENCE_CHECK = "shared_inference_check"
 SHARED_INFERENCE_PARAGRAPH = "shared_inference_paragraph"
 CORRECT_INFERENCES = "correct_inferences"
 CORRECT_LITERAL_INSTRUCTION = "correct_literal_instruction"
+CONFIRM_BODY_LINKS = "confirm_body_links"
+ALIGN_BODY_USES = "align_body_uses"
+BINDING_GAP = "binding_gap"
 LITERAL_USE_IDS = frozenset({"missing_fact", "recovery_condition", "revision_request.revision_direction"})
 
 SHARED_INFERENCE_PROMPT = """
@@ -76,6 +79,15 @@ offending inference exactly and give the evidence problem and recovery condition
 use ID when the inference itself is accurate but fails that use. For a change review, that ID
 identifies its exact proposed after text. You can omit affected_text or quote within that text.
 Omit positive certifications when returning revise."""
+
+BODY_ALIGNMENT_PROMPT = """
+
+When exact units and body_inferences are provided, also check how each material unit links to
+its proof. If a unit needs another already declared inference in this same evidence bundle,
+return align_body_uses while allow_body_alignment is true. Give its unit_id, exact affected_text,
+additional inference_ids and a reason. This is a request for the author to confirm connections
+before any signature. Use revise for a real objection to an inference or formal use. Do not
+sign a response that requests alignment. An unlinked original does not support a unit by itself."""
 
 _INFERENCE = {
     "type": "object",
@@ -161,6 +173,12 @@ CORRECT_LITERAL_INSTRUCTION_TOOL = spec(
     ["use_id", "text"],
 )
 VERIFY_SHARED_INFERENCES = [*_verdict_tools(), CORRECT_INFERENCES_TOOL, CORRECT_LITERAL_INSTRUCTION_TOOL]
+CONFIRM_BODY_LINKS_TOOL = spec(
+    CONFIRM_BODY_LINKS,
+    "Confirm the exact suggested additional links for the pending unsigned proposal. No other fields change.",
+    {"editorial_session_id": STR},
+    ["editorial_session_id"],
+)
 _INFERENCE_OBJECTION = {
     "type": "object",
     "properties": {
@@ -196,6 +214,20 @@ INFERENCE_CHECK_TOOLS = [
         ["verdict"],
     ),
 ]
+BODY_ALIGNMENT_FIELDS = {**_BODY_USE["properties"], "affected_text": STR, "reason": STR}
+BODY_ALIGNMENT_CHECK_TOOLS = deepcopy(INFERENCE_CHECK_TOOLS)
+_ALIGNMENT_PROPERTIES = BODY_ALIGNMENT_CHECK_TOOLS[0]["function"]["parameters"]["properties"]
+_ALIGNMENT_PROPERTIES["verdict"]["enum"].append(ALIGN_BODY_USES)
+_ALIGNMENT_PROPERTIES["edits"] = {
+    "type": "array",
+    "minItems": 1,
+    "items": {
+        "type": "object",
+        "properties": BODY_ALIGNMENT_FIELDS,
+        "required": list(BODY_ALIGNMENT_FIELDS),
+        "additionalProperties": False,
+    },
+}
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
 _CHANGE_USE = re.compile(r"change_reviews\.(0|[1-9][0-9]*)\.reason\Z")
 
@@ -342,6 +374,13 @@ def validate_inferences(inferences, body, uses, units, sources, evidence_ids) ->
 
 
 def validate_inference_decision(task: dict, result: dict, evidence_ids: list[str]) -> None:
+    if result["verdict"] == ALIGN_BODY_USES:
+        if not task.get("allow_body_alignment") or set(result) != {"verdict", "edits"} or not result["edits"]:
+            raise ValueError("alignment is available once before signature; submit only verdict and edits")
+        apply_body_alignment(task, result["edits"])
+        return
+    if "edits" in result:
+        raise ValueError("only align_body_uses can include edits")
     by_id = {row["inference_id"]: row for row in task["inferences"]}
     uses = {row["use_id"]: row for row in task["uses"]}
     if result["verdict"] == "supported":
@@ -369,6 +408,26 @@ def validate_inference_decision(task: dict, result: dict, evidence_ids: list[str
             checked = _checked_objection(task, row, by_id, uses, evidence_ids)
             if row.get("anchor") is not None and row["anchor"] != checked.get("anchor"):
                 raise ValueError("objection anchor differs from the frozen change use")
+
+
+def apply_body_alignment(task: dict, edits: list[dict]) -> list[dict]:
+    units = {row["unit_id"]: row["text"] for row in task["units"]}
+    nodes = {row["inference_id"] for row in task["inferences"]}
+    links = deepcopy(task["body_inferences"])
+    by_id = {row["unit_id"]: row["inference_ids"] for row in links}
+    if len({row["unit_id"] for row in edits}) != len(edits):
+        raise ValueError("supply at most one alignment for each exact unit")
+    for row in edits:
+        unit_id = row["unit_id"]
+        affected = row["affected_text"]
+        if unit_id not in by_id or not affected.strip() or affected not in units[unit_id] or not row["reason"].strip():
+            raise ValueError(f"alignment requires exact affected wording and a reason; available units {sorted(units)}")
+        extra = row["inference_ids"]
+        available = nodes - set(by_id[unit_id])
+        if not extra or len(set(extra)) != len(extra) or not set(extra).issubset(available):
+            raise ValueError(f"{unit_id} requires additional inference IDs from this proposal: {sorted(available)}")
+        by_id[unit_id].extend(extra)
+    return links
 
 
 def _change_use_target(task, use_id, inference_id):

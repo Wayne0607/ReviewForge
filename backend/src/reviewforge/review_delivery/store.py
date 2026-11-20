@@ -27,6 +27,7 @@ from .decision_reason import DECISION_REASON_CHECK, operative_fields
 from .editorial import EditorialCheck, EditorialCheckRequiredError, EditorialTextWithheldError
 from .evidence import manifest_digest, validate_absence
 from .shared_inferences import (
+    BINDING_GAP,
     SHARED_INFERENCE_CHECK,
     SHARED_INFERENCE_PARAGRAPH,
     derive_change_reviews,
@@ -646,6 +647,17 @@ class DeliveryStore:
             self._decode(row)
             for row in self.db.execute("SELECT * FROM turns WHERE session_id=? ORDER BY seq", (session_id,))
         ]
+
+    def has_body_graph_signature(self, verification_id: str) -> bool:
+        return (
+            self.db.execute(
+                "SELECT 1 FROM turns JOIN sessions ON sessions.id = turns.session_id "
+                "WHERE sessions.role = 'editorial' "
+                "AND json_extract(turns.payload, '$.signed_body_graph_for') = ? LIMIT 1",
+                (verification_id,),
+            ).fetchone()
+            is not None
+        )
 
     def _validate_provenance(self, kind: str, snapshot_side: str, metadata: dict[str, Any], source_id: str) -> None:
         if kind == "machine_check":
@@ -1585,6 +1597,7 @@ class DeliveryStore:
         editorial_prior_reason: bool = False,
         inferences: list[dict[str, Any]] | None = None,
         body_inferences: list[dict[str, Any]] | None = None,
+        allow_body_alignment: bool = True,
     ) -> dict[str, Any]:
         exact = self.binding.exact_public_text
         amendment = self.binding.amendment_public_text
@@ -1840,6 +1853,7 @@ class DeliveryStore:
                     },
                     has_title=bool(finding["claim"].get("title")),
                     editorial_disposition=editorial_disposition,
+                    allow_body_alignment=allow_body_alignment,
                 )
             if (
                 self.binding.decision_reason_public_text
@@ -2052,8 +2066,9 @@ class DeliveryStore:
 
     def _require_paragraph_editorial_checks(self, paragraphs: Iterator[EditorialCheck]) -> None:
         objections = []
+        gaps = []
         for check in paragraphs:
-            if objections and check.task["paragraph_id"] == "title":
+            if (objections or gaps) and check.task["paragraph_id"] == "title":
                 break
             result = self._editorial_result(check)
             rows = {row["unit_id"]: row for row in result["unit_reviews"]}
@@ -2061,12 +2076,17 @@ class DeliveryStore:
                 row = rows[unit["unit_id"]]
                 if row["verdict"] in {"revise", "needs_evidence"}:
                     objections.append((check, row))
+                if row["verdict"] == BINDING_GAP:
+                    gaps.append((check, row))
         if objections:
             check, row = max(
                 objections,
                 key=lambda objection: (bool(objection[1]["premise_ids"]), objection[1]["verdict"] == "revise"),
             )
             raise EditorialTextWithheldError(check, check.objection(row))
+        if gaps:
+            check, row = gaps[0]
+            raise EditorialTextWithheldError(check, {"verdict": row["verdict"], "objections": [row for _, row in gaps]})
 
     def _editorial_result(self, check: EditorialCheck) -> dict[str, Any]:
         row = self.db.execute(
@@ -2114,6 +2134,7 @@ class DeliveryStore:
         *,
         has_title,
         editorial_disposition,
+        allow_body_alignment,
     ) -> None:
         baseline = amendment["approved_baseline"]
         prior = fields.get("prior_approval_review") or {}
@@ -2193,6 +2214,11 @@ class DeliveryStore:
                 },
                 "originals": originals,
                 "literal_checks": literal_checks,
+                **(
+                    {"units": units, "body_inferences": body_inferences, "allow_body_alignment": allow_body_alignment}
+                    if target and self.binding.body_alignment_public_text
+                    else {}
+                ),
             }
         )
         result = self._editorial_result(check)
@@ -2214,7 +2240,11 @@ class DeliveryStore:
             mechanism_ids = (
                 fields["approval_basis"]["trigger_source_ids"] if target == "candidate" else prior["source_ids"]
             )
-            self._require_paragraph_editorial_checks(paragraph.inference_paragraphs(mechanism_ids, has_title=has_title))
+            self._require_paragraph_editorial_checks(
+                paragraph.inference_paragraphs(
+                    mechanism_ids, has_title=has_title, complete_envelope=self.binding.body_alignment_public_text
+                )
+            )
 
     def _require_decision_reason_check(self, task, verdict, text, baseline, sources, fields) -> None:
         assessed = operative_fields(fields)

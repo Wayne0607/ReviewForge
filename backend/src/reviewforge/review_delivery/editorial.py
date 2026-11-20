@@ -23,6 +23,7 @@ from .shared_inferences import (
     BODY_ALIGNMENT_PROMPT,
     INFERENCE_CHECK_PROMPT,
     INFERENCE_CHECK_TOOLS,
+    RECOVERY_REVIEW_PROMPT,
     SHARED_INFERENCE_CHECK,
     SHARED_INFERENCE_PARAGRAPH,
     apply_body_alignment,
@@ -329,7 +330,8 @@ class EditorialCheck:
     @property
     def prompt(self) -> str:
         if "allow_body_alignment" in self.task:
-            return INFERENCE_CHECK_PROMPT + BODY_ALIGNMENT_PROMPT
+            recovery = RECOVERY_REVIEW_PROMPT if "recovery_review" in self.task.get("obligations", {}) else ""
+            return INFERENCE_CHECK_PROMPT + BODY_ALIGNMENT_PROMPT + recovery
         if "other_inferences" in self.task:
             return INFERENCE_PARAGRAPH_PROMPT + ENVELOPE_PARAGRAPH_PROMPT
         return {

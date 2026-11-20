@@ -17,12 +17,14 @@ PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACT = "public-text-8"
 DECISION_REASON_PUBLIC_TEXT_CONTRACT = "public-text-9"
 SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT = "public-text-10"
 BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT = "public-text-11"
+RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT = "public-text-12"
 PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACTS = frozenset(
     {
         PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACT,
         DECISION_REASON_PUBLIC_TEXT_CONTRACT,
         SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT,
         BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT,
+        RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT,
     }
 )
 EDITORIAL_PUBLIC_TEXT_CONTRACTS = frozenset(
@@ -142,11 +144,16 @@ class Binding:
         return self.verdict_text_contract in {
             SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT,
             BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT,
+            RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT,
         }
 
     @property
     def body_alignment_public_text(self) -> bool:
-        return self.verdict_text_contract == BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT
+        return self.verdict_text_contract in {BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT, RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT}
+
+    @property
+    def recovery_proof_public_text(self) -> bool:
+        return self.verdict_text_contract == RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT
 
     @property
     def revision_request_fields(self) -> tuple[str, ...]:

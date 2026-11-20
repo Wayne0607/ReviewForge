@@ -18,6 +18,7 @@ CORRECT_LITERAL_INSTRUCTION = "correct_literal_instruction"
 CONFIRM_BODY_LINKS = "confirm_body_links"
 ALIGN_BODY_USES = "align_body_uses"
 BINDING_GAP = "binding_gap"
+RECOVERY_REVIEW_USE = "recovery_review.inference_id"
 LITERAL_USE_IDS = frozenset({"missing_fact", "recovery_condition", "revision_request.revision_direction"})
 
 SHARED_INFERENCE_PROMPT = """
@@ -88,6 +89,14 @@ return align_body_uses while allow_body_alignment is true. Give its unit_id, exa
 additional inference_ids and a reason. This is a request for the author to confirm connections
 before any signature. Use revise for a real objection to an inference or formal use. Do not
 sign a response that requests alignment. An unlinked original does not support a unit by itself."""
+
+RECOVERY_REVIEW_PROMPT = """
+
+For recovery_review.inference_id, decide whether the exact supplied excerpt and original,
+with their provenance, directly establish the active missing fact or disputed premise for
+the frozen finding revision. Check authority and applicability, including the prior revision
+objection when present. A title or name alone does not establish the fact. Review this use
+separately from code reachability and every inherited premise, including a reused proof."""
 
 _INFERENCE = {
     "type": "object",
@@ -173,6 +182,24 @@ CORRECT_LITERAL_INSTRUCTION_TOOL = spec(
     ["use_id", "text"],
 )
 VERIFY_SHARED_INFERENCES = [*_verdict_tools(), CORRECT_INFERENCES_TOOL, CORRECT_LITERAL_INSTRUCTION_TOOL]
+VERIFY_SHARED_INFERENCE_RECOVERY = deepcopy(VERIFY_SHARED_INFERENCES)
+_RECOVERY_APPROVAL = next(
+    tool["function"] for tool in VERIFY_SHARED_INFERENCE_RECOVERY if tool["function"]["name"] == "approve_public_text"
+)
+_RECOVERY_APPROVAL["parameters"]["properties"]["recovery_review"] = {
+    "description": "Required only for an active recovery. Identify the proof and quote the supplied recovery original, "
+    "or explicitly reuse a supported premise review citing that same original. The active gap ID is inferred.",
+    "type": "object",
+    "properties": {"gap_verdict_id": STR, "inference_id": STR, "source_excerpt": STR, "reuse_premise_id": STR},
+    "oneOf": [
+        {"required": ["inference_id", "source_excerpt"], "not": {"required": ["reuse_premise_id"]}},
+        {
+            "required": ["reuse_premise_id"],
+            "not": {"anyOf": [{"required": ["inference_id"]}, {"required": ["source_excerpt"]}]},
+        },
+    ],
+    "additionalProperties": False,
+}
 CONFIRM_BODY_LINKS_TOOL = spec(
     CONFIRM_BODY_LINKS,
     "Confirm the exact suggested additional links for the pending unsigned proposal. No other fields change.",
@@ -246,6 +273,10 @@ def inference_uses(fields: dict[str, Any], inferences=()) -> list[dict[str, Any]
         for item in operative_fields(fields)
     ]
     citations = {node["inference_id"]: node["source_ids"] for node in inferences}
+    recovery = fields.get("recovery_review")
+    if recovery:
+        identity = recovery["inference_id"]
+        uses.append({"use_id": RECOVERY_REVIEW_USE, "inference_id": identity, "source_ids": citations[identity]})
     for use in uses:
         # A premise assessment can combine the exact supplemental quotation and code.
         if use["use_id"].startswith("premise_reviews.") and use["use_id"].endswith(".reason"):

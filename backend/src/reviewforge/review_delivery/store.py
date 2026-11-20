@@ -497,6 +497,11 @@ class DeliveryStore:
                         CHECK((imported_contract IS NULL AND inferences IS NOT NULL AND body_inferences IS NOT NULL)
                             OR (imported_contract IS NOT NULL AND inferences IS NULL AND body_inferences IS NULL)));
                     """)
+                if binding.recovery_proof_public_text:
+                    self.db.execute(
+                        "CREATE TABLE IF NOT EXISTS verdict_recovery_reviews ("
+                        "verdict_id TEXT PRIMARY KEY REFERENCES verdicts(id), review TEXT NOT NULL)"
+                    )
             with self._tx():
                 value = _json(binding.as_dict())
                 row = self.db.execute("SELECT value FROM binding WHERE id=1").fetchone()
@@ -577,6 +582,8 @@ class DeliveryStore:
             raise ValueError("existing delivery inherited-premise schema is incomplete")
         if binding.shared_inference_public_text and "verdict_inferences" not in tables:
             raise ValueError("existing delivery shared-inference schema is incomplete")
+        if binding.recovery_proof_public_text and "verdict_recovery_reviews" not in tables:
+            raise ValueError("existing delivery recovery-review schema is incomplete")
         return cls(database_path, binding, _must_exist=True)
 
     def close(self) -> None:
@@ -1462,6 +1469,58 @@ class DeliveryStore:
             ],
         }
 
+    def _resolve_recovery_review(self, recovery, review, premise_reviews, inferences, evidence_ids):
+        gap = recovery["gap_verdict_id"]
+        source_id = recovery["source_id"]
+        if not isinstance(review, dict):
+            raise ValueError(
+                f"approve active gap {gap} with recovery_review giving inference_id and an exact excerpt "
+                f"from {source_id}, "
+                "or reuse_premise_id for a supported premise using the same original"
+            )
+        if review.get("gap_verdict_id", gap) != gap:
+            raise ValueError(f"recovery_review.gap_verdict_id must match the active gap {gap}")
+        fields = set(review) - {"gap_verdict_id"}
+        if fields == {"reuse_premise_id"}:
+            matches = [
+                row
+                for row in premise_reviews or []
+                if row.get("premise_id") == review["reuse_premise_id"]
+                and row.get("disposition") == "supported"
+                and row.get("source_id") == source_id
+            ]
+            if len(matches) != 1:
+                raise ValueError(f"recovery_review.reuse_premise_id requires one supported review quoting {source_id}")
+            identity, excerpt = matches[0].get("reason"), matches[0].get("source_excerpt")
+        elif fields == {"inference_id", "source_excerpt"}:
+            identity, excerpt = review["inference_id"], review["source_excerpt"]
+        else:
+            raise ValueError("recovery_review requires inference_id and source_excerpt, or only reuse_premise_id")
+        nodes = {item["inference_id"]: item for item in inferences}
+        if not isinstance(identity, str) or identity not in nodes or source_id not in nodes[identity]["source_ids"]:
+            available = sorted(identity for identity, item in nodes.items() if source_id in item["source_ids"])
+            raise ValueError(
+                f"recovery_review requires a local inference citing {source_id}; available IDs {available}"
+            )
+        source = self.get_source(source_id)
+        if (
+            source_id not in evidence_ids
+            or not _is_original_material(source)
+            or not isinstance(excerpt, str)
+            or not excerpt.strip()
+            or excerpt.encode() not in source["content"]
+        ):
+            raise ValueError(f"recovery_review.source_excerpt must quote the exact supplied original {source_id}")
+        if "disputed_premise" not in recovery and not self._novel_proof(gap, source, excerpt.encode()):
+            raise ValueError(f"recovery_review for {gap} requires materially new original proof")
+        return {
+            **review,
+            "gap_verdict_id": gap,
+            "source_id": source_id,
+            "inference_id": identity,
+            "source_excerpt": excerpt,
+        }
+
     def verification_public_text(self, task_id: str) -> str:
         row = self.db.execute("SELECT text FROM verification_public_text WHERE task_id=?", (task_id,)).fetchone()
         if row is None:
@@ -1523,6 +1582,27 @@ class DeliveryStore:
                 verdict["imported_contract"] = historical
             else:
                 raise ValueError("invalid imported historical verdict contract")
+        if (
+            self.binding.recovery_proof_public_text
+            and verdict["verdict"] == "accept"
+            and "imported_contract" not in verdict
+        ):
+            recovery = self._recovery_record(verification_id=verdict["task_id"])
+            if recovery:
+                row = self.db.execute(
+                    "SELECT review FROM verdict_recovery_reviews WHERE verdict_id=?", (verdict_id,)
+                ).fetchone()
+                if row is None:
+                    raise ValueError("recovery approval has no frozen active-gap review")
+                review = json.loads(row[0])
+                if any(review.get(key) != recovery[key] for key in ("gap_verdict_id", "source_id")):
+                    raise ValueError("recovery approval review disagrees with the frozen task")
+                if not any(
+                    node["inference_id"] == review.get("inference_id") and recovery["source_id"] in node["source_ids"]
+                    for node in verdict["inferences"]
+                ):
+                    raise ValueError("recovery approval review has no matching inference citing the supplement")
+                verdict["recovery_review"] = review
         return verdict
 
     def list_verdicts(self) -> list[dict[str, Any]]:
@@ -1598,6 +1678,7 @@ class DeliveryStore:
         inferences: list[dict[str, Any]] | None = None,
         body_inferences: list[dict[str, Any]] | None = None,
         allow_body_alignment: bool = True,
+        recovery_review: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         exact = self.binding.exact_public_text
         amendment = self.binding.amendment_public_text
@@ -1685,17 +1766,31 @@ class DeliveryStore:
                 raise ValueError("source not delivered to verifier")
             recovery = self._recovery_record(verification_id=task_id)
             revise_recovery = recovery is not None and "disputed_premise" in recovery
+            if recovery_review is not None and not (
+                self.binding.recovery_proof_public_text and recovery and verdict == "accept"
+            ):
+                raise ValueError("recovery_review is only accepted on an approval for the active recovery task")
             if recovery:
                 supplement = recovery["source_id"]
                 if supplement not in delivered:
                     raise ValueError("read the supplemental original before deciding the recovery")
-                trigger_ids = approval_basis.get("trigger_source_ids") if isinstance(approval_basis, dict) else None
-                missing_support = self.binding.grounded_public_text and (
-                    not isinstance(trigger_ids, list) or supplement not in trigger_ids
-                )
-                if verdict == "accept" and (supplement not in ids or missing_support):
-                    premise = "disputed premise" if revise_recovery else "missing premise"
-                    raise ValueError(f"cite the supplemental original supporting the {premise} in recovery approval")
+                if verdict == "accept":
+                    if self.binding.recovery_proof_public_text:
+                        recovery_review = self._resolve_recovery_review(
+                            recovery, recovery_review, premise_reviews, inferences, ids
+                        )
+                    else:
+                        trigger_ids = (
+                            approval_basis.get("trigger_source_ids") if isinstance(approval_basis, dict) else None
+                        )
+                        missing_support = self.binding.grounded_public_text and (
+                            not isinstance(trigger_ids, list) or supplement not in trigger_ids
+                        )
+                        if supplement not in ids or missing_support:
+                            premise = "disputed premise" if revise_recovery else "missing premise"
+                            raise ValueError(
+                                f"cite the supplemental original supporting the {premise} in recovery approval"
+                            )
             if exact:
                 text = self.verification_public_text(task_id)
                 if text != render_public_text(finding["claim"]):
@@ -1850,6 +1945,7 @@ class DeliveryStore:
                         "prior_approval_review": prior_approval_review,
                         "absence_claims": premises,
                         "revision_request": revision_request,
+                        "recovery_review": recovery_review,
                     },
                     has_title=bool(finding["claim"].get("title")),
                     editorial_disposition=editorial_disposition,
@@ -1919,6 +2015,8 @@ class DeliveryStore:
                         raise ValueError("verification already decided with a different amendment review")
                     if inherited and prior.get("premise_reviews") != premise_reviews:
                         raise ValueError("verification already decided with different inherited-premise reviews")
+                    if prior.get("recovery_review") != recovery_review:
+                        raise ValueError("verification already decided with a different active-gap review")
                     return prior
                 return self._decode(previous)
             verdict_id = _id("D")
@@ -1931,6 +2029,10 @@ class DeliveryStore:
                 self.db.execute(
                     "INSERT INTO verdict_inferences (verdict_id,inferences,body_inferences) VALUES (?,?,?)",
                     (verdict_id, _json(inferences), _json(body_inferences)),
+                )
+            if recovery_review is not None:
+                self.db.execute(
+                    "INSERT INTO verdict_recovery_reviews VALUES (?,?)", (verdict_id, _json(recovery_review))
                 )
             if exact and verdict in {"accept", "revise"}:
                 revision_json = _json(revision_request) if revision_request is not None else None
@@ -2197,6 +2299,17 @@ class DeliveryStore:
             {key: item[key] for key in ("premise_id", "missing_fact", "recovery_condition")}
             for item in amendment["inherited_premises"]
         ]
+        recovery_review = fields.get("recovery_review")
+        if recovery_review:
+            recovery = self.verification_recovery(task["id"])
+            recovery_review = {
+                **recovery_review,
+                **{
+                    key: recovery[key]
+                    for key in ("missing_fact", "recovery_condition", "disputed_premise", "revision_request")
+                    if key in recovery
+                },
+            }
         check = EditorialCheck(
             {
                 **identity,
@@ -2210,6 +2323,7 @@ class DeliveryStore:
                 "obligations": {
                     "changes": amendment["changes"],
                     "inherited_premises": disputes,
+                    **({"recovery_review": recovery_review} if recovery_review else {}),
                     **{
                         key: fields[key]
                         for key in (

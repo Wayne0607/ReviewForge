@@ -538,7 +538,7 @@ class DeliveryRuntime:
                 if objection["verdict"] == BINDING_GAP:
                     return self._paused_verification(
                         task_id,
-                        "The signed graph lacks a body evidence connection.",
+                        objection.get("reason", "The signed graph lacks a body evidence connection."),
                         exc.check.session_id,
                         objection["objections"],
                         recovery="The frozen proof is incomplete. No new original was requested.",

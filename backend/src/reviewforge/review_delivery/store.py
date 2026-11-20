@@ -2071,6 +2071,16 @@ class DeliveryStore:
             if (objections or gaps) and check.task["paragraph_id"] == "title":
                 break
             result = self._editorial_result(check)
+            conflicts = check.non_assertive_binding_conflicts(result)
+            if conflicts:
+                raise EditorialTextWithheldError(
+                    check,
+                    {
+                        "verdict": BINDING_GAP,
+                        "reason": "The signed graph links evidence to a unit classified as non-assertive.",
+                        "objections": conflicts,
+                    },
+                )
             rows = {row["unit_id"]: row for row in result["unit_reviews"]}
             for unit in check.task["units"]:
                 row = rows[unit["unit_id"]]

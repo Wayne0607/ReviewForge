@@ -18,14 +18,26 @@ from tests.test_review_delivery_proof_references import inference, support_infer
 from tests.test_review_delivery_public_text import last_result, public_text
 
 
-@pytest.mark.parametrize("route", ["confirm", "wrong-confirmation", "signed-gap", "ready"])
+@pytest.mark.parametrize(
+    "route",
+    [
+        "confirm",
+        "wrong-confirmation",
+        "signed-gap",
+        "ready",
+        "non-assertive-linked",
+        "non-assertive-unlinked",
+        "unsupported-original",
+    ],
+)
 async def test_public_body_alignment_through_normal_entry(tmp_path, monkeypatch, route):
     monkeypatch.setenv(PUBLIC_TEXT_ENV, BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT)
     monkeypatch.setattr(
         "reviewforge.review_delivery.integration.conversation_protocols",
         lambda _: {"verifier": {"provider": "opencode-go", "native_history": True}},
     )
-    claim = {"title": "Exported result", "body": "The exported result changes from one to zero."}
+    title = "Check the exported result" if route.startswith("non-assertive") else "Exported result"
+    claim = {"title": title, "body": "The exported result changes from one to zero."}
     graph_packets, paragraphs = [], []
     author_turns = 0
 
@@ -91,6 +103,34 @@ async def test_public_body_alignment_through_normal_entry(tmp_path, monkeypatch,
                     {"unit_reviews": [{"verdict": BINDING_GAP, **reviewer_edit(task["units"][0])}]},
                     turn,
                 )
+            if task["paragraph_id"] == "title" and route.startswith("non-assertive"):
+                return call(
+                    "submit_inference_paragraph",
+                    {"unit_reviews": [{"verdict": "non_assertive", "unit_id": binding["unit_id"]}]},
+                    turn,
+                )
+            if route == "unsupported-original":
+                if len(paragraphs) > 1:
+                    assert "must cite supplied originals" in last_result(messages)["error"]
+                return call(
+                    "submit_inference_paragraph",
+                    {
+                        "unit_reviews": [
+                            {
+                                "verdict": "needs_evidence",
+                                "unit_id": binding["unit_id"],
+                                "reason": "The external contract needs support.",
+                                "affected_text": "changes from one",
+                                "governing_conditions": [],
+                                "premise_ids": [],
+                                "source_ids": ["outside-frozen-batch"],
+                                "missing_fact": "Whether callers rely on the old assignment.",
+                                "recovery_condition": "Supply the public compatibility policy.",
+                            }
+                        ]
+                    },
+                    turn,
+                )
             assert binding["inference_ids"] == (["head", "base"] if task["paragraph_id"] == "body:1" else ["head"])
             return call("submit_inference_paragraph", support_paragraph(task), turn)
         author_turns += 1
@@ -101,6 +141,15 @@ async def test_public_body_alignment_through_normal_entry(tmp_path, monkeypatch,
             return call("read_source", {"path": "logic.py", "side": "base"}, turn)
         if author_turns == 3:
             base = source_id(messages)
+            links = []
+            for unit in task["amendment"]["candidate_units"]:
+                is_body = "changes from one" in unit["text"]
+                refs = ["head"]
+                if is_body and route in {"ready", "non-assertive-linked", "non-assertive-unlinked"}:
+                    refs.append("base")
+                if not is_body and route == "non-assertive-unlinked":
+                    refs = []
+                links.append({"unit_id": unit["unit_id"], "inference_ids": refs})
             return call(
                 "approve_public_text",
                 {
@@ -111,15 +160,7 @@ async def test_public_body_alignment_through_normal_entry(tmp_path, monkeypatch,
                         inference("head", "The head assigns zero.", head),
                         inference("base", "The base assigns one.", base),
                     ],
-                    "body_inferences": [
-                        {
-                            "unit_id": unit["unit_id"],
-                            "inference_ids": ["head", "base"]
-                            if route == "ready" and "changes from one" in unit["text"]
-                            else ["head"],
-                        }
-                        for unit in task["amendment"]["candidate_units"]
-                    ],
+                    "body_inferences": links,
                 },
                 turn,
             )
@@ -135,7 +176,7 @@ async def test_public_body_alignment_through_normal_entry(tmp_path, monkeypatch,
     entry, remote, github = product(tmp_path, monkeypatch, lead, independent)
     try:
         result = await entry.run(state())
-        approved = route in {"confirm", "ready"}
+        approved = route in {"confirm", "ready", "non-assertive-unlinked"}
         assert remote["posts"] == int(approved), result["runtime"]
         assert remote["patches"] == 0
         assert bool(paragraphs) == (route != "wrong-confirmation")
@@ -159,6 +200,29 @@ async def test_public_body_alignment_through_normal_entry(tmp_path, monkeypatch,
                 assert set(ledger.delivered_sources(EditorialCheck(corrected).session_id)) == set(
                     EditorialCheck(original).evidence_ids
                 )
+            if route == "non-assertive-linked":
+                assert len(paragraphs) == 2
+                check = EditorialCheck(paragraphs[-1])
+                (unit,) = check.task["units"]
+                (completion,) = (
+                    row["payload"]["result"]
+                    for row in ledger.list_turns(verification["session_id"])
+                    if row["payload"]["type"] == "complete"
+                )
+                assert completion["editorial_session_id"] == check.session_id
+                (conflict,) = completion["objections"]
+                assert conflict == {
+                    "unit_id": unit["unit_id"],
+                    "affected_text": unit["text"],
+                    "bound_inference_ids": ["head"],
+                    "source_ids": check.task["inferences"][0]["source_ids"],
+                    "observed_review": {"unit_id": unit["unit_id"], "verdict": "non_assertive"},
+                }
+                assert set(ledger.delivered_sources(check.session_id)) == set(check.evidence_ids)
+                assert (
+                    len([row for row in ledger.list_turns(check.session_id) if row["payload"]["type"] == "response"])
+                    == 1
+                )
         if approved:
             (verdict,) = result["verdicts"]
             assert verdict["approved_text"] == public_text(claim)
@@ -167,6 +231,8 @@ async def test_public_body_alignment_through_normal_entry(tmp_path, monkeypatch,
             assert verification["status"] == "paused"
         if route == "ready":
             assert len(graph_packets) == 1 and len(paragraphs) == 2
+        if route == "unsupported-original":
+            assert len(paragraphs) == 3
         lead._forbidden = independent._forbidden = True
         assert (await entry.run(state()))["verdicts"] == result["verdicts"]
         assert remote["posts"] == int(approved)

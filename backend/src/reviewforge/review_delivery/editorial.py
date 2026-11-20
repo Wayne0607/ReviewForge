@@ -501,6 +501,29 @@ class EditorialCheck:
         ):
             raise ValueError("assertion support requires exact excerpts of cited originals")
 
+    def non_assertive_binding_conflicts(self, result: dict[str, Any]) -> list[dict[str, Any]]:
+        """A non-assertive classification can expose a signed link without authorizing it."""
+        if "other_inferences" not in self.task:
+            return []
+        units = {unit["unit_id"]: unit["text"] for unit in self.task["units"]}
+        bindings = {row["unit_id"]: row["inference_ids"] for row in self.task["body_inferences"]}
+        sources = {row["inference_id"]: row["source_ids"] for row in self.task["inferences"]}
+        conflicts = []
+        for row in result["unit_reviews"]:
+            unit_id = row["unit_id"]
+            refs = bindings[unit_id]
+            if row["verdict"] == "non_assertive" and refs:
+                conflicts.append(
+                    {
+                        "unit_id": unit_id,
+                        "affected_text": units[unit_id],
+                        "bound_inference_ids": refs,
+                        "source_ids": list(dict.fromkeys(source for ref in refs for source in sources[ref])),
+                        "observed_review": row,
+                    }
+                )
+        return conflicts
+
     def _validate_paragraph(self, result: dict[str, Any]) -> None:
         units = {unit["unit_id"]: (index, unit) for index, unit in enumerate(self.task["units"])}
         reviews = result["unit_reviews"]
@@ -527,6 +550,9 @@ class EditorialCheck:
                         f"{row['unit_id']} {verdict} has unexpected fields {sorted(unexpected)}; "
                         "submit only unit_id and verdict"
                     )
+                if verdict == "non_assertive" and "other_inferences" in self.task:
+                    # The store records any links on this classified unit as a blocking conflict.
+                    continue
                 if bool(bindings[row["unit_id"]]) != (verdict == "supported"):
                     raise ValueError(f"{row['unit_id']} has incompatible inference bindings for {verdict}")
                 continue

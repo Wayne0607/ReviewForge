@@ -7,6 +7,7 @@ from threading import Barrier
 import pytest
 
 from reviewforge.review_delivery.contracts import (
+    BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT,
     DECISION_REASON_PUBLIC_TEXT_CONTRACT,
     PUBLIC_TEXT_ENV,
     SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT,
@@ -244,11 +245,10 @@ async def test_shared_inference_repair_and_applied_uses_are_required_before_publ
 
 
 @pytest.fixture
-def checked_proposal(tmp_path):
+def checked_proposal(tmp_path, request):
     path = tmp_path / "shared-proof.sqlite"
-    binding = Binding(
-        "run", "owner/repo", 3, BASE, HEAD, {}, {"verdict_text_contract": SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT}
-    )
+    contract = getattr(request, "param", SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT)
+    binding = Binding("run", "owner/repo", 3, BASE, HEAD, {}, {"verdict_text_contract": contract})
     with closing(DeliveryStore(path, binding)) as store:
         store.create_session("lead", "lead")
         source_id = store.put_source(
@@ -326,6 +326,9 @@ async def test_shared_inference_ledger_requires_its_schema_and_frozen_graph(chec
         DeliveryStore.reopen(path)
 
 
+@pytest.mark.parametrize(
+    "checked_proposal", [SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT, BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT], indirect=True
+)
 async def test_public_correction_renders_the_shared_reason_in_the_original_comment(checked_proposal):
     path, task_id, proposal = checked_proposal
     github = Github()

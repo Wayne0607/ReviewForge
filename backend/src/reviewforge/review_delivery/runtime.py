@@ -30,6 +30,8 @@ from .agents import (
     AMENDMENT_VERIFY_PROMPT,
     GROUNDED_APPROVAL_PROMPT,
     GROUNDED_REVISION_PROMPT,
+    INDEPENDENT_DISCOVERY_PROMPT,
+    INDEPENDENT_REVISION_PROMPT,
     INHERITED_PREMISES_LEAD_PROMPT,
     INHERITED_PREMISES_VERIFY_PROMPT,
     LEAD_PROMPT,
@@ -48,16 +50,19 @@ from .context import (
     reading_cycle,
     resident_sources,
 )
+from .contracts import REVISION_SESSION_PREFIX
 from .decision_reason import (
     CORRECT_DECISION_REASON,
     CORRECT_DECISION_REASON_TOOL,
     DECISION_REASON_CHECK,
     apply_reason_edits,
 )
+from .discovery import DISCOVERY_SCOPE_TOOL, discovery_scope
 from .editorial import (
     EDITORIAL_REVISION,
     EditorialCheckRequiredError,
     EditorialTextWithheldError,
+    EditorialUnitsUnresolvedError,
 )
 from .evidence import IncompleteScopeError, check_text
 from .excerpts import original_ranges
@@ -92,10 +97,15 @@ from .tools import (
     VERIFY_INHERITED_PREMISES_PUBLIC_TEXT,
     VERIFY_PUBLIC_TEXT,
 )
+from .workflow import run_independent_work
 
 VERDICT_ACTIONS = {"submit_verdict", "approve_public_text", "request_finding_revision"}
 EDITORIAL_VERIFICATION_PAUSED = "editorial_verification_paused"
 REPEATED_VERDICT_FAILURE_PAUSED = "repeated_verdict_failure_paused"
+
+
+class _WorkYieldError(Exception):
+    """Yield the controller before the next model request, including nested checks."""
 
 
 def _json(value: Any) -> str:
@@ -185,6 +195,20 @@ def _repeated_failed_verdict_batch(events):
     return None
 
 
+def _failed_exchange_streak(events, *, same_batch):
+    previous = None
+    count = 0
+    for event in reversed(events):
+        if event["type"] != "exchange_done":
+            continue
+        failed = event.get("failed_tool_batch")
+        if not failed or (same_batch and previous and failed != previous):
+            break
+        previous = failed
+        count += 1
+    return previous, count
+
+
 class DeliveryRuntime:
     def __init__(
         self,
@@ -204,6 +228,7 @@ class DeliveryRuntime:
         self.conversation_protocols = conversation_protocols or {}
         self.changed_regions = changed_regions
         self.paged_evidence = store.binding.model_config.get("evidence_receipt_contract") == PAGED_EVIDENCE
+        self._model_request_used = None
 
     def _common_specs(self):
         return PAGED_COMMON if self.paged_evidence else COMMON
@@ -232,7 +257,14 @@ class DeliveryRuntime:
 
     def _role_specs(self, role):
         if role == "lead":
+            if self.store.binding.independent_work:
+                return [
+                    *(tool for tool in LEAD if tool["function"]["name"] != "retry_verification"),
+                    DISCOVERY_SCOPE_TOOL,
+                ]
             return LEAD
+        if role == "revision":
+            return [tool for tool in LEAD if tool["function"]["name"] in {"update_finding", "finish_review"}]
         if role == "research":
             return RESEARCH
         if self.store.binding.shared_inference_public_text:
@@ -284,41 +316,121 @@ class DeliveryRuntime:
         # Recover outstanding work, including already accepted delivery, before further sampling.
         if self.publisher:
             await self.publisher()
+        if self.store.binding.independent_work:
+            result = await run_independent_work(self, lead["id"], task)
+        else:
+            await self._recover_research()
+            self._recover_queued_findings()
+            for item in self.store.list_verifications():
+                if item["status"] == "open":
+                    await self._verify(item)
+            result = await self._session(lead["id"], "lead", task)
+        if self.publisher:
+            await self.publisher()
+        return self.with_unresolved(result)
+
+    async def _recover_research(self):
         for item in self.store.list_research():
             if item["status"] == "open":
                 await self._research(item)
+
+    def _latest_verifications(self):
+        revisions = {finding["id"]: finding["revision"] for finding in self.store.list_findings()}
+        return {
+            task["finding_id"]: task
+            for task in self.store.list_verifications()
+            if revisions[task["finding_id"]] == task["finding_revision"]
+        }
+
+    def _recover_queued_findings(self):
+        latest = self._latest_verifications()
         for finding in self.store.list_findings():
-            if finding["state"] != "open":
+            if finding["state"] == "open" and finding["id"] not in latest:
+                # An interrupted enqueue leaves the saved revision as the durable work item.
+                self._new_verification(finding, stable=True)
+
+    def _new_verification(self, finding, *, stable):
+        session_id = None
+        if stable:
+            revision = f"{finding['id']}:{finding['revision']}"
+            session_id = "recover_" + hashlib.sha256(revision.encode()).hexdigest()[:24]
+        verifier_session = self.store.create_session("verifier", session_id=session_id)
+        return self.store.create_verification(finding["id"], verifier_session["id"])
+
+    def _queued_receipt(self, finding):
+        item = self._latest_verifications().get(finding["id"])
+        if item is None:
+            item = self._new_verification(finding, stable=True)
+        return {
+            "finding_id": finding["id"],
+            "revision": finding["revision"],
+            "verification": {
+                "verification_id": item["id"],
+                "finding_id": item["finding_id"],
+                "finding_revision": item["finding_revision"],
+                "status": "queued" if item["status"] == "open" else item["status"],
+            },
+        }
+
+    async def _advance(self, operation, *args):
+        self._model_request_used = False
+        try:
+            return await operation(*args)
+        except _WorkYieldError:
+            return None
+        finally:
+            self._model_request_used = None
+
+    async def _advance_verification(self, item):
+        result = await self._advance(self._verify, item)
+        if result is not None and result.get("status") == "partial":
+            session = item["session_id"]
+            if self._completion(session) is None:
+                self._save_completion(session, result, None)
+            self.store.pause_verification(item["id"])
+
+    def _revision_feedback(self):
+        for item in self._latest_verifications().values():
+            if item["status"] != "revise":
                 continue
-            existing = [
-                v
-                for v in self.store.list_verifications()
-                if v["finding_id"] == finding["id"] and v["finding_revision"] == finding["revision"]
-            ]
-            if not existing:
-                session_id = (
-                    "recover_" + hashlib.sha256(f"{finding['id']}:{finding['revision']}".encode()).hexdigest()[:24]
-                )
-                verifier_session = self.store.create_session("verifier", session_id=session_id)
-                self.store.create_verification(finding["id"], verifier_session["id"])
-        for item in self.store.list_verifications():
-            if item["status"] == "open":
-                await self._verify(item)
-        result = await self._session(lead["id"], "lead", task)
-        if self.publisher:
-            await self.publisher()
-        latest = {}
-        for verification in self.store.list_verifications():
-            finding = self.store.get_finding(verification["finding_id"])
-            if verification["finding_revision"] == finding["revision"]:
-                latest[finding["id"]] = verification
+            finding = self.store.get_finding(item["finding_id"])
+            if finding["state"] != "revise":
+                continue
+            verdict = self.store.verdict_for_task(item["id"])
+            yield {
+                "verdict_id": verdict["id"],
+                "finding_id": finding["id"],
+                "finding_revision": finding["revision"],
+                "claim": finding["claim"],
+                "source_ids": finding["source_ids"],
+                "reason": verdict["reason"],
+                "revision_request": self.store.revision_request(finding["id"], finding["revision"]),
+                "session_id": REVISION_SESSION_PREFIX + verdict["id"],
+            }
+
+    async def _revise(self, feedback):
+        session = self.store.create_session("revision", session_id=feedback["session_id"])["id"]
+        task = _json(
+            {
+                "output_language": self.store.binding.model_config.get("output_language"),
+                "revision_feedback": feedback,
+            }
+        )
+        result = await self._session(session, "revision", task, feedback["verdict_id"])
+        if self._completion(session) is None:
+            self._save_completion(session, result, None)
+        return result
+
+    def _completion(self, session):
+        return next((event["result"] for event in reversed(self._events(session)) if event["type"] == "complete"), None)
+
+    def with_unresolved(self, result):
         unresolved = []
-        for verification in latest.values():
+        for verification in self._latest_verifications().values():
             if verification["status"] in {"open", "needs_evidence", "revise"}:
                 unresolved.append(verification)
             elif verification["status"] == "paused":
-                events = self._events(verification["session_id"])
-                pause = next(event["result"] for event in reversed(events) if event["type"] == "complete")
+                pause = self._completion(verification["session_id"])
                 unresolved.append({**verification, "pause": pause})
         unresolved_research = [r for r in self.store.list_research() if r["status"] == "open"]
         unresolved_findings = [
@@ -334,10 +446,17 @@ class DeliveryRuntime:
                 "unresolved_research": unresolved_research,
                 "unresolved_findings": unresolved_findings,
             }
+        if self.store.binding.independent_work:
+            revision_work = []
+            for feedback in self._revision_feedback():
+                revision_work.append({**feedback, "outcome": self._completion(feedback["session_id"])})
+            result = {**result, "revision_work": revision_work}
         return result
 
     async def resume_finding(self, finding_id):
         """Resume a missing-evidence finding without changing its identity or resampling acceptance."""
+        if self.store.binding.independent_work:
+            raise ValueError("queue relevant new evidence for the current finding, then resume the review")
         finding = self.store.get_finding(finding_id)
         if finding["state"] != "needs_evidence":
             raise ValueError("only a finding with missing evidence can be retried")
@@ -389,6 +508,7 @@ class DeliveryRuntime:
             projected["finding_index"] = [
                 {
                     **{key: f[key] for key in ("id", "state", "revision_request", "inherited_premises") if key in f},
+                    **({"revision": f["revision"]} if self.store.binding.independent_work else {}),
                     **(
                         {"approved_revision": f["approved_baseline"]["finding_revision"]}
                         if "approved_baseline" in f
@@ -508,6 +628,10 @@ class DeliveryRuntime:
 
     def _paused_verification(self, task_id, reason, editorial_session_id, objections=(), *, recovery=None):
         task = self.store.get_verification(task_id)
+        if recovery is None:
+            recovery = "Use challenge_finding with a genuinely new relevant original."
+            if not self.store.binding.independent_work:
+                recovery = "Use challenge_finding with a new relevant original, or submit a substantive new draft."
         return {
             "status": "partial",
             "error_code": EDITORIAL_VERIFICATION_PAUSED,
@@ -517,8 +641,7 @@ class DeliveryRuntime:
             "finding_revision": task["finding_revision"],
             "editorial_session_id": editorial_session_id,
             "objections": list(objections),
-            "recovery": recovery
-            or "Use challenge_finding with a new relevant original, or submit a substantive new draft.",
+            "recovery": recovery,
         }
 
     def _session_result(self, role, task_id, result):
@@ -530,6 +653,8 @@ class DeliveryRuntime:
         return result
 
     def _save_completion(self, session, result, check):
+        if check and check.independent_units:
+            result = {"unit_reviews": result["unit_reviews"]}
         completion = {"type": "complete", "result": result}
         if check and "allow_body_alignment" in check.task and result.get("verdict") == "supported":
             completion["signed_body_graph_for"] = check.task["verification_id"]
@@ -562,6 +687,8 @@ class DeliveryRuntime:
                 self.store.create_session("editorial", session_id=check.session_id)
                 result = await self._session(check.session_id, "editorial", _json(check.task), editorial_check=check)
                 if result.get("status") == "partial":
+                    if check.independent_units:
+                        continue
                     if self.store.binding.paragraph_editorial_public_text:
                         objections = next(
                             (
@@ -581,6 +708,16 @@ class DeliveryRuntime:
                         "error": "The independent editorial session did not return a valid decision.",
                         "editorial_session_id": check.session_id,
                     }
+            except EditorialUnitsUnresolvedError as exc:
+                return {
+                    **self._paused_verification(
+                        task_id,
+                        "Some frozen editorial units did not receive a valid disposition.",
+                        exc.check.session_id,
+                        recovery="The partial decisions remain saved. The frozen proof is incomplete.",
+                    ),
+                    "unresolved_editorial_units": exc.unresolved,
+                }
             except EditorialTextWithheldError as exc:
                 objection = exc.result
                 phase = exc.check.task.get("phase")
@@ -713,13 +850,17 @@ class DeliveryRuntime:
                     }
 
     async def _session(self, session, role, task, task_id=None, *, editorial_check=None):
-        model_role = "verifier" if editorial_check else role
+        model_role = "verifier" if editorial_check else "lead" if role == "revision" else role
         protocol = self.conversation_protocols.get(model_role, {})
         prompts = {
             "lead": LEAD_PROMPT,
+            "revision": INDEPENDENT_REVISION_PROMPT,
             "verifier": VERIFY_PROMPT,
             "research": RESEARCH_PROMPT,
         }
+        independent = self.store.binding.independent_work
+        if independent:
+            prompts["lead"] += INDEPENDENT_DISCOVERY_PROMPT
         if self.store.binding.exact_public_text:
             prompts["lead"] += PUBLIC_TEXT_LEAD_PROMPT
             prompts["verifier"] += PUBLIC_TEXT_VERIFY_PROMPT
@@ -734,6 +875,7 @@ class DeliveryRuntime:
                 prompts["verifier"] += AMENDMENT_VERIFY_PROMPT
         if self.store.binding.inherited_premises:
             prompts["lead"] += INHERITED_PREMISES_LEAD_PROMPT
+            prompts["revision"] += INHERITED_PREMISES_LEAD_PROMPT
             if not shared:
                 prompts["verifier"] += INHERITED_PREMISES_VERIFY_PROMPT
         if shared:
@@ -746,8 +888,13 @@ class DeliveryRuntime:
             )
         model = self.models[model_role].bind_tools(self._session_specs(role, editorial_check), tool_choice="auto")
         durable_verdict_pause = role == "verifier" and self.store.binding.recovery_proof_public_text
-        failed = None
-        failures = sum(event["type"] == "exchange_done" for event in self._events(session)) if editorial_check else 0
+        if independent:
+            failed, failures = _failed_exchange_streak(self._events(session), same_batch=not editorial_check)
+        else:
+            failed = None
+            failures = (
+                sum(event["type"] == "exchange_done" for event in self._events(session)) if editorial_check else 0
+            )
         while True:
             events = self._events(session)
             completed = next((e for e in reversed(events) if e.get("type") in {"complete", "editorial_halt"}), None)
@@ -770,6 +917,15 @@ class DeliveryRuntime:
                 result = {"status": "partial", "reason": "editorial decision failed validation"}
                 self._append(session, {"type": "editorial_halt", "result": result}, "editorial_halt")
                 return result
+            if independent and failures >= 3:
+                result = {
+                    "status": "partial",
+                    "reason": "repeated identical failed tool batch",
+                    "batch_sha256": failed,
+                    "session_id": session,
+                }
+                self._save_completion(session, result, None)
+                return self._session_result(role, task_id, result)
             halted = next(
                 (e["reading_cycle"] for e in reversed(events) if e.get("reading_cycle", {}).get("status") == "halt"),
                 None,
@@ -818,6 +974,8 @@ class DeliveryRuntime:
                     self._append(session, {"type": "complete", "result": result}, "complete")
                     return self._session_result(role, task_id, result)
             if last is None or done:
+                if self._model_request_used:
+                    raise _WorkYieldError
                 previous = []
                 delivered = []
                 note_watermarks = {}
@@ -882,6 +1040,10 @@ class DeliveryRuntime:
             request_id = last["id"]
             correcting = repair and request_id != repair["invocation"].split(":", 1)[0]
             if response_event is None:
+                if self._model_request_used:
+                    raise _WorkYieldError
+                if self._model_request_used is not None:
+                    self._model_request_used = True
                 options = {}
                 if protocol.get("provider") == "opencode-go":
                     identity = hashlib.sha256(f"{self.store.binding.run_id}:{session}".encode()).hexdigest()
@@ -994,9 +1156,15 @@ class DeliveryRuntime:
                 all_failed = all(not e["ok"] for e in outcomes)
                 calls_signature = _json([{"name": c["name"], "args": c.get("args")} for c in calls])
             cycle = self._read_cycle(session, calls, outcomes) if calls else None
+            batch_key = hashlib.sha256(calls_signature.encode()).hexdigest() if independent else calls_signature
             self._append(
                 session,
-                {"type": "exchange_done", "request_id": request_id, **({"reading_cycle": cycle} if cycle else {})},
+                {
+                    "type": "exchange_done",
+                    "request_id": request_id,
+                    **({"reading_cycle": cycle} if cycle else {}),
+                    **({"failed_tool_batch": batch_key} if independent and all_failed else {}),
+                },
                 "done:" + request_id,
             )
             if cycle and cycle["status"] == "halt":
@@ -1005,10 +1173,10 @@ class DeliveryRuntime:
                 if durable_verdict_pause and _verdict_batch(calls):
                     failures, failed = 0, None
                     continue
-                failures = failures + 1 if editorial_check or failed == calls_signature else 1
-                failed = calls_signature
+                failures = failures + 1 if editorial_check or failed == batch_key else 1
+                failed = batch_key
                 if failures >= 3:
-                    if editorial_check:
+                    if editorial_check or independent:
                         # The failed exchange count is already durable. Persist the halt at the next loop boundary.
                         continue
                     result = {
@@ -1122,6 +1290,9 @@ class DeliveryRuntime:
         schema = next((item["function"]["parameters"] for item in permitted if item["function"]["name"] == name), None)
         if schema is None:
             raise ValueError(f"unknown or unavailable tool: {name}")
+        if editorial_check and editorial_check.independent_units:
+            result = self.store.record_editorial_units(editorial_check, args, invocation)
+            return result, [], not result["pending_unit_ids"]
         if (
             name == "approve_public_text"
             and schema["properties"].get("recovery_review", {}).get("type") == "object"
@@ -1246,6 +1417,8 @@ class DeliveryRuntime:
             )
         if role == "lead" and name == "list_findings":
             return {"findings": [self._finding_view(item) for item in self.store.list_findings()]}, [], False
+        if role == "lead" and name == "read_discovery_scope":
+            return discovery_scope(self.changed_regions or [], self.store, session, **args), [], False
         if name == "read_saved_source":
             self.store.require_source_access(session, args["source_id"])
             source = self.store.get_source(args["source_id"])
@@ -1268,23 +1441,48 @@ class DeliveryRuntime:
                 [],
                 False,
             )
-        if role == "lead" and name in {"submit_finding", "update_finding"}:
+        if role in {"lead", "revision"} and name in {"submit_finding", "update_finding"}:
             if not set(args["source_ids"]).issubset(self.store.delivered_sources(session)):
                 raise ValueError("source not delivered to lead session")
+            revision = None
+            if self.store.binding.independent_work and name == "update_finding" and role == "lead":
+                current = self.store.get_finding(args["finding_id"])
+                if current["state"] == "revise":
+                    raise ValueError("this formal revision request is assigned to a focused revision session")
+            if role == "revision":
+                feedback = self.store.get_verdict(task_id)
+                if args["finding_id"] != feedback["finding_id"]:
+                    raise ValueError("revise the finding identified in this revision request")
+                revision = feedback["finding_revision"]
+                current = self.store.get_finding(args["finding_id"])
+                if current["revision"] != revision or current["state"] != "revise":
+                    raise ValueError("this revision request no longer refers to the current finding")
             if name == "submit_finding":
-                finding = self.store.create_finding(args["claim"], args["source_ids"], session)
+                source_ids = args["source_ids"]
+                if self.store.binding.independent_work:
+                    source_ids = sorted(set(source_ids))
+                finding = self.store.create_finding(args["claim"], source_ids, session)
             else:
                 finding = self.store.update_finding(
                     args["finding_id"], args["claim"], args["source_ids"], args.get("same_defect_reason")
                 )
+            if self.store.binding.independent_work:
+                receipt = self._queued_receipt(finding)
+                finished = revision is not None
+                if finished and finding["revision"] == revision:
+                    receipt = {
+                        **receipt,
+                        "status": "partial",
+                        "reason": "The update did not change the draft. The independent revision request remains open.",
+                    }
+                return receipt, [], finished
             existing = [
                 v
                 for v in self.store.list_verifications()
                 if v["finding_id"] == finding["id"] and v["finding_revision"] == finding["revision"]
             ]
             if not existing:
-                verifier_session = self.store.create_session("verifier")
-                verification = self.store.create_verification(finding["id"], verifier_session["id"])
+                verification = self._new_verification(finding, stable=False)
             else:
                 verification = existing[-1]
             result = await self._verification_result(verification)
@@ -1298,6 +1496,12 @@ class DeliveryRuntime:
                 current = self.store.get_finding(args["finding_id"])
                 source_ids = list(dict.fromkeys([*current["source_ids"], *source_ids]))
             finding = self.store.challenge_finding(args["finding_id"], args["reason"], source_ids, challenge_id=ident)
+            if self.store.binding.independent_work:
+                if self.store.get_finding(finding["id"])["revision"] != finding["revision"]:
+                    receipt = {"finding_id": finding["id"], "verification": {"status": "stale"}}
+                else:
+                    receipt = self._queued_receipt(finding)
+                return receipt, [], False
             verifier_session_id = ident + "_session"
             if self.store.binding.amendment_public_text:
                 existing = next(
@@ -1344,8 +1548,8 @@ class DeliveryRuntime:
             return {"task_id": ident, "result": result}, [], False
         if role == "lead" and name == "read_research":
             return self.store.get_research(args["task_id"]), [], False
-        if role == "lead" and name == "finish_review":
-            return {"status": "partial" if args["gaps"] else "complete", **args}, [], True
+        if role in {"lead", "revision"} and name == "finish_review":
+            return {"status": "partial" if args["gaps"] or role == "revision" else "complete", **args}, [], True
         if role == "research" and name == "finish_research":
             if not set(args["source_ids"]).issubset(self.store.delivered_sources(session)):
                 raise ValueError("research source not delivered to this session")

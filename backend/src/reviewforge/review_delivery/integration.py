@@ -29,13 +29,17 @@ from reviewforge.review_v42.snapshot_diff import pinned_regions
 from reviewforge.tools.workspace import PRHeadWorkspace
 
 from .contracts import (
+    CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT,
     CORRECTION_VERDICTS,
+    INDEPENDENT_WORKFLOW,
     PUBLIC_TEXT_CONTRACTS,
     PUBLIC_TEXT_ENV,
+    WORKFLOW_ENV,
     Binding,
     binding_digest,
     delivery_kernel_digest,
 )
+from .discovery import discovery_context, discovery_scope
 from .providers import conversation_protocols
 from .providers import raw_models as _raw_models
 from .publication import FindingPublisher
@@ -65,6 +69,16 @@ def _comments_sent(store: DeliveryStore, deliveries: list[dict]) -> int:
     if store.binding.amendment_public_text:
         return sum(bool(item["remote_id"] and item["last_delivered_body"]) for item in deliveries)
     return sum(item["status"] == "delivered" for item in deliveries)
+
+
+def _workflow_summary(store: DeliveryStore, regions: list[dict] | None) -> dict:
+    if not store.binding.independent_work:
+        return {}
+    summary = {"workflow_contract": INDEPENDENT_WORKFLOW}
+    lead = next((session for session in store.list_sessions() if session["role"] == "lead"), None)
+    if regions is not None and lead is not None:
+        summary["discovery_scope"] = discovery_scope(regions, store, lead["id"])
+    return summary
 
 
 def _directory(orchestrator: Any) -> Path:
@@ -194,11 +208,22 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
     database = getattr(orchestrator, "_db", None)
     github = getattr(orchestrator._gateway, "_github", None)
     base_workspace, store = None, None
+    controller, regions = None, None
     corrections: list[dict[str, Any]] = []
     root = directory / run_id
     root.mkdir(parents=True, exist_ok=True)
     try:
+        workflow = os.environ.get(WORKFLOW_ENV)
+        if workflow not in {None, "", INDEPENDENT_WORKFLOW}:
+            raise ValueError(f"unsupported {WORKFLOW_ENV} profile")
         verdict_text = os.environ.get(PUBLIC_TEXT_ENV)
+        if workflow == INDEPENDENT_WORKFLOW:
+            if verdict_text not in {None, "", CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT}:
+                raise ValueError(
+                    f"{INDEPENDENT_WORKFLOW} requires {CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT}. "
+                    f"Remove {PUBLIC_TEXT_ENV} or select {CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT}."
+                )
+            verdict_text = CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT
         if verdict_text and verdict_text not in PUBLIC_TEXT_CONTRACTS:
             raise ValueError(f"unsupported {PUBLIC_TEXT_ENV} profile")
         evidence_receipts = os.environ.get(EVIDENCE_RECEIPT_ENV)
@@ -273,6 +298,7 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
                 "publication_actor": actor_id,
                 "schema": 1,
                 "verdict_scope_contract": "closed-scope-2",
+                **({"workflow_contract": workflow} if workflow else {}),
                 **({"verdict_text_contract": verdict_text} if verdict_text else {}),
                 **({"evidence_receipt_contract": evidence_receipts} if evidence_receipts else {}),
                 "kernel_digest": delivery_kernel_digest(),
@@ -309,19 +335,21 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
                     {key: value for key, value in region.items() if key != "patch"} for region in regions
                 ],
                 "navigation": "Use read_diff to inspect changes and read_source for original evidence.",
+                **(discovery_context() if binding.independent_work else {}),
             },
             ensure_ascii=False,
         )
+        controller = DeliveryRuntime(
+            store,
+            gateway,
+            lead,
+            verifier,
+            publisher=publisher.drain if publisher else None,
+            conversation_protocols=protocols,
+            changed_regions=regions,
+        )
         try:
-            runtime = await DeliveryRuntime(
-                store,
-                gateway,
-                lead,
-                verifier,
-                publisher=publisher.drain if publisher else None,
-                conversation_protocols=protocols,
-                changed_regions=regions,
-            ).run(task)
+            runtime = await controller.run(task)
         except Exception as exc:
             # Sessions and requests are already durable. Preserve accepted
             # findings and report the exact failed boundary instead of losing
@@ -331,6 +359,8 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
                 "error": {"type": type(exc).__name__, "message": str(exc)},
                 "recovery": "Resume this same state directory and frozen configuration; pending work is persisted.",
             }
+            if binding.independent_work:
+                runtime = controller.with_unresolved(runtime)
         deliveries = store.list_outbox()
         findings, confirmed = _reported_findings(store)
         undelivered = [item for item in deliveries if item["status"] != "delivered"]
@@ -341,6 +371,7 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
             else "partial",
             "mode": "review_delivery",
             "run_id": run_id,
+            **_workflow_summary(store, regions),
             "local_only": github is None,
             "confirmed": confirmed,
             "total_findings": len(findings),
@@ -396,6 +427,9 @@ async def _run(orchestrator: Any, state: StateStore, directory: Path, run_id: st
                 failure["deliveries"] = store.list_outbox()
                 failure["total_findings"] = len(failure["findings"])
                 failure["comments_sent"] = _comments_sent(store, failure["deliveries"])
+                failure.update(_workflow_summary(store, regions))
+                if controller is not None and store.binding.independent_work:
+                    failure["runtime"] = controller.with_unresolved(failure["runtime"])
                 rows = PhysicalMeter(root / "requests.jsonl", store.binding.as_dict()).requests()
             else:
                 rows = []

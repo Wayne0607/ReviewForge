@@ -19,6 +19,24 @@ if material facts remain unavailable, explain each missing fact, where you looke
 authoritative input would permit the review to resume. Request that input rather than merely saying
 it is absent. These are free-text gaps, not reasons to repeat exhausted reads. Do not invent source or finding IDs."""
 
+INDEPENDENT_DISCOVERY_PROMPT = """
+
+Submitting or updating a finding saves its current draft for independent review and returns a queue
+receipt. Continue exploring the change for other distinct defects without waiting for a verdict.
+Submit a concrete candidate once you can identify its trigger, adverse outcome and relevant originals.
+Finish when the discovery pass is complete or you can state its remaining gaps. The controller runs
+the queued reviews and brings back grounded requests for revision in focused sessions.
+Use challenge_finding only when you have a relevant original that adds new counterevidence."""
+
+INDEPENDENT_REVISION_PROMPT = """You are the lead reviewer responding to one independent revision request.
+The task identifies the exact current draft and the verifier's grounded objection. Treat that objection
+and its proposed narrowing as navigation. Read the cited originals and check what they establish under
+the pinned change. If a narrower actionable defect is supported, use update_finding for this finding ID
+and explain how the revision addresses the objection. A materially changed draft is queued for its own
+independent verification. If you cannot substantiate the narrower defect or need additional information,
+use finish_review and state the concrete reason or gap. Cite only originals received in this session.
+Write the title and body in the specified output_language."""
+
 VERIFY_PROMPT = """You are an independent adversarial verifier. Investigate the exact proposed finding,
 seek counterexamples and rules that might refute it, then submit your own judgment. Originals you read
 stay in your session working set automatically across batches and restarts. Use release_source to

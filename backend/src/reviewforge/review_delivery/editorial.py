@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
+
+from jsonschema import Draft202012Validator
 
 from .contracts import REVISION_REQUEST_FIELDS, binding_digest
 from .decision_reason import (
@@ -191,7 +194,7 @@ consequence only. A source describing a mechanism does not establish that a part
 configuration or obligation exists. Cite the decisive evidence and keep the explanation within
 what the exact assertion and originals establish.
 
-Call submit_paragraph_check with one row for every unit even if another row needs revision.
+Call submit_paragraph_check with one row for {submission_scope} even if another row needs revision.
 Quote any attached governing conditions verbatim. For supported, include exact supporting
 excerpts. Use non_assertive for a heading or suggestion that makes no factual assertion.
 For revise, identify the exact words, a concrete counterexample consistent with the originals,
@@ -277,7 +280,7 @@ A valid inference about another input or condition does not support this unit. A
 conditional claim does not qualify an earlier independent assertion. Check the actual
 consequence under an explicit condition without assuming additional intermediate steps.
 
-Call submit_inference_paragraph with a decision for every unit. For a supported unit, submit
+Call submit_inference_paragraph with a decision for {submission_scope}. For a supported unit, submit
 just unit_id and verdict. Keep the authored binding, without restating the inference. For a
 non_assertive unit with no factual claim and no linked inference, submit just unit_id and
 verdict non_assertive. For revise or needs_evidence, quote the exact unsupported passage,
@@ -329,11 +332,18 @@ asserts. The full public text units are supplied for checking applicable earlier
 or unrelated condition doesn't qualify an independent assertion. A valid inference about another
 input or condition doesn't support this unit.
 
-Call submit_inference_paragraph with a decision for every unit. Use supported for a factual claim
+Call submit_inference_paragraph with a decision for {submission_scope}. Use supported for a factual claim
 whose consequence is justified. Use non_assertive for a unit with no factual claim and no linked
 inference. For revise or needs_evidence, quote the exact unsupported passage, cite supplied originals,
 and give the grounded counterexample or missing fact. Use inherited dispute IDs only when the affected
 wording still depends on that fact."""
+
+INDEPENDENT_UNIT_PROMPT = """
+
+Use one tool call per response. Include one or more remaining units in its unit_reviews array.
+The tool receipt lists signed units, remaining unit IDs and any rejected rows. A valid decision
+is saved even if another row fails. Correct only the remaining units. Do not resubmit a signed
+unit or borrow its evidence binding."""
 
 _PARAGRAPH_BREAK = re.compile(r"(?:\r?\n[ \t]*){2,}\Z")
 
@@ -354,6 +364,10 @@ class EditorialCheck:
     task: dict[str, Any]
 
     @property
+    def independent_units(self) -> bool:
+        return self.task.get("independent_units") is True
+
+    @property
     def session_id(self) -> str:
         # Changes to the first verifier's advisory citation grouping are not new evidence.
         checked_material = {key: value for key, value in self.task.items() if key != "unit_citations"}
@@ -369,6 +383,11 @@ class EditorialCheck:
 
     @property
     def prompt(self) -> str:
+        scope = "each remaining unit you submit" if self.independent_units else "every unit"
+        prompt = self._prompt().replace("{submission_scope}", scope)
+        return prompt + INDEPENDENT_UNIT_PROMPT if self.independent_units else prompt
+
+    def _prompt(self) -> str:
         if "allow_body_alignment" in self.task:
             recovery = RECOVERY_REVIEW_PROMPT if "recovery_review" in self.task.get("obligations", {}) else ""
             conditions = CONDITION_BINDINGS_PROMPT if self.task.get("check_decisive_premises") else ""
@@ -390,6 +409,15 @@ class EditorialCheck:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
+        tools = self._tools()
+        if self.independent_units:
+            tools = deepcopy(tools)
+            tools[0]["function"]["description"] = (
+                "Record decisions for one or more remaining exact units. Valid rows are saved independently."
+            )
+        return tools
+
+    def _tools(self) -> list[dict[str, Any]]:
         if self.task.get("check_decisive_premises"):
             return DECISIVE_PREMISE_GRAPH_TOOLS
         if self.task.get("allow_condition_objections"):
@@ -479,6 +507,7 @@ class EditorialCheck:
                 {
                     **self._identity(),
                     "phase": PARAGRAPH_CHECK,
+                    **({"independent_units": True} if self.independent_units else {}),
                     "paragraph_id": name,
                     "units": units,
                     "disputes": disputes,
@@ -507,6 +536,11 @@ class EditorialCheck:
                 {
                     **self._identity(),
                     "phase": SHARED_INFERENCE_PARAGRAPH,
+                    **(
+                        {key: self.task[key] for key in ("independent_units", "signed_graph_session_id")}
+                        if self.independent_units
+                        else {}
+                    ),
                     "paragraph_id": name,
                     "units": units,
                     "disputes": self.task["disputes"],
@@ -592,10 +626,53 @@ class EditorialCheck:
         return conflicts
 
     def _validate_paragraph(self, result: dict[str, Any]) -> None:
-        units = {unit["unit_id"]: (index, unit) for index, unit in enumerate(self.task["units"])}
+        unit_ids = {unit["unit_id"] for unit in self.task["units"]}
         reviews = result["unit_reviews"]
-        if len(reviews) != len(units) or {row["unit_id"] for row in reviews} != units.keys():
+        if len(reviews) != len(unit_ids) or {row["unit_id"] for row in reviews} != unit_ids:
             raise ValueError("paragraph check requires exactly one decision for every supplied unit")
+        self.validate_unit_reviews(reviews)
+
+    def assess_unit_submission(
+        self, args: dict[str, Any], signed_unit_ids: set[str]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if not isinstance(args, dict) or set(args) != {"unit_reviews"} or not isinstance(args["unit_reviews"], list):
+            raise ValueError("submit exactly one unit_reviews array")
+        rows = args["unit_reviews"]
+        unit_ids = {unit["unit_id"] for unit in self.task["units"]}
+        ids = [
+            row.get("unit_id") if isinstance(row, dict) and isinstance(row.get("unit_id"), str) else None
+            for row in rows
+        ]
+        counts = Counter(ids)
+        schema = self._tools()[0]["function"]["parameters"]["properties"]["unit_reviews"]["items"]
+        validator = Draft202012Validator(schema)
+        accepted, rejections = [], []
+        for index, (row, unit_id) in enumerate(zip(rows, ids, strict=True)):
+            errors = sorted(validator.iter_errors(row), key=lambda error: str(list(error.path)))
+            if unit_id in signed_unit_ids:
+                details = ["unit_id is already signed"]
+            elif errors:
+                details = [
+                    self.tool_argument_error(args, ("unit_reviews", index, *error.path), error.message)
+                    for error in errors
+                ]
+            elif unit_id not in unit_ids:
+                details = ["unit_id must belong to this frozen paragraph"]
+            elif counts[unit_id] != 1:
+                details = ["submit only one decision per unit_id in a batch"]
+            else:
+                try:
+                    self.validate_unit_reviews([row])
+                except ValueError as exc:
+                    details = [str(exc)]
+                else:
+                    accepted.append(row)
+                    continue
+            rejections.append({"row_index": index, "unit_id": unit_id, "errors": details})
+        return accepted, rejections
+
+    def validate_unit_reviews(self, reviews: list[dict[str, Any]]) -> None:
+        units = {unit["unit_id"]: (index, unit) for index, unit in enumerate(self.task["units"])}
         premise_ids = {premise["premise_id"] for premise in self.task["disputes"]}
         bindings = {row["unit_id"]: row["inference_ids"] for row in self.task.get("body_inferences", [])}
         for row in reviews:
@@ -769,6 +846,13 @@ class EditorialCheckRequiredError(Exception):
     def __init__(self, check: EditorialCheck):
         self.check = check
         super().__init__("independent editorial check required")
+
+
+class EditorialUnitsUnresolvedError(Exception):
+    def __init__(self, check: EditorialCheck, unresolved: list[dict[str, Any]]):
+        self.check = check
+        self.unresolved = unresolved
+        super().__init__("independent editorial checks have unresolved units")
 
 
 class EditorialTextWithheldError(Exception):

@@ -2,6 +2,8 @@
 
 Status: authorized implementation, not quality or cost acceptance. 2026-11-16.
 
+The opt-in [independent-work design and evaluation](review-delivery-independent-work.md) describes scheduling discovery alongside independent verification and checkpointing individual editorial decisions.
+
 ## Accepted product contract
 
 - Each independently confirmed defect produces one separate comment beneath the PR. There is no aggregate findings comment. Retries/restarts reconcile the same finding's comment instead of posting duplicates.

@@ -44,6 +44,9 @@ GROUNDED_REVISION_PUBLIC_TEXT_CONTRACTS = frozenset(
 GROUNDED_PUBLIC_TEXT_CONTRACTS = GROUNDED_REVISION_PUBLIC_TEXT_CONTRACTS | {GROUNDED_PUBLIC_TEXT_CONTRACT}
 PUBLIC_TEXT_CONTRACTS = GROUNDED_PUBLIC_TEXT_CONTRACTS | {PUBLIC_TEXT_CONTRACT}
 PUBLIC_TEXT_ENV = "REVIEWFORGE_DELIVERY_VERDICT_TEXT"
+WORKFLOW_ENV = "REVIEWFORGE_DELIVERY_WORKFLOW"
+INDEPENDENT_WORKFLOW = "independent-work-1"
+REVISION_SESSION_PREFIX = "revision_"
 CORRECTION_VERDICTS = frozenset({"reject", "needs_evidence", "revise"})
 REVISION_REQUEST_FIELDS = ("affected_text", "counterexample", "revision_direction")
 
@@ -101,6 +104,12 @@ class Binding:
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @property
+    def independent_work(self) -> bool:
+        return (
+            isinstance(self.model_config, dict) and self.model_config.get("workflow_contract") == INDEPENDENT_WORKFLOW
+        )
 
     @property
     def verdict_text_contract(self) -> str | None:

@@ -14,17 +14,25 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
+from reviewforge.tools.workspace import _normalise_repo_path
+
 from .contracts import (
     CORRECTION_VERDICTS,
     PUBLIC_TEXT_CONTRACTS,
     REVISION_REQUEST_FIELDS,
+    REVISION_SESSION_PREFIX,
     Binding,
     FindingRevisionConflictError,
     delivery_kernel_digest,
     render_public_text,
 )
 from .decision_reason import DECISION_REASON_CHECK, operative_fields
-from .editorial import EditorialCheck, EditorialCheckRequiredError, EditorialTextWithheldError
+from .editorial import (
+    EditorialCheck,
+    EditorialCheckRequiredError,
+    EditorialTextWithheldError,
+    EditorialUnitsUnresolvedError,
+)
 from .evidence import manifest_digest, validate_absence
 from .shared_inferences import (
     BINDING_GAP,
@@ -68,6 +76,21 @@ def _is_pinned_original(source: dict[str, Any]) -> bool:
         and metadata.get("kind") in {None, "source"}
         and _is_original_material(source)
     )
+
+
+def _original_material_identity(source: dict[str, Any]) -> str:
+    side, metadata = source["snapshot_side"], source["metadata"]
+    if side == "external":
+        provenance = metadata["provenance"]
+        location = [provenance["source_url"], provenance["revision"]]
+    else:
+        location = [
+            _normalise_repo_path(metadata.get("path")),
+            metadata.get("revision"),
+            metadata.get("start_line"),
+            metadata.get("end_line"),
+        ]
+    return _json([side, *location, source["sha256"]])
 
 
 def _validate_approval_basis(basis: Any, sources: dict[str, Any]) -> None:
@@ -502,6 +525,15 @@ class DeliveryStore:
                         "CREATE TABLE IF NOT EXISTS verdict_recovery_reviews ("
                         "verdict_id TEXT PRIMARY KEY REFERENCES verdicts(id), review TEXT NOT NULL)"
                     )
+                if binding.independent_work:
+                    self.db.execute("""
+                        CREATE TABLE IF NOT EXISTS editorial_unit_receipts (
+                            session_id TEXT NOT NULL REFERENCES sessions(id),
+                            unit_id TEXT NOT NULL,
+                            invocation TEXT NOT NULL,
+                            review TEXT NOT NULL,
+                            PRIMARY KEY(session_id, unit_id))
+                    """)
             with self._tx():
                 value = _json(binding.as_dict())
                 row = self.db.execute("SELECT value FROM binding WHERE id=1").fetchone()
@@ -584,6 +616,8 @@ class DeliveryStore:
             raise ValueError("existing delivery shared-inference schema is incomplete")
         if binding.recovery_proof_public_text and "verdict_recovery_reviews" not in tables:
             raise ValueError("existing delivery recovery-review schema is incomplete")
+        if binding.independent_work and "editorial_unit_receipts" not in tables:
+            raise ValueError("existing delivery editorial-unit schema is incomplete")
         return cls(database_path, binding, _must_exist=True)
 
     def close(self) -> None:
@@ -759,7 +793,7 @@ class DeliveryStore:
         return [self.get_source(row["id"]) for row in self.db.execute("SELECT id FROM sources ORDER BY rowid")]
 
     def _accessible_sources(self, session_id: str) -> list[str]:
-        """Scope supplements to a recovery chain or the current proposal's prior approval."""
+        """Scope supplements to the finding and the session's current work."""
         recovery = self.db.execute(
             "SELECT earlier.source_id FROM recovery_evidence AS earlier "
             "JOIN verifications AS prior ON earlier.verification_id=prior.id "
@@ -796,7 +830,36 @@ class DeliveryStore:
                 (session_id,),
             )
             ids.extend(row[0] for row in inherited if row[0] not in ids)
+        if self.binding.independent_work:
+            ids.extend(source_id for source_id in self._workflow_supplements(session_id) if source_id not in ids)
         return ids
+
+    def _workflow_supplements(self, session_id: str) -> list[str]:
+        if session_id.startswith(REVISION_SESSION_PREFIX):
+            cited = self.db.execute(
+                "SELECT DISTINCT r.source_id FROM sessions AS s "
+                "JOIN verdicts AS v ON v.id=? AND v.verdict='revise' "
+                "JOIN findings AS f ON f.id=v.finding_id AND f.revision=v.finding_revision AND f.state='revise' "
+                "JOIN verifications AS judge ON judge.id=v.task_id "
+                "JOIN json_each(v.source_ids) AS sources "
+                "JOIN recovery_evidence AS r ON r.source_id=sources.value "
+                "JOIN verifications AS origin ON origin.id=r.verification_id AND origin.finding_id=f.id "
+                "WHERE s.id=? AND s.role='revision' AND NOT EXISTS ("
+                "SELECT 1 FROM verifications AS newer WHERE newer.finding_id=f.id "
+                "AND newer.finding_revision=f.revision AND newer.rowid>judge.rowid) ORDER BY r.rowid",
+                (session_id.removeprefix(REVISION_SESSION_PREFIX), session_id),
+            )
+        else:
+            cited = self.db.execute(
+                "SELECT DISTINCT r.source_id FROM verifications AS current "
+                "JOIN findings AS f ON f.id=current.finding_id AND f.revision=current.finding_revision "
+                "JOIN json_each(f.source_ids) AS sources "
+                "JOIN recovery_evidence AS r ON r.source_id=sources.value "
+                "JOIN verifications AS origin ON origin.id=r.verification_id AND origin.finding_id=f.id "
+                "WHERE current.session_id=? AND current.status='open' ORDER BY r.rowid",
+                (session_id,),
+            )
+        return [row[0] for row in cited]
 
     def list_session_sources(self, session_id: str) -> list[dict[str, Any]]:
         accessible = set(self._accessible_sources(session_id))
@@ -844,6 +907,54 @@ class DeliveryStore:
                     raise ValueError("editorial delivery requires original evidence")
                 self.db.execute("INSERT OR IGNORE INTO deliveries VALUES (?,?)", (session["id"], source_id))
 
+    def record_editorial_units(self, check: EditorialCheck, args: dict[str, Any], invocation: str) -> dict[str, Any]:
+        if not self.binding.independent_work or not check.independent_units:
+            raise ValueError("independent editorial unit receipts require the bound workflow")
+        with self._tx():
+            if self.get_session(check.session_id)["role"] != "editorial":
+                raise ValueError("unit receipts require an independent editorial session")
+            if self._editorial_turn(check, "editorial_halt") or self._editorial_turn(check, "complete"):
+                raise ValueError("editorial session already reached a terminal state")
+            self._require_editorial_delivery(check)
+            stored = self._editorial_unit_receipts(check)
+            earlier = {unit_id for unit_id, receipt in stored.items() if receipt["invocation"] != invocation}
+            accepted, rejections = check.assess_unit_submission(args, earlier)
+            for review in accepted:
+                unit_id = review["unit_id"]
+                if unit_id in stored:
+                    if stored[unit_id]["review"] != review:
+                        raise ValueError("editorial unit invocation replay differs from its saved receipt")
+                    continue
+                self.db.execute(
+                    "INSERT INTO editorial_unit_receipts VALUES (?,?,?,?)",
+                    (check.session_id, unit_id, invocation, _json(review)),
+                )
+                stored[unit_id] = {"invocation": invocation, "review": review}
+            accepted_ids, pending_ids = self._editorial_unit_status(check, stored)
+        result = {"accepted_unit_ids": accepted_ids, "pending_unit_ids": pending_ids, "rejections": rejections}
+        if not pending_ids:
+            result["unit_reviews"] = [stored[unit_id]["review"] for unit_id in accepted_ids]
+        elif not accepted:
+            result["error"] = "No remaining editorial unit passed validation. Correct only the pending units."
+        return result
+
+    def _editorial_unit_receipts(self, check: EditorialCheck) -> dict[str, dict[str, Any]]:
+        return {
+            row["unit_id"]: {"invocation": row["invocation"], "review": json.loads(row["review"])}
+            for row in self.db.execute(
+                "SELECT unit_id,invocation,review FROM editorial_unit_receipts WHERE session_id=?",
+                (check.session_id,),
+            )
+        }
+
+    @staticmethod
+    def _editorial_unit_status(check: EditorialCheck, stored: dict[str, dict[str, Any]]) -> tuple[list[str], list[str]]:
+        accepted, pending = [], []
+        for unit in check.task["units"]:
+            unit_id = unit["unit_id"]
+            (accepted if unit_id in stored else pending).append(unit_id)
+        return accepted, pending
+
     def delivered_sources(self, session_id: str) -> list[str]:
         self.get_session(session_id)
         return [
@@ -852,6 +963,20 @@ class DeliveryStore:
                 "SELECT source_id FROM deliveries WHERE session_id=? ORDER BY rowid", (session_id,)
             )
         ]
+
+    def delivered_file_ranges(self, session_id: str):
+        """Read the locations of delivered file originals for discovery navigation."""
+        self.get_session(session_id)
+        return self.db.execute(
+            "SELECT s.snapshot_side AS side, json_extract(s.metadata, '$.path') AS path, "
+            "json_extract(s.metadata, '$.start_line') AS start_line, "
+            "json_extract(s.metadata, '$.end_line') AS end_line "
+            "FROM deliveries d JOIN sources s ON s.id = d.source_id "
+            "WHERE d.session_id=? AND s.kind='original' AND s.snapshot_side IN ('base','head') "
+            "AND json_extract(s.metadata, '$.metadata.status')='available' "
+            "ORDER BY path, side, start_line, end_line",
+            (session_id,),
+        )
 
     def create_research(self, question: str, session_id: str, task_id: str | None = None) -> dict[str, Any]:
         _nonempty(question, "question")
@@ -1077,6 +1202,16 @@ class DeliveryStore:
                 same_claim = current_text == proposed_text
             if same_claim:
                 return finding
+            if self.binding.independent_work:
+                current = self.db.execute(
+                    "SELECT status FROM verifications WHERE finding_id=? AND finding_revision=? "
+                    "ORDER BY rowid DESC LIMIT 1",
+                    (finding_id, finding["revision"]),
+                ).fetchone()
+                if current and current["status"] == "paused":
+                    raise ValueError(
+                        "Challenge this paused verification with a relevant new original before drafting a revision."
+                    )
             _nonempty(same_defect_reason, "same_defect_reason")
             self._park_pending_approval(finding_id, old_outbox)
             rev = finding["revision"] + 1
@@ -1114,22 +1249,28 @@ class DeliveryStore:
             if self.binding.amendment_public_text:
                 if not source_ids:
                     raise ValueError("challenge requires original counterevidence")
-                if (
+                paused = (
                     self.binding.paragraph_editorial_public_text
                     and self.db.execute(
                         "SELECT 1 FROM verifications WHERE finding_id=? AND finding_revision=? AND status='paused'",
                         (finding_id, finding["revision"]),
                     ).fetchone()
-                ):
+                )
+                if self.binding.independent_work or paused:
+                    prior_ids = [*finding["source_ids"], *self._known_original_ids({"finding_id": finding_id})]
+                    prior_sources = (self.get_source(source_id) for source_id in dict.fromkeys(prior_ids))
+                    identity = _original_material_identity if self.binding.independent_work else lambda s: s["sha256"]
                     previous = {
-                        self.get_source(source_id)["sha256"]
-                        for source_id in [*finding["source_ids"], *self._known_original_ids({"finding_id": finding_id})]
+                        identity(source)
+                        for source in prior_sources
+                        if not self.binding.independent_work or _is_original_material(source)
                     }
                     supplied = [self.get_source(source_id) for source_id in source_ids]
                     if not any(
-                        _is_original_material(source) and source["sha256"] not in previous for source in supplied
+                        _is_original_material(source) and identity(source) not in previous for source in supplied
                     ):
-                        raise ValueError("a paused verification requires genuinely new original material")
+                        subject = "a paused verification" if paused else "challenging a finding"
+                        raise ValueError(f"{subject} requires genuinely new original material")
                 target = self.get_finding_revision(finding_id, baseline["finding_revision"]) if baseline else finding
                 claim = target["claim"]
                 original_ids = baseline["source_ids"] if baseline else []
@@ -2170,6 +2311,7 @@ class DeliveryStore:
                     {key: premise[key] for key in premise_fields} for premise in amendment["inherited_premises"]
                 ],
                 "unit_citations": unit_citations,
+                **({"independent_units": True} if self.binding.independent_work else {}),
                 "originals": [
                     {**source, "content": source["content"].decode("utf-8")}
                     for _, source in sorted(sources.items())
@@ -2192,10 +2334,21 @@ class DeliveryStore:
     def _require_paragraph_editorial_checks(self, paragraphs: Iterator[EditorialCheck]) -> None:
         objections = []
         gaps = []
+        unresolved = []
         for check in paragraphs:
             if (objections or gaps) and check.task["paragraph_id"] == "title":
                 break
-            result = self._editorial_result(check)
+            if check.independent_units and self._editorial_turn(check, "editorial_halt"):
+                self._require_editorial_delivery(check)
+                stored = self._editorial_unit_receipts(check)
+                accepted_ids, pending_ids = self._editorial_unit_status(check, stored)
+                if not pending_ids:
+                    raise ValueError("completed editorial units cannot be marked unresolved")
+                unresolved.append((check, pending_ids))
+                result = {"unit_reviews": [stored[unit_id]["review"] for unit_id in accepted_ids]}
+                check.validate_unit_reviews(result["unit_reviews"])
+            else:
+                result = self._editorial_result(check)
             conflicts = check.non_assertive_binding_conflicts(result)
             if conflicts:
                 raise EditorialTextWithheldError(
@@ -2208,7 +2361,9 @@ class DeliveryStore:
                 )
             rows = {row["unit_id"]: row for row in result["unit_reviews"]}
             for unit in check.task["units"]:
-                row = rows[unit["unit_id"]]
+                row = rows.get(unit["unit_id"])
+                if row is None:
+                    continue
                 if row["verdict"] in {"revise", "needs_evidence"}:
                     objections.append((check, row))
                 if row["verdict"] == BINDING_GAP:
@@ -2222,18 +2377,42 @@ class DeliveryStore:
         if gaps:
             check, row = gaps[0]
             raise EditorialTextWithheldError(check, {"verdict": row["verdict"], "objections": [row for _, row in gaps]})
+        if unresolved:
+            raise EditorialUnitsUnresolvedError(
+                unresolved[0][0],
+                [
+                    {
+                        "editorial_session_id": check.session_id,
+                        "paragraph_id": check.task["paragraph_id"],
+                        "pending_unit_ids": pending_ids,
+                    }
+                    for check, pending_ids in unresolved
+                ],
+            )
 
-    def _editorial_result(self, check: EditorialCheck) -> dict[str, Any]:
+    def _editorial_turn(self, check: EditorialCheck, event: str) -> dict[str, Any] | None:
         row = self.db.execute(
             "SELECT payload FROM turns WHERE id=? AND session_id=?",
-            (check.session_id + ":complete", check.session_id),
+            (check.session_id + ":" + event, check.session_id),
         ).fetchone()
-        if not row:
-            raise EditorialCheckRequiredError(check)
+        return json.loads(row[0]) if row else None
+
+    def _require_editorial_delivery(self, check: EditorialCheck) -> None:
         if set(self.delivered_sources(check.session_id)) != set(check.evidence_ids):
             raise ValueError("editorial check lacks independent original delivery")
-        result = json.loads(row[0])["result"]
+
+    def _editorial_result(self, check: EditorialCheck) -> dict[str, Any]:
+        turn = self._editorial_turn(check, "complete")
+        if not turn:
+            raise EditorialCheckRequiredError(check)
+        self._require_editorial_delivery(check)
+        result = turn["result"]
         check.validate(result)
+        if check.independent_units:
+            stored = self._editorial_unit_receipts(check)
+            accepted_ids, pending_ids = self._editorial_unit_status(check, stored)
+            if pending_ids or result["unit_reviews"] != [stored[unit_id]["review"] for unit_id in accepted_ids]:
+                raise ValueError("editorial completion requires all individually signed units")
         return result
 
     @staticmethod
@@ -2394,6 +2573,11 @@ class DeliveryStore:
                     "disputes": disputes,
                     "originals": originals,
                     "literal_checks": literal_checks,
+                    **(
+                        {"independent_units": True, "signed_graph_session_id": check.session_id}
+                        if self.binding.independent_work
+                        else {}
+                    ),
                     **({"condition_bindings": result["condition_bindings"]} if check_premises else {}),
                     **condition_objections,
                 }

@@ -93,10 +93,14 @@ With `public-text-11`, the first independent reviewer sees the exact body units 
 
 With `public-text-12`, approval after supplemental input identifies the inference and exact source excerpt that resolve the active evidence gap. The controller binds this use to the finding, its current revision, the prior verdict that opened recovery and the actual supplemental document. A supported inherited premise can supply the same inference and excerpt. The independent reviewer must sign its application to the active gap and cite the supplemental original. Ordinary approvals have no recovery step.
 
+With `public-text-13`, the independent reviewer who signs the inference graph also identifies the exact conditions in the public comment that govern each assertion. The paragraph reviewer receives these conditions, including those stated earlier in the comment. To support a factual assertion, the reviewer records its decisive premises, quotes the linked original code or the public condition that supplies each premise, and explains how the consequence follows from the code. An objection to a conditional claim must explain how its counterexample satisfies the stated conditions. A finding whose claim is too broad can return to the lead for narrower wording under the same finding ID. The controller checks quotation, source identity and delivery. The model judges whether the quotation actually proves the claim.
+
+With `public-text-14`, the paragraph reviewer can challenge a condition signed during inference review. A `revise` or `needs_evidence` decision can quote the exact signed condition and explain why the public wording asserts it as a fact or why it does not govern this assertion. The counterexample must still satisfy the other signed conditions. This path returns the disputed wording to the existing finding. A support decision cannot use a condition objection.
+
 ### Supplying material for a current finding
 
 Use the run directory, finding ID and revision, and current verdict ID from the local report. For `needs_evidence`,
-the verdict identifies the fact to establish. From `public-text-3` through `public-text-12`, the same command also accepts a current `revise`
+the verdict identifies the fact to establish. From `public-text-3` through `public-text-14`, the same command also accepts a current `revise`
 verdict when the submitter names the disputed premise of the original public text in `--disputed-premise`.
 Capture the versioned external document as UTF-8 and use the SHA-256 of its exact bytes.
 

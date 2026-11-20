@@ -18,6 +18,7 @@ DECISION_REASON_PUBLIC_TEXT_CONTRACT = "public-text-9"
 SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT = "public-text-10"
 BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT = "public-text-11"
 RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT = "public-text-12"
+DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT = "public-text-13"
 PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACTS = frozenset(
     {
         PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACT,
@@ -25,6 +26,7 @@ PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACTS = frozenset(
         SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT,
         BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT,
         RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT,
+        DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT,
     }
 )
 EDITORIAL_PUBLIC_TEXT_CONTRACTS = frozenset(
@@ -145,15 +147,27 @@ class Binding:
             SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT,
             BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT,
             RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT,
+            DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT,
         }
 
     @property
     def body_alignment_public_text(self) -> bool:
-        return self.verdict_text_contract in {BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT, RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT}
+        return self.verdict_text_contract in {
+            BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT,
+            RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT,
+            DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT,
+        }
 
     @property
     def recovery_proof_public_text(self) -> bool:
-        return self.verdict_text_contract == RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT
+        return self.verdict_text_contract in {
+            RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT,
+            DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT,
+        }
+
+    @property
+    def decisive_premise_public_text(self) -> bool:
+        return self.verdict_text_contract == DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT
 
     @property
     def revision_request_fields(self) -> tuple[str, ...]:

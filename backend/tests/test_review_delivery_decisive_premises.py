@@ -1,0 +1,286 @@
+import json
+from contextlib import closing
+
+import pytest
+
+from reviewforge.review_delivery.contracts import DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT, PUBLIC_TEXT_ENV
+from reviewforge.review_delivery.editorial import EditorialCheck
+from reviewforge.review_delivery.shared_inferences import SHARED_INFERENCE_CHECK, SHARED_INFERENCE_PARAGRAPH
+from reviewforge.review_delivery.store import DeliveryStore
+from tests.test_review_delivery_amendment_runtime import propose_update
+from tests.test_review_delivery_entry import NativeModel, Workspace, call, product, source_id, state
+from tests.test_review_delivery_proof_references import inference, support_inferences
+from tests.test_review_delivery_public_text import last_result, public_text
+
+CODE = "def parse(value):\n    return value.strip()\n"
+BROAD = {
+    "title": "Check parser inputs",
+    "body": "The deployed web adapter passes integer 5 to parse, so it raises AttributeError.",
+}
+NARROW = {
+    "title": "Check parser inputs",
+    "body": "If a caller passes the integer 5, parse receives that integer.\n\n"
+    "For that input, calling strip on the argument raises AttributeError.",
+}
+CONDITION = "If a caller passes the integer 5"
+
+
+def source_witness(premise, source_id, text):
+    return {"premise": premise, "original_excerpt": {"source_id": source_id, "text": text}}
+
+
+def support(unit, reason, checks):
+    return {"unit_reviews": [{"unit_id": unit, "verdict": "supported", "reason": reason, "premise_checks": checks}]}
+
+
+def approve(task, trigger, turn, limit="A string provides the strip method."):
+    sid = task["lead_source_ids"][0]
+    amendment = task["amendment"]
+    return call(
+        "approve_public_text",
+        {
+            "absence_claims": [],
+            "reason": "reachable",
+            "approval_basis": {
+                "reachable_trigger": "reachable",
+                "limiting_case": "limit",
+                "compatibility": "reachable",
+            },
+            "inferences": [inference("reachable", trigger, sid), inference("limit", limit, sid)],
+            "body_inferences": [
+                {
+                    "unit_id": unit["unit_id"],
+                    "inference_ids": [] if unit["text"].startswith("**Check ") else ["reachable"],
+                }
+                for unit in amendment["candidate_units"]
+            ],
+        },
+        turn,
+    )
+
+
+@pytest.fixture
+def profile(monkeypatch):
+    monkeypatch.setenv(PUBLIC_TEXT_ENV, DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT)
+    monkeypatch.setattr(
+        "reviewforge.review_delivery.integration.conversation_protocols",
+        lambda _: {"verifier": {"provider": "opencode-go", "native_history": True}},
+    )
+
+
+def test_counterexample_requires_the_frozen_condition_and_concrete_application():
+    early = {"unit_id": "candidate:2", "text": NARROW["body"].split("\n\n")[0]}
+    unit = {"unit_id": "candidate:3", "text": "For that input, parse raises ValueError."}
+    condition = {"unit_id": early["unit_id"], "text": CONDITION}
+    check = EditorialCheck(
+        {
+            "phase": SHARED_INFERENCE_PARAGRAPH,
+            "units": [unit],
+            "public_units": [early, unit],
+            "condition_bindings": [{"unit_id": unit["unit_id"], "conditions": [condition]}],
+            "disputes": [],
+            "inferences": [inference("parse", "Parse invokes strip.", "code")],
+            "body_inferences": [{"unit_id": unit["unit_id"], "inference_ids": ["parse"]}],
+            "originals": [{"id": "code", "content": CODE, "snapshot_side": "head", "metadata": {"path": "logic.py"}}],
+        }
+    )
+    objection = {
+        "unit_id": unit["unit_id"],
+        "verdict": "revise",
+        "reason": "An absent attribute raises AttributeError.",
+        "premise_ids": [],
+        "source_ids": ["code"],
+        "affected_text": "raises ValueError",
+        "counterexample": "Passing integer 5 invokes an absent strip attribute and raises AttributeError.",
+        "revision_direction": "Name AttributeError.",
+        "narrower_defect": "Integer input raises AttributeError at the strip call.",
+        "narrower_source_ids": ["code"],
+    }
+    original = source_witness("The code invokes strip", "code", "value.strip()")
+    conditional = {"premise": "The caller passes the integer 5", "public_condition": condition}
+    with pytest.raises(ValueError, match="omitted exact bound public conditions"):
+        check.validate({"unit_reviews": [{**objection, "premise_checks": [original]}]})
+    with pytest.raises(ValueError, match="concrete counterexample satisfies"):
+        check.validate({"unit_reviews": [{**objection, "premise_checks": [original, conditional]}]})
+    conditional["application"] = "The scenario passes 5 as an integer to parse."
+    wrong_location = {**conditional, "public_condition": {**condition, "unit_id": unit["unit_id"]}}
+    with pytest.raises(ValueError, match="must quote exact wording"):
+        check.validate({"unit_reviews": [{**objection, "premise_checks": [original, wrong_location]}]})
+    check.validate({"unit_reviews": [{**objection, "premise_checks": [original, conditional]}]})
+
+
+async def test_first_draft_requires_an_original_for_a_direct_code_fact(tmp_path, monkeypatch, profile):
+    claim = {"title": "Check exported values", "body": "The head assigns zero to result."}
+    proofs = []
+
+    def reviewer(messages, turn):
+        if turn == 1:
+            return call("read_source", {"path": "logic.py"}, turn)
+        if turn == 2:
+            return call("submit_finding", {"claim": claim, "source_ids": [source_id(messages)]}, turn)
+        return call("finish_review", {"summary": "Checked the exported value", "gaps": []}, turn)
+
+    def verifier(messages, turn):
+        task = json.loads(messages[1].content)
+        if task.get("phase") == SHARED_INFERENCE_CHECK:
+            assert not task["obligations"]["inherited_premises"]
+            assert task["check_decisive_premises"]
+            return call("submit_inference_check", {**support_inferences(task), "condition_bindings": []}, turn)
+        if task.get("phase") == SHARED_INFERENCE_PARAGRAPH:
+            assert remote["posts"] == 0
+            with closing(DeliveryStore.reopen(next(tmp_path.rglob("review.sqlite")))) as ledger:
+                assert ledger.get_outbox(task["finding_id"]) is None
+            (unit,) = task["units"]
+            if task["paragraph_id"] == "title":
+                return call(
+                    "submit_inference_paragraph",
+                    {"unit_reviews": [{"unit_id": unit["unit_id"], "verdict": "non_assertive"}]},
+                    turn,
+                )
+            (head,) = task["originals"]
+            proofs.append(task)
+            if len(proofs) == 1:
+                checks = []
+            elif len(proofs) == 2:
+                assert "premise_checks" in last_result(messages)["error"]
+                checks = [source_witness("Result is zero", head["id"], claim["body"])]
+            else:
+                assert "independently supplied original" in last_result(messages)["error"]
+                checks = [source_witness("The head assignment is zero", head["id"], "result = 0")]
+            return call(
+                "submit_inference_paragraph",
+                support(unit["unit_id"], "The assignment sets result to zero.", checks),
+                turn,
+            )
+        if turn == 1:
+            return call("read_saved_source", {"source_id": task["lead_source_ids"][0]}, turn)
+        return approve(task, claim["body"], turn, limit="The separate assignment to other is outside this claim.")
+
+    lead, independent = NativeModel(reviewer), NativeModel(verifier)
+    entry, remote, github = product(tmp_path, monkeypatch, lead, independent)
+    try:
+        result = await entry.run(state())
+        (verdict,) = result["verdicts"]
+        assert verdict["approved_text"] == public_text(claim)
+        assert len(proofs) == 3 and remote["posts"] == 1
+        with closing(DeliveryStore.reopen(next(tmp_path.rglob("review.sqlite")))) as ledger:
+            check = EditorialCheck(proofs[-1])
+            assert ledger.delivered_sources(check.session_id) == check.original_ids
+            (signed,) = (
+                event["payload"]["result"]
+                for event in ledger.list_turns(check.session_id)
+                if event["payload"]["type"] == "complete"
+            )
+            assert signed["unit_reviews"][0]["premise_checks"][0]["original_excerpt"]["text"] == "result = 0"
+    finally:
+        await github.close()
+
+
+async def test_undeclared_runtime_assumption_returns_to_same_finding_and_narrows(tmp_path, monkeypatch, profile):
+    monkeypatch.setattr(Workspace, "read_bytes", lambda *_: CODE.encode())
+    primary_steps = {}
+    paragraph_packets = []
+
+    def reviewer(messages, turn):
+        if turn == 1:
+            return call("read_source", {"path": "logic.py"}, turn)
+        if turn == 2:
+            return call("submit_finding", {"claim": BROAD, "source_ids": [source_id(messages)]}, turn)
+        if turn == 3:
+            assert remote["posts"] == 0
+            previous = last_result(messages)
+            assert previous["verification"]["verdict"] == "revise"
+            assert "deployed web adapter" in previous["verification"]["revision_request"]["affected_text"]
+            return propose_update(
+                previous,
+                NARROW,
+                previous["verification"]["source_ids"][0],
+                "Limit the claim to callers passing an integer.",
+                turn,
+            )
+        return call("finish_review", {"summary": "Checked the parser", "gaps": []}, turn)
+
+    def verifier(messages, turn):
+        task = json.loads(messages[1].content)
+        phase = task.get("phase")
+        if phase == SHARED_INFERENCE_CHECK:
+            assert not task["obligations"]["inherited_premises"]
+            conditions = []
+            if task["finding_revision"] == 2:
+                _, early, consequence = task["units"]
+                conditions = [
+                    {"unit_id": unit["unit_id"], "conditions": [{"unit_id": early["unit_id"], "text": CONDITION}]}
+                    for unit in (early, consequence)
+                ]
+            return call("submit_inference_check", {**support_inferences(task), "condition_bindings": conditions}, turn)
+        if phase == SHARED_INFERENCE_PARAGRAPH:
+            assert remote["posts"] == 0
+            with closing(DeliveryStore.reopen(next(tmp_path.rglob("review.sqlite")))) as ledger:
+                assert ledger.get_outbox(task["finding_id"]) is None
+            paragraph_packets.append(task)
+            (unit,) = task["units"]
+            if task["paragraph_id"] == "title":
+                return call(
+                    "submit_inference_paragraph",
+                    {"unit_reviews": [{"unit_id": unit["unit_id"], "verdict": "non_assertive"}]},
+                    turn,
+                )
+            sid = task["originals"][0]["id"]
+            if task["finding_revision"] == 1:
+                row = {
+                    "unit_id": unit["unit_id"],
+                    "verdict": "revise",
+                    "reason": "The parser implementation cannot establish the web adapter's inputs.",
+                    "premise_ids": [],
+                    "affected_text": "The deployed web adapter passes integer 5 to parse",
+                    "source_ids": [sid],
+                    "counterexample": "The deployed adapter could pass a string.",
+                    "revision_direction": "Describe the failure only for an explicitly conditional integer input.",
+                    "narrower_defect": "An integer argument raises AttributeError when parse calls strip.",
+                    "narrower_source_ids": [sid],
+                    "premise_checks": [{"premise": "The deployed adapter supplies integer 5", "missing": True}],
+                }
+                return call("submit_inference_paragraph", {"unit_reviews": [row]}, turn)
+            (binding,) = task["condition_bindings"]
+            (condition,) = binding["conditions"]
+            checks = [{"premise": "The supplied value is the integer 5", "public_condition": condition}]
+            if task["paragraph_id"] == "body:2":
+                assert condition["unit_id"] != unit["unit_id"]
+                later_passes = sum(packet["paragraph_id"] == "body:2" for packet in paragraph_packets)
+                if later_passes > 1:
+                    assert "linked original_excerpt" in last_result(messages)["error"]
+                    checks.append(
+                        source_witness("The function calls the argument's strip method", sid, "value.strip()")
+                    )
+                reason = "Under the stated input, the return expression calls strip on an integer."
+            else:
+                checks.append(source_witness("The function binds the argument to value", sid, "def parse(value):"))
+                reason = "The function's value parameter receives the supplied integer."
+            return call(
+                "submit_inference_paragraph",
+                support(unit["unit_id"], reason, checks),
+                turn,
+            )
+        revision = task["revision"]
+        primary_steps[revision] = primary_steps.get(revision, 0) + 1
+        if primary_steps[revision] == 1:
+            return call("read_saved_source", {"source_id": task["lead_source_ids"][0]}, turn)
+        return approve(task, "An integer input raises AttributeError at the strip call.", turn)
+
+    lead, independent = NativeModel(reviewer), NativeModel(verifier)
+    entry, remote, github = product(tmp_path, monkeypatch, lead, independent)
+    try:
+        result = await entry.run(state())
+        first, final = result["verdicts"]
+        assert (first["verdict"], final["verdict"]) == ("revise", "accept")
+        assert first["finding_id"] == final["finding_id"]
+        assert (first["finding_revision"], final["finding_revision"]) == (1, 2)
+        assert final["approved_text"] == public_text(NARROW)
+        assert [task["paragraph_id"] for task in paragraph_packets] == ["body:1", "body:1", "body:2", "body:2", "title"]
+        assert remote["posts"] == 1 and remote["patches"] == 0
+        assert remote["comments"][0]["body"].startswith(public_text(NARROW))
+        lead._forbidden = independent._forbidden = True
+        assert (await entry.run(state()))["verdicts"] == result["verdicts"]
+        assert remote["posts"] == 1
+    finally:
+        await github.close()

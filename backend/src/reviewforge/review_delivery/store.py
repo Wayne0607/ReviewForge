@@ -2366,6 +2366,7 @@ class DeliveryStore:
                     if target and self.binding.body_alignment_public_text
                     else {}
                 ),
+                **({"check_decisive_premises": True} if target and self.binding.decisive_premise_public_text else {}),
             }
         )
         result = self._editorial_result(check)
@@ -2382,6 +2383,11 @@ class DeliveryStore:
                     "disputes": disputes,
                     "originals": originals,
                     "literal_checks": literal_checks,
+                    **(
+                        {"condition_bindings": result["condition_bindings"]}
+                        if self.binding.decisive_premise_public_text
+                        else {}
+                    ),
                 }
             )
             mechanism_ids = (

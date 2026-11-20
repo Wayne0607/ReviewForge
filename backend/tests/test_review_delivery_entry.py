@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -15,8 +16,9 @@ from pydantic import PrivateAttr
 from reviewforge.core.config import PipelineV4Config, ReviewForgeConfig
 from reviewforge.core.state import StateStore
 from reviewforge.engine.orchestrator import Orchestrator
-from reviewforge.review_delivery.contracts import Binding
+from reviewforge.review_delivery.contracts import PUBLIC_TEXT_ENV, RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT, Binding
 from reviewforge.review_delivery.integration import _recover_corrections
+from reviewforge.review_delivery.runtime import REPEATED_VERDICT_FAILURE_PAUSED, DeliveryRuntime
 from reviewforge.review_delivery.store import DeliveryStore
 from reviewforge.tools.github_api import GitHubClient
 
@@ -310,6 +312,126 @@ async def test_model_transport_failure_preserves_delivered_finding_and_pending_r
         assert resumed["status"] == "completed", resumed["runtime"]
         assert resumed["comments_sent"] == remote["posts"] == 1
         assert resumed["metrics"]["usage"]["unknown_usage_requests"] == 1
+    finally:
+        await github.close()
+
+
+async def _open_verification(entry):
+    initial = await entry.run(state())
+    assert initial["status"] == "completed" and not initial["findings"]
+    database = Path(initial["report_path"]).with_name("review.sqlite")
+    with closing(DeliveryStore.reopen(database)) as store:
+        (lead,) = store.list_sessions()
+        finding = store.create_finding({"title": "Result changes", "body": "The new result is zero."}, [], lead["id"])
+        verifier = store.create_session("verifier")
+        task = store.create_verification(finding["id"], verifier["id"])
+    return database, task
+
+
+def _finish_without_findings(_messages, turn):
+    return call("finish_review", {"summary": "Checked the change", "gaps": []}, turn)
+
+
+def _invalid_verdict(_messages, turn):
+    response = call("submit_verdict", {"verdict": "invalid", "inferences": []}, turn)
+    response.content = [{"type": "text", "text": f"Attempt {turn}"}]
+    return response
+
+
+@pytest.mark.parametrize("interrupt_pause", [False, True], ids=["ordinary", "after-third-exchange"])
+async def test_identical_v12_verdict_failures_pause_without_restart_sampling(tmp_path, monkeypatch, interrupt_pause):
+    monkeypatch.setenv(PUBLIC_TEXT_ENV, RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT)
+    lead, verifier = NativeModel(_finish_without_findings), NativeModel(_invalid_verdict)
+    entry, remote, github = product(tmp_path, monkeypatch, lead, verifier)
+    try:
+        database, task = await _open_verification(entry)
+        lead._forbidden = True
+        with monkeypatch.context() as crash:
+            if interrupt_pause:
+
+                def fail_before_pause(*_args):
+                    raise RuntimeError("interrupted before persisting the pause")
+
+                crash.setattr(DeliveryRuntime, "_save_completion", fail_before_pause)
+            first = await entry.run(state())
+        assert first["status"] == "partial" and len(verifier._inputs) == 3
+        requests = first["metrics"]["usage"]["physical_requests"]
+        with closing(DeliveryStore.reopen(database)) as store:
+            assert store.get_verification(task["id"])["status"] == ("open" if interrupt_pause else "paused")
+            last = store.list_turns(task["session_id"])[-1]["payload"]
+            assert last["type"] == ("exchange_done" if interrupt_pause else "complete")
+        verifier._forbidden = True
+
+        reopened = await entry.run(state())
+        assert reopened["status"] == "partial" and "error" not in reopened["runtime"]
+        (unresolved,) = reopened["runtime"]["unresolved_verifications"]
+        assert unresolved["status"] == "paused" and unresolved["id"] == task["id"]
+        pause = unresolved["pause"]
+        assert pause["error_code"] == REPEATED_VERDICT_FAILURE_PAUSED and pause["session_id"] == task["session_id"]
+        assert len(pause["failed_request_ids"]) == 3
+        assert len(pause["errors"]) == 1 and pause["errors"][0].startswith("invalid tool arguments")
+        assert not reopened["verdicts"] and not reopened["deliveries"] and remote["posts"] == 0
+        assert reopened["metrics"]["usage"]["physical_requests"] == requests
+
+        stable = database.read_bytes()
+        assert (await entry.run(state()))["runtime"] == reopened["runtime"]
+        assert database.read_bytes() == stable
+    finally:
+        await github.close()
+
+
+async def test_v12_verification_can_resume_after_valid_read_and_unanswered_request(tmp_path, monkeypatch):
+    monkeypatch.setenv(PUBLIC_TEXT_ENV, RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT)
+
+    def review(messages, turn):
+        if turn < 3:
+            return _invalid_verdict(messages, turn)
+        if turn == 3:
+            return call("read_source", {"path": "logic.py"}, turn)
+        if turn == 4:
+            raise httpx.ReadError("offline injected verifier interruption")
+        if turn == 6:
+            packet = json.loads(messages[1].content)
+            assert packet["phase"] == "shared_inference_check" and not packet["inferences"]
+            return call(
+                "submit_inference_check",
+                {
+                    "verdict": "supported",
+                    "inference_checks": [],
+                    "supported_use_ids": [use["use_id"] for use in packet["uses"]],
+                },
+                turn,
+            )
+        assert turn == 5
+        return call(
+            "submit_verdict",
+            {
+                "verdict": "needs_evidence",
+                "source_ids": [source_id(messages)],
+                "inferences": [],
+                "missing_fact": "What result this caller expects.",
+                "recovery_condition": "Supply the caller contract.",
+            },
+            turn,
+        )
+
+    lead, verifier = NativeModel(_finish_without_findings), NativeModel(review)
+    entry, remote, github = product(tmp_path, monkeypatch, lead, verifier)
+    try:
+        database, task = await _open_verification(entry)
+        lead._forbidden = True
+        interrupted = await entry.run(state())
+        assert interrupted["runtime"]["error"]["message"] == "offline injected verifier interruption"
+        with closing(DeliveryStore.reopen(database)) as store:
+            last = store.list_turns(task["session_id"])[-1]["payload"]
+            assert last["type"] == "request" and store.get_verification(task["id"])["status"] == "open"
+        resumed = await entry.run(state())
+        (verdict,) = resumed["verdicts"]
+        assert verdict["verdict"] == "needs_evidence" and verdict["task_id"] == task["id"]
+        with closing(DeliveryStore.reopen(database)) as store:
+            events = [row["payload"] for row in store.list_turns(task["session_id"])]
+            assert [e for e in events if e["type"] == "request"][-1] == last
+        assert len(verifier._inputs) == 6 and not resumed["deliveries"] and remote["posts"] == 0
     finally:
         await github.close()
 

@@ -94,6 +94,7 @@ from .tools import (
 
 VERDICT_ACTIONS = {"submit_verdict", "approve_public_text", "request_finding_revision"}
 EDITORIAL_VERIFICATION_PAUSED = "editorial_verification_paused"
+REPEATED_VERDICT_FAILURE_PAUSED = "repeated_verdict_failure_paused"
 
 
 def _json(value: Any) -> str:
@@ -146,6 +147,41 @@ def _visible(response: AIMessage) -> AIMessage:
         tool_calls=response.tool_calls or [],
         invalid_tool_calls=response.invalid_tool_calls or [],
     )
+
+
+def _verdict_batch(calls):
+    return bool(calls) and all(call["name"] in VERDICT_ACTIONS for call in calls)
+
+
+def _repeated_failed_verdict_batch(events):
+    """Use complete exchanges only. A request awaiting its response still resumes normally."""
+    if not events or events[-1]["type"] != "exchange_done":
+        return None
+    recent = [event["request_id"] for event in events if event["type"] == "exchange_done"][-3:]
+    if len(recent) != 3:
+        return None
+    responses = {}
+    receipts = {request_id: [] for request_id in recent}
+    for event in events:
+        request_id = event.get("request_id")
+        if request_id not in receipts:
+            continue
+        if event["type"] == "response":
+            responses[request_id] = event["message"][0]["data"]
+        elif event["type"] == "receipt":
+            receipts[request_id].append(event)
+    batches = []
+    for request_id in recent:
+        response = responses.get(request_id, {})
+        calls = response.get("tool_calls", [])
+        results = receipts[request_id]
+        if not _verdict_batch(calls) or len(results) != len(calls) or any(receipt["ok"] for receipt in results):
+            return None
+        batches.append([{"name": call["name"], "args": call.get("args")} for call in calls])
+    if batches[0] == batches[1] == batches[2]:
+        errors = (str(receipt["result"]["error"])[:300] for receipt in receipts[recent[-1]])
+        return {"failed_request_ids": recent, "errors": list(dict.fromkeys(errors))[:3]}
+    return None
 
 
 class DeliveryRuntime:
@@ -485,7 +521,10 @@ class DeliveryRuntime:
         }
 
     def _session_result(self, role, task_id, result):
-        if role == "verifier" and result.get("error_code") == EDITORIAL_VERIFICATION_PAUSED:
+        if role == "verifier" and result.get("error_code") in {
+            EDITORIAL_VERIFICATION_PAUSED,
+            REPEATED_VERDICT_FAILURE_PAUSED,
+        }:
             self.store.pause_verification(task_id)
         return result
 
@@ -705,6 +744,7 @@ class DeliveryRuntime:
                 "There is one opportunity. All other proposal fields stay fixed."
             )
         model = self.models[model_role].bind_tools(self._session_specs(role, editorial_check), tool_choice="auto")
+        durable_verdict_pause = role == "verifier" and self.store.binding.recovery_proof_public_text
         failed = None
         failures = sum(event["type"] == "exchange_done" for event in self._events(session)) if editorial_check else 0
         while True:
@@ -712,6 +752,19 @@ class DeliveryRuntime:
             completed = next((e for e in reversed(events) if e.get("type") in {"complete", "editorial_halt"}), None)
             if completed:
                 return self._session_result(role, task_id, completed["result"])
+            failed_batch = _repeated_failed_verdict_batch(events) if durable_verdict_pause else None
+            if failed_batch:
+                result = {
+                    "status": "partial",
+                    "error_code": REPEATED_VERDICT_FAILURE_PAUSED,
+                    "reason": "repeated identical failed verdict tool batch",
+                    "verification_id": task_id,
+                    "session_id": session,
+                    "recovery": "Use the finding workflow with a substantive new draft or relevant new evidence.",
+                    **failed_batch,
+                }
+                self._save_completion(session, result, editorial_check)
+                return self._session_result(role, task_id, result)
             if editorial_check and failures >= 3:
                 result = {"status": "partial", "reason": "editorial decision failed validation"}
                 self._append(session, {"type": "editorial_halt", "result": result}, "editorial_halt")
@@ -948,6 +1001,9 @@ class DeliveryRuntime:
             if cycle and cycle["status"] == "halt":
                 return self._cycle_result(session)
             if all_failed:
+                if durable_verdict_pause and _verdict_batch(calls):
+                    failures, failed = 0, None
+                    continue
                 failures = failures + 1 if editorial_check or failed == calls_signature else 1
                 failed = calls_signature
                 if failures >= 3:

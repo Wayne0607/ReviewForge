@@ -3,7 +3,12 @@ from contextlib import closing
 
 import pytest
 
-from reviewforge.review_delivery.contracts import DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT, PUBLIC_TEXT_ENV, Binding
+from reviewforge.review_delivery.contracts import (
+    CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT,
+    DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT,
+    PUBLIC_TEXT_ENV,
+    Binding,
+)
 from reviewforge.review_delivery.editorial import EditorialCheck, EditorialCheckRequiredError
 from reviewforge.review_delivery.shared_inferences import SHARED_INFERENCE_CHECK, SHARED_INFERENCE_PARAGRAPH
 from reviewforge.review_delivery.store import DeliveryStore
@@ -24,6 +29,8 @@ NARROW = {
     "For that input, calling strip on the argument raises AttributeError.",
 }
 CONDITION = "If a caller passes the integer 5"
+FEATURE_CONDITION = "When the parser feature is enabled"
+DEPLOYED_ASSERTION = "the deployed web adapter passes integer 5 to parse"
 
 
 def source_witness(premise, source_id, text):
@@ -108,6 +115,50 @@ def test_counterexample_requires_the_frozen_condition_and_concrete_application()
     with pytest.raises(ValueError, match="must quote exact wording"):
         check.validate({"unit_reviews": [{**objection, "premise_checks": [original, wrong_location]}]})
     check.validate({"unit_reviews": [{**objection, "premise_checks": [original, conditional]}]})
+
+    mistaken_condition = {"unit_id": unit["unit_id"], "text": "parse raises ValueError"}
+    disputed = {**mistaken_condition, "reason": "This is the consequence under test."}
+    signed = [condition, mistaken_condition]
+    task = {**check.task, "condition_bindings": [{"unit_id": unit["unit_id"], "conditions": signed}]}
+    revised = {**objection, "premise_checks": [original, conditional], "condition_objections": [disputed]}
+    with pytest.raises(ValueError, match="only accepted.*under this contract"):
+        EditorialCheck(task).effective_result({"unit_reviews": [revised]})
+    upgraded = EditorialCheck({**task, "allow_condition_objections": True})
+    assert upgraded.effective_result({"unit_reviews": [revised]}) == {"unit_reviews": [revised]}
+    legacy = {key: value for key, value in revised.items() if key != "premise_ids"}
+    legacy["original_excerpts"] = [original["original_excerpt"]]
+    with pytest.raises(ValueError, match="Missing fields premise_ids.*Unexpected fields original_excerpts") as receipt:
+        upgraded.validate({"unit_reviews": [legacy]})
+    assert "Keep premise_checks" in str(receipt.value)
+    assert "Use condition_objections" in str(receipt.value)
+    with pytest.raises(ValueError, match="omitted exact bound public conditions"):
+        upgraded.validate({"unit_reviews": [{**revised, "premise_checks": [original]}]})
+    with pytest.raises(ValueError, match="distinct signed condition"):
+        upgraded.validate(
+            {"unit_reviews": [{**revised, "condition_objections": [{**disputed, "unit_id": early["unit_id"]}]}]}
+        )
+    with pytest.raises(ValueError, match="reason for each disputed binding"):
+        upgraded.validate({"unit_reviews": [{**revised, "condition_objections": [{**disputed, "reason": " "}]}]})
+    with pytest.raises(ValueError, match="only accepted in a revise or needs_evidence"):
+        upgraded.validate({"unit_reviews": [{**revised, "verdict": "supported"}]})
+    assigned = {
+        "premise": "False type of error",
+        "public_condition": mistaken_condition,
+        "application": "Claimed in the scenario.",
+    }
+    with pytest.raises(ValueError, match="cannot both apply and object"):
+        upgraded.validate({"unit_reviews": [{**revised, "premise_checks": [*revised["premise_checks"], assigned]}]})
+    missing_evidence = {
+        **{
+            key: revised[key]
+            for key in ("unit_id", "reason", "affected_text", "source_ids", "premise_ids", "condition_objections")
+        },
+        "verdict": "needs_evidence",
+        "missing_fact": "Which exception is raised by this deployment's adapter.",
+        "recovery_condition": "Supply an original adapter trace for integer inputs.",
+        "premise_checks": [original, {key: value for key, value in conditional.items() if key != "application"}],
+    }
+    assert upgraded.effective_result({"unit_reviews": [missing_evidence]}) == {"unit_reviews": [missing_evidence]}
 
 
 def test_retaining_an_earlier_approval_requires_at_least_one_exact_assertion(tmp_path):
@@ -248,8 +299,15 @@ async def test_first_draft_requires_an_original_for_a_direct_code_fact(tmp_path,
         await github.close()
 
 
-async def test_undeclared_runtime_assumption_returns_to_same_finding_and_narrows(tmp_path, monkeypatch, profile):
+@pytest.mark.parametrize("object_false_condition", [False, True], ids=["v13", "v14"])
+async def test_undeclared_runtime_assumption_returns_to_same_finding_and_narrows(
+    tmp_path, monkeypatch, profile, object_false_condition
+):
     monkeypatch.setattr(Workspace, "read_bytes", lambda *_: CODE.encode())
+    broad = BROAD
+    if object_false_condition:
+        monkeypatch.setenv(PUBLIC_TEXT_ENV, CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT)
+        broad = {**BROAD, "body": f"{FEATURE_CONDITION}, {DEPLOYED_ASSERTION}, so it raises AttributeError."}
     primary_steps = {}
     paragraph_packets = []
 
@@ -257,7 +315,7 @@ async def test_undeclared_runtime_assumption_returns_to_same_finding_and_narrows
         if turn == 1:
             return call("read_source", {"path": "logic.py"}, turn)
         if turn == 2:
-            return call("submit_finding", {"claim": BROAD, "source_ids": [source_id(messages)]}, turn)
+            return call("submit_finding", {"claim": broad, "source_ids": [source_id(messages)]}, turn)
         if turn == 3:
             assert remote["posts"] == 0
             previous = last_result(messages)
@@ -277,6 +335,7 @@ async def test_undeclared_runtime_assumption_returns_to_same_finding_and_narrows
         phase = task.get("phase")
         if phase == SHARED_INFERENCE_CHECK:
             assert not task["obligations"]["inherited_premises"]
+            assert task.get("allow_condition_objections", False) == object_false_condition
             conditions = []
             if task["finding_revision"] == 2:
                 _, early, consequence = task["units"]
@@ -284,9 +343,21 @@ async def test_undeclared_runtime_assumption_returns_to_same_finding_and_narrows
                     {"unit_id": unit["unit_id"], "conditions": [{"unit_id": early["unit_id"], "text": CONDITION}]}
                     for unit in (early, consequence)
                 ]
+            elif object_false_condition:
+                _, affected = task["units"]
+                identity = affected["unit_id"]
+                conditions = [
+                    {
+                        "unit_id": identity,
+                        "conditions": [
+                            {"unit_id": identity, "text": phrase} for phrase in (FEATURE_CONDITION, DEPLOYED_ASSERTION)
+                        ],
+                    }
+                ]
             return call("submit_inference_check", {**support_inferences(task), "condition_bindings": conditions}, turn)
         if phase == SHARED_INFERENCE_PARAGRAPH:
             assert remote["posts"] == 0
+            assert task.get("allow_condition_objections", False) == object_false_condition
             with closing(DeliveryStore.reopen(next(tmp_path.rglob("review.sqlite")))) as ledger:
                 assert ledger.get_outbox(task["finding_id"]) is None
             paragraph_packets.append(task)
@@ -304,7 +375,7 @@ async def test_undeclared_runtime_assumption_returns_to_same_finding_and_narrows
                     "verdict": "revise",
                     "reason": "The parser implementation cannot establish the web adapter's inputs.",
                     "premise_ids": [],
-                    "affected_text": "The deployed web adapter passes integer 5 to parse",
+                    "affected_text": "deployed web adapter passes integer 5 to parse",
                     "source_ids": [sid],
                     "counterexample": "The deployed adapter could pass a string.",
                     "revision_direction": "Describe the failure only for an explicitly conditional integer input.",
@@ -312,6 +383,23 @@ async def test_undeclared_runtime_assumption_returns_to_same_finding_and_narrows
                     "narrower_source_ids": [sid],
                     "premise_checks": [{"premise": "The deployed adapter supplies integer 5", "missing": True}],
                 }
+                if object_false_condition:
+                    (binding,) = task["condition_bindings"]
+                    true_condition, false_condition = binding["conditions"]
+                    row["condition_objections"] = [
+                        {
+                            **false_condition,
+                            "reason": "The adapter's behavior is asserted while the feature is enabled.",
+                        }
+                    ]
+                    row["counterexample"] = "With the parser feature enabled, the deployed adapter could pass a string."
+                    row["premise_checks"].append(
+                        {
+                            "premise": "The parser feature is enabled.",
+                            "public_condition": true_condition,
+                            "application": "The feature stays enabled in the proposed counterexample.",
+                        }
+                    )
                 return call("submit_inference_paragraph", {"unit_reviews": [row]}, turn)
             (binding,) = task["condition_bindings"]
             (condition,) = binding["conditions"]
@@ -356,6 +444,15 @@ async def test_undeclared_runtime_assumption_returns_to_same_finding_and_narrows
         assert [task["paragraph_id"] for task in paragraph_packets] == ["body:1", "body:1", "body:2", "body:2", "title"]
         assert remote["posts"] == 1 and remote["patches"] == 0
         assert remote["comments"][0]["body"].startswith(public_text(NARROW))
+        if object_false_condition:
+            check = EditorialCheck(paragraph_packets[0])
+            with closing(DeliveryStore.reopen(next(tmp_path.rglob("review.sqlite")))) as ledger:
+                (decision,) = (
+                    event["payload"]["result"]
+                    for event in ledger.list_turns(check.session_id)
+                    if event["payload"]["type"] == "complete"
+                )
+                assert decision["unit_reviews"][0]["condition_objections"][0]["text"] == DEPLOYED_ASSERTION
         lead._forbidden = independent._forbidden = True
         assert (await entry.run(state()))["verdicts"] == result["verdicts"]
         assert remote["posts"] == 1

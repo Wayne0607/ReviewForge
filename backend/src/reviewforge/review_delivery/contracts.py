@@ -19,6 +19,7 @@ SHARED_INFERENCE_PUBLIC_TEXT_CONTRACT = "public-text-10"
 BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT = "public-text-11"
 RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT = "public-text-12"
 DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT = "public-text-13"
+CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT = "public-text-14"
 PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACTS = frozenset(
     {
         PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACT,
@@ -27,6 +28,7 @@ PARAGRAPH_EDITORIAL_PUBLIC_TEXT_CONTRACTS = frozenset(
         BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT,
         RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT,
         DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT,
+        CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT,
     }
 )
 EDITORIAL_PUBLIC_TEXT_CONTRACTS = frozenset(
@@ -148,6 +150,7 @@ class Binding:
             BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT,
             RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT,
             DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT,
+            CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT,
         }
 
     @property
@@ -156,6 +159,7 @@ class Binding:
             BODY_ALIGNMENT_PUBLIC_TEXT_CONTRACT,
             RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT,
             DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT,
+            CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT,
         }
 
     @property
@@ -163,11 +167,19 @@ class Binding:
         return self.verdict_text_contract in {
             RECOVERY_PROOF_PUBLIC_TEXT_CONTRACT,
             DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT,
+            CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT,
         }
 
     @property
     def decisive_premise_public_text(self) -> bool:
-        return self.verdict_text_contract == DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT
+        return self.verdict_text_contract in {
+            DECISIVE_PREMISE_PUBLIC_TEXT_CONTRACT,
+            CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT,
+        }
+
+    @property
+    def condition_objection_public_text(self) -> bool:
+        return self.verdict_text_contract == CONDITION_OBJECTION_PUBLIC_TEXT_CONTRACT
 
     @property
     def revision_request_fields(self) -> tuple[str, ...]:

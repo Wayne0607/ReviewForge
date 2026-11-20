@@ -13,6 +13,13 @@ it, even across paragraphs. List all parts needed for a compound condition. Keep
 conditions and conditions stated only in an inference out of this list. Use [] when there are
 no expressed conditions. Your bindings will accompany the paragraph check."""
 
+CONDITION_BINDING_SCOPE_PROMPT = """
+
+A factual statement about what exists or occurs is an assertion to substantiate. Do not turn it
+into an assumed condition because a conclusion depends on it. Bind only wording that expressly
+limits the assertion being checked. The independent paragraph reviewer can object to a misclassified
+binding when withholding the paragraph."""
+
 DECISIVE_PREMISES_PROMPT = """
 
 For each factual unit, identify the premises whose failure would change the conclusion.
@@ -38,6 +45,16 @@ the stated conditions, support the conditional claim even when a particular depl
 inputs are unknown. Leave governing_conditions empty or omit it; use premise_checks instead.
 Non-assertive and binding_gap rows retain their original shapes."""
 
+CONDITION_OBJECTIONS_PROMPT = """
+
+One exception to copying each signed binding into premise_checks: if a bound phrase does not
+actually limit this assertion, you may object to it on a revise or needs_evidence row. In
+condition_objections, copy the exact unit_id and text from this row's condition_bindings and
+explain in reason why those words do not govern the assertion. A factual assertion to substantiate
+cannot become an assumed fact by being bound to itself. Keep the disputed phrase out of
+premise_checks.public_condition. Every other signed condition still applies and each revise
+counterexample must satisfy them. An objection cannot support the paragraph."""
+
 PUBLIC_CONDITION = {
     "type": "object",
     "properties": {"unit_id": STR, "text": STR},
@@ -51,6 +68,17 @@ CONDITION_BINDINGS = {
         "type": "object",
         "properties": {"unit_id": STR, "conditions": {"type": "array", "minItems": 1, "items": PUBLIC_CONDITION}},
         "required": ["unit_id", "conditions"],
+        "additionalProperties": False,
+    },
+}
+
+CONDITION_OBJECTIONS = {
+    "type": "array",
+    "minItems": 1,
+    "items": {
+        "type": "object",
+        "properties": {**PUBLIC_CONDITION["properties"], "reason": STR},
+        "required": [*PUBLIC_CONDITION["required"], "reason"],
         "additionalProperties": False,
     },
 }
@@ -112,6 +140,27 @@ def validate_condition_bindings(result, units):
         covered.add(unit_id)
 
 
+def _condition_objections(task, row, required_conditions):
+    if "condition_objections" not in row:
+        return set()
+    unit_id = row["unit_id"]
+    if not task.get("allow_condition_objections") or row["verdict"] not in {"revise", "needs_evidence"}:
+        raise ValueError(
+            f"{unit_id} condition_objections are only accepted in a revise or needs_evidence decision "
+            "under this contract"
+        )
+    objections = row["condition_objections"]
+    locations = {_condition_location(objection) for objection in objections}
+    if not locations or len(locations) != len(objections) or not locations.issubset(required_conditions):
+        raise ValueError(
+            f"{unit_id} condition_objections must each quote a distinct signed condition for this unit; "
+            f"available conditions {sorted(required_conditions)}"
+        )
+    if any(not objection["reason"].strip() for objection in objections):
+        raise ValueError(f"{unit_id} condition_objections require a reason for each disputed binding")
+    return locations
+
+
 def validate_decisive_premises(task, row, linked_inference_ids):
     unit_id, verdict = row["unit_id"], row["verdict"]
     required_conditions = {
@@ -120,6 +169,7 @@ def validate_decisive_premises(task, row, linked_inference_ids):
         if entry["unit_id"] == unit_id
         for condition in entry["conditions"]
     }
+    objected_conditions = _condition_objections(task, row, required_conditions)
     if verdict == "non_assertive":
         if required_conditions or "premise_checks" in row:
             raise ValueError(f"{unit_id} cannot skip a bound condition or include premise_checks as non_assertive")
@@ -162,7 +212,9 @@ def validate_decisive_premises(task, row, linked_inference_ids):
             if verdict == "revise" and not check.get("application", "").strip():
                 raise ValueError(f"{unit_id} explain how the concrete counterexample satisfies each public_condition")
             conditions.add(location)
-    if required_conditions - conditions:
-        raise ValueError(f"{unit_id} omitted exact bound public conditions {sorted(required_conditions - conditions)}")
+    if conflicting := objected_conditions & conditions:
+        raise ValueError(f"{unit_id} cannot both apply and object to public conditions {sorted(conflicting)}")
+    if omitted := required_conditions - conditions - objected_conditions:
+        raise ValueError(f"{unit_id} omitted exact bound public conditions {sorted(omitted)}")
     if verdict == "supported" and not any("original_excerpt" in check for check in checks):
         raise ValueError(f"{unit_id} supported requires an exact linked original_excerpt establishing the consequence")

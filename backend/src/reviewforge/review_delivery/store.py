@@ -2300,6 +2300,11 @@ class DeliveryStore:
             raise ValueError(
                 "body_inferences must link at least one exact assertion in the public text to its evidence"
             )
+        condition_objections = (
+            {"allow_condition_objections": True}
+            if check_premises and self.binding.condition_objection_public_text
+            else {}
+        )
         nodes = {item["inference_id"]: item for item in inferences}
         if verdict == "accept":
             basis = fields["approval_basis"]["reachable_trigger"]
@@ -2372,6 +2377,7 @@ class DeliveryStore:
                     else {}
                 ),
                 **({"check_decisive_premises": True} if check_premises else {}),
+                **condition_objections,
             }
         )
         result = self._editorial_result(check)
@@ -2389,6 +2395,7 @@ class DeliveryStore:
                     "originals": originals,
                     "literal_checks": literal_checks,
                     **({"condition_bindings": result["condition_bindings"]} if check_premises else {}),
+                    **condition_objections,
                 }
             )
             mechanism_ids = (

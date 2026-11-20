@@ -96,7 +96,9 @@ For recovery_review.inference_id, decide whether the exact supplied excerpt and 
 with their provenance, directly establish the active missing fact or disputed premise for
 the frozen finding revision. Check authority and applicability, including the prior revision
 objection when present. A title or name alone does not establish the fact. Review this use
-separately from code reachability and every inherited premise, including a reused proof."""
+separately from code reachability and every inherited premise, including a reused proof.
+Include the supplement's source ID in the inference check when supporting this use. In an
+objection, name this use ID and quote the affected words of its inference."""
 
 _INFERENCE = {
     "type": "object",
@@ -423,9 +425,16 @@ def validate_inference_decision(task: dict, result: dict, evidence_ids: list[str
             raise ValueError("support requires exactly one cited check for every frozen inference ID")
         if len(supported) != len(uses) or set(supported) != uses.keys():
             raise ValueError(f"support requires every exact formal use once; available IDs {sorted(uses)}")
+        recovery = task.get("obligations", {}).get("recovery_review")
         for row in rows:
             if not row["source_ids"] or not set(row["source_ids"]).issubset(by_id[row["inference_id"]]["source_ids"]):
                 raise ValueError(f"inference {row['inference_id']} requires evidence from that inference's cited scope")
+            if (
+                recovery
+                and row["inference_id"] == recovery["inference_id"]
+                and recovery["source_id"] not in row["source_ids"]
+            ):
+                raise ValueError(f"the independent {RECOVERY_REVIEW_USE} check must cite {recovery['source_id']}")
     else:
         conflicts = [key for key in ("inference_checks", "supported_use_ids") if result.get(key)]
         if conflicts:

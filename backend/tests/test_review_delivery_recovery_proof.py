@@ -165,8 +165,18 @@ async def test_active_recovery_uses_an_independently_signed_proof(tmp_path, monk
                     )
                 if len(graph) == 1:
                     answer["supported_use_ids"].remove(RECOVERY_REVIEW_USE)
-                else:
+                elif len(graph) == 2:
                     assert "every exact formal use" in last_result(messages)["error"]
+                    if route == "direct":
+                        policy_check = next(
+                            row for row in answer["inference_checks"] if row["inference_id"] == "policy"
+                        )
+                        policy_check["source_ids"] = [code_id]
+                else:
+                    assert (
+                        f"the independent {RECOVERY_REVIEW_USE} check must cite {supplement}"
+                        in last_result(messages)["error"]
+                    )
                 return call("submit_inference_check", answer, turn)
 
             assert task["recovery"]["gap_verdict_id"] == gap["id"]
@@ -212,6 +222,8 @@ async def test_active_recovery_uses_an_independently_signed_proof(tmp_path, monk
                     {"change_id": row["id"], "reason": "combined"} for row in task["amendment"]["changes"]
                 ],
             }
+            if route == "direct":
+                proposal["inferences"][1]["source_ids"].append(code_id)
             direct = {"inference_id": "policy", "source_excerpt": excerpt}
             if route == "direct":
                 if primary_step == 4:

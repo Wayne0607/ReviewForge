@@ -21,6 +21,7 @@ from .shared_inferences import (
     INFERENCE_CHECK_TOOLS,
     SHARED_INFERENCE_CHECK,
     SHARED_INFERENCE_PARAGRAPH,
+    project_inference_rejection,
     validate_inference_decision,
 )
 from .tools import REFS, STR, spec
@@ -590,9 +591,8 @@ class EditorialCheck:
             return result
         # A negative decision can withhold a proposal. Only a separate supported
         # decision can certify it. The provider response itself remains in the ledger.
-        negative = {"verdict": "revise", "objections": result.get("objections", [])}
         try:
-            self.validate(negative)
+            return project_inference_rejection(self.task, result, self.evidence_ids)
         except ValueError as exc:
             positive = [field for field in ("inference_checks", "supported_use_ids") if result.get(field)]
             if positive:
@@ -601,7 +601,6 @@ class EditorialCheck:
                     'Retry with {"verdict":"revise","objections":[<valid exact objections>]}.'
                 ) from exc
             raise
-        return negative
 
 
 class EditorialCheckRequiredError(Exception):

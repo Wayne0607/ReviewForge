@@ -477,12 +477,19 @@ class DeliveryRuntime:
                 fields.get("source_ids"),
                 fields.get("premise_reviews"),
                 fields.get("absence_claims"),
+                frozen=correcting_reason,
             )
         while True:
             try:
                 return self.store.record_verdict(task_id, verdict, **fields)
             except EditorialCheckRequiredError as exc:
                 check = exc.check
+                if correcting_reason and self.store.binding.shared_inference_public_text:
+                    self._append(
+                        session,
+                        {"type": "repair_adjudication", "invocation": invocation},
+                        f"repair-adjudication:{invocation}",
+                    )
                 self.store.create_session("editorial", session_id=check.session_id)
                 result = await self._session(check.session_id, "editorial", _json(check.task), editorial_check=check)
                 if result.get("status") == "partial":
@@ -534,10 +541,13 @@ class DeliveryRuntime:
                         "proposal": fields,
                         "field_ids": editable,
                         "allowed_actions": actions,
+                        **({"frozen_source_ids": fields["source_ids"]} if shared else {}),
                         "literal_use_id": literal_use_id,
                         "editorial_session_id": exc.check.session_id,
                         "objections": objection["objections"],
                     }
+                    if objection.get("rejected_objections"):
+                        repair["rejected_objections"] = objection["rejected_objections"]
                     self._append(session, repair, "reason_repair")
                     return {
                         "error": (
@@ -545,10 +555,16 @@ class DeliveryRuntime:
                             f"{', '.join(actions)}."
                         ),
                         "allowed_actions": actions,
+                        **({"frozen_source_ids": fields["source_ids"]} if shared else {}),
                         **({"editable_literal_use_id": literal_use_id} if literal_use_id else {}),
                         "editable_inference_ids" if shared else "editable_field_ids": editable,
                         "editorial_session_id": exc.check.session_id,
                         "objections": objection["objections"],
+                        **(
+                            {"rejected_objections": objection["rejected_objections"]}
+                            if "rejected_objections" in objection
+                            else {}
+                        ),
                     }
                 if exc.check.task["target"] == "approved_baseline" and objection["verdict"] == "revise":
                     fields["prior_approval_review"] = {
@@ -643,16 +659,27 @@ class DeliveryRuntime:
             )
             done = any(e.get("type") == "exchange_done" and last and e["request_id"] == last["id"] for e in events)
             repair = next((event for event in reversed(events) if event["type"] == "reason_repair"), None)
-            correcting = repair and last and last["id"] != repair["invocation"].split(":", 1)[0]
+            repair_origin = repair["invocation"].split(":", 1)[0] if repair else None
+            correcting = repair and last and last["id"] != repair_origin
             if correcting and done:
-                result = self._paused_verification(
-                    task_id,
-                    "The verifier did not supply an admissible reason correction.",
-                    repair["editorial_session_id"],
-                    repair["objections"],
+                structural_retry = (
+                    self.store.binding.shared_inference_public_text
+                    and len(requests) > 1
+                    and requests[-2]["id"] == repair_origin
+                    and not any(
+                        event["type"] == "repair_adjudication" and event["invocation"].split(":", 1)[0] == last["id"]
+                        for event in events
+                    )
                 )
-                self._append(session, {"type": "complete", "result": result}, "complete")
-                return self._session_result(role, task_id, result)
+                if not structural_retry:
+                    result = self._paused_verification(
+                        task_id,
+                        "The verifier did not supply an admissible reason correction.",
+                        repair["editorial_session_id"],
+                        repair["objections"],
+                    )
+                    self._append(session, {"type": "complete", "result": result}, "complete")
+                    return self._session_result(role, task_id, result)
             if last is None or done:
                 previous = []
                 delivered = []
@@ -954,6 +981,13 @@ class DeliveryRuntime:
         if schema is None:
             raise ValueError(f"unknown or unavailable tool: {name}")
         errors = sorted(Draft202012Validator(schema).iter_errors(args), key=lambda error: str(list(error.path)))
+        if (
+            editorial_check
+            and editorial_check.task.get("phase") == SHARED_INFERENCE_CHECK
+            and args.get("verdict") == "revise"
+        ):
+            # Check the tool envelope here. The negative projector independently checks each objection.
+            errors = [error for error in errors if len(error.path) < 2 or error.path[0] != "objections"]
         if errors:
             error = errors[0]
             details = (

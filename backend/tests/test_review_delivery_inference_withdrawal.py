@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 
 import pytest
 
@@ -9,6 +10,7 @@ from reviewforge.review_delivery.shared_inferences import (
     SHARED_INFERENCE_PARAGRAPH,
     inference_uses,
     materialize_inference_citations,
+    project_inference_rejection,
 )
 from reviewforge.review_delivery.store import DeliveryStore
 from tests.test_review_delivery_amendment_runtime import propose_update
@@ -99,6 +101,53 @@ def test_explicit_citation_scope_cannot_disagree_with_linked_inference():
     }
 
 
+def test_change_objection_cannot_borrow_another_use_or_version():
+    old = "The old claim."
+    first = "The first new claim."
+    second = "The second new claim."
+    use_id = "change_reviews.0.reason"
+    task = {
+        "public_text": f"{first}\n\n{second}",
+        "inferences": [inference("code", CORRECTED, "original-code")],
+        "uses": [
+            {"use_id": use_id, "inference_id": "code"},
+            {"use_id": "change_reviews.1.reason", "inference_id": "code"},
+        ],
+        "obligations": {
+            "change_reviews": [
+                {"change_id": "first", "reason": "code"},
+                {"change_id": "second", "reason": "code"},
+            ],
+            "changes": [
+                {"id": "first", "before": old, "after": first},
+                {"id": "second", "before": "", "after": second},
+            ],
+        },
+    }
+    objection = {
+        "use_id": use_id,
+        "reason": "The inference does not establish this claim.",
+        "source_ids": ["original-code"],
+        "recovery_condition": "Show original evidence for the exact claim.",
+    }
+    allowed = project_inference_rejection(
+        task, {"objections": [{**objection, "affected_text": first}]}, ["original-code"]
+    )
+    assert allowed["objections"][0]["anchor"] == {"kind": "change_after", "change_id": "first"}
+    for quote in (old, second):
+        with pytest.raises(ValueError, match="exact proposed wording for this use"):
+            project_inference_rejection(
+                task, {"objections": [{**objection, "affected_text": quote}]}, ["original-code"]
+            )
+    moved = {**task, "public_text": second}
+    with pytest.raises(ValueError, match="quote exact wording"):
+        project_inference_rejection(moved, {"objections": [objection]}, ["original-code"])
+    with pytest.raises(ValueError, match="mismatched inference"):
+        project_inference_rejection(
+            task, {"objections": [{**objection, "inference_id": "other", "affected_text": first}]}, ["original-code"]
+        )
+
+
 @pytest.mark.parametrize(
     ("action", "expected"),
     [
@@ -108,6 +157,8 @@ def test_explicit_citation_scope_cannot_disagree_with_linked_inference():
         ("literal", "needs_evidence"),
         ("literal_switch", "revise"),
         ("other_sources", None),
+        ("omitted_top_level_source_change", "revise"),
+        ("malformed_repair", "revise"),
         ("repeat_literal", None),
     ],
 )
@@ -116,6 +167,7 @@ async def test_inference_objection_can_settle_safely_using_the_frozen_evidence(t
     initial = {**NARROW, "body": OVERSTATEMENT}
     literal = action in {"literal", "literal_switch", "repeat_literal"}
     proposed = "needs_evidence" if literal else "accept"
+    structural_fail = action in {"other_sources", "omitted_top_level_source_change", "malformed_repair"}
     original_condition = UNSUPPORTED + " " + RECOVERY
     primary_calls = 0
     graphs = []
@@ -191,8 +243,28 @@ async def test_inference_objection_can_settle_safely_using_the_frozen_evidence(t
                 omit_derived_citations(approval_proposal(task["amendment"], sid, CORRECTED)),
                 turn,
             )
-        assert primary_calls == 3
         receipt = last_result(messages)
+        if primary_calls == 4:
+            assert structural_fail
+            if action == "other_sources":
+                assert "keep the frozen source_ids" in receipt["error"]
+                return call("submit_verdict", {**gap(sid), "source_ids": []}, turn)
+            if action == "omitted_top_level_source_change":
+                assert "outside the frozen batch" in receipt["error"]
+                assert "outside-source" in receipt["error"] and sid in receipt["error"]
+                assert "omit source_ids" not in receipt["error"]
+            else:
+                assert "affected_text" in receipt["error"]
+            return call("request_finding_revision", omit_derived_citations(revision(sid)), turn)
+        assert primary_calls == 3
+        assert receipt["frozen_source_ids"] == [sid]
+        if action in {"omitted_top_level_source_change", "malformed_repair"}:
+            proposal = omit_derived_citations(revision(sid))
+            if action == "omitted_top_level_source_change":
+                proposal["inferences"][0]["source_ids"].append("outside-source")
+            else:
+                del proposal["affected_text"]
+            return call("request_finding_revision", proposal, turn)
         if literal:
             assert receipt["editable_literal_use_id"] == "recovery_condition"
             if action != "literal_switch":
@@ -211,7 +283,7 @@ async def test_inference_objection_can_settle_safely_using_the_frozen_evidence(t
         report = await entry.run(state())
         assert [row["verdict"] for row in report["verdicts"]] == ([expected] if expected else []), report["runtime"]
         assert len(report["findings"]) == 1 and report["findings"][0]["revision"] == 1
-        assert len(ordered_results) == 1 and primary_calls == 3
+        assert len(ordered_results) == 1 and primary_calls == (4 if structural_fail else 3)
         assert remote["posts"] == remote["patches"] == 0
         ledger = DeliveryStore.reopen(next(tmp_path.rglob("review.sqlite")))
         try:
@@ -219,6 +291,9 @@ async def test_inference_objection_can_settle_safely_using_the_frozen_evidence(t
             events = [row["payload"] for row in ledger.list_turns(verification["session_id"])]
             (saved,) = [event for event in events if event["type"] == "reason_repair"]
             assert saved["verdict"] == proposed and saved["objections"]
+            assert saved["frozen_source_ids"] == saved["proposal"]["source_ids"]
+            adjudications = [event for event in events if event["type"] == "repair_adjudication"]
+            assert len(adjudications) == int(action != "other_sources")
             if action in {"revise", "invalid_mixed"}:
                 assert len(graphs) == (2 if action == "revise" else 3)
                 editor = [row["payload"] for row in ledger.list_turns(saved["editorial_session_id"])]
@@ -346,7 +421,11 @@ async def test_withdrawal_cannot_skip_independent_treatment_of_published_comment
                 ),
                 turn,
             )
-        assert step == 3 and "request_finding_revision" in last_result(messages)["allowed_actions"]
+        receipt = last_result(messages)
+        if step == 3:
+            assert "request_finding_revision" in receipt["allowed_actions"]
+        else:
+            assert step == 4 and not retain and "frozen prior approval" in receipt["error"]
         return call(
             "request_finding_revision",
             omit_derived_citations({**revision(sid), **(terms if retain else {})}),
@@ -366,5 +445,102 @@ async def test_withdrawal_cannot_skip_independent_treatment_of_published_comment
         lead._forbidden = independent._forbidden = True
         restarted = await entry.run(state())
         assert restarted["verdicts"] == result["verdicts"] and remote["comments"] == prior_comment
+    finally:
+        await github.close()
+
+
+async def test_one_precise_change_objection_withholds_even_when_other_rows_are_invalid(tmp_path, monkeypatch):
+    configure(monkeypatch)
+    prior = {**NARROW, "body": "The decoder never receives strings."}
+    unrelated = "The decoder calls `.strip()`."
+    candidate = {**NARROW, "body": f"{OVERSTATEMENT}\n\n{unrelated}"}
+    verifier_steps = {}
+    graph_verdicts = []
+    anchored_change = []
+
+    def reviewer(messages, turn):
+        if turn == 1:
+            return call("read_source", {"path": "logic.py"}, turn)
+        if turn == 2:
+            return call("submit_finding", {"claim": prior, "source_ids": [source_id(messages)]}, turn)
+        if turn == 3:
+            result = last_result(messages)
+            return propose_update(result, candidate, result["verification"]["source_ids"][0], "Reassess inputs.", turn)
+        return call("finish_review", {"summary": "Checked the claim", "gaps": []}, turn)
+
+    def verifier(messages, turn):
+        task = json.loads(messages[1].content)
+        if task.get("phase") == SHARED_INFERENCE_CHECK:
+            graph_verdicts.append(task["verdict"])
+            if task["verdict"] != "accept":
+                return call("submit_inference_check", support_inferences(task), turn)
+            changes = {row["id"]: row for row in task["obligations"]["changes"]}
+            index, review = next(
+                (index, review)
+                for index, review in enumerate(task["obligations"]["change_reviews"])
+                if OVERSTATEMENT in changes[review["change_id"]]["after"]
+            )
+            anchored_change.append(changes[review["change_id"]])
+            objection = {
+                "use_id": f"change_reviews.{index}.reason",
+                "reason": "The conditional inference permits an input outside this absolute claim.",
+                "source_ids": [task["originals"][0]["id"]],
+                "recovery_condition": "Limit the assertion to the original-supported integer input.",
+            }
+            incomplete = {key: value for key, value in objection.items() if key != "reason"}
+            return call(
+                "submit_inference_check",
+                {
+                    **support_inferences(task),
+                    "verdict": "revise",
+                    "objections": [objection, {**objection, "affected_text": unrelated}, incomplete],
+                },
+                turn,
+            )
+        rev, sid = task["revision"], task["lead_source_ids"][0]
+        verdict_step = verifier_steps[rev] = verifier_steps.get(rev, 0) + 1
+        if verdict_step == 1:
+            return call("read_saved_source", {"source_id": sid}, turn)
+        if rev == 1:
+            return call(
+                "submit_verdict",
+                {"verdict": "reject", "reason": "strings", "inferences": [inference("strings", STRING_CASE, sid)]},
+                turn,
+            )
+        if verdict_step == 2:
+            return call(
+                "approve_public_text",
+                omit_derived_citations(approval_proposal(task["amendment"], sid, CORRECTED)),
+                turn,
+            )
+        assert verdict_step == 3
+        receipt = last_result(messages)
+        (effective,) = receipt["objections"]
+        assert effective["affected_text"] == anchored_change[0]["after"]
+        assert effective["anchor"] == {"kind": "change_after", "change_id": anchored_change[0]["id"]}
+        assert [row["index"] for row in receipt["rejected_objections"]] == [2, 3]
+        return call("request_finding_revision", omit_derived_citations(revision(sid)), turn)
+
+    lead, independent = NativeModel(reviewer), NativeModel(verifier)
+    entry, remote, github = product(tmp_path, monkeypatch, lead, independent)
+    try:
+        result = await entry.run(state())
+        assert graph_verdicts == ["reject", "accept", "revise"]
+        assert [row["verdict"] for row in result["verdicts"]] == ["reject", "revise"], result["runtime"]
+        assert remote["posts"] == remote["patches"] == 0 and len(result["findings"]) == 1
+        with closing(DeliveryStore.reopen(next(tmp_path.rglob("review.sqlite")))) as ledger:
+            last = ledger.list_verifications()[-1]
+            events = [row["payload"] for row in ledger.list_turns(last["session_id"])]
+            (handoff,) = [row for row in events if row["type"] == "reason_repair"]
+            editor = [row["payload"] for row in ledger.list_turns(handoff["editorial_session_id"])]
+            (saved,) = [row["result"] for row in editor if row["type"] == "complete"]
+            assert set(saved) == {"verdict", "objections", "rejected_objections"}
+            (raw,) = [row["message"][0]["data"]["tool_calls"][0]["args"] for row in editor if row["type"] == "response"]
+            assert len(raw["objections"]) == 3 and raw["inference_checks"] and raw["supported_use_ids"]
+        lead._forbidden = independent._forbidden = True
+        restart = await entry.run(state())
+        assert restart["verdicts"] == result["verdicts"]
+        assert restart["metrics"]["usage"] == result["metrics"]["usage"]
+        assert remote["posts"] == 0
     finally:
         await github.close()

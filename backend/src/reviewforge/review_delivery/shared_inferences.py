@@ -6,6 +6,8 @@ import re
 from copy import deepcopy
 from typing import Any
 
+from jsonschema import Draft202012Validator
+
 from .decision_reason import operative_fields
 from .tools import REFS, STR, VERIFY_INHERITED_PREMISES_PUBLIC_TEXT, spec
 
@@ -71,8 +73,9 @@ and actions. Object if they introduce unsupported factual assertions.
 Call submit_inference_check. For supported, return each inference ID with its evidence IDs
 and every supported use ID, without additional explanatory prose. For revise, quote the
 offending inference exactly and give the evidence problem and recovery condition. Name the
-use ID when the inference itself is accurate but fails that use. Omit positive certifications
-when returning revise."""
+use ID when the inference itself is accurate but fails that use. For a change review, that ID
+identifies its exact proposed after text. You can omit affected_text or quote within that text.
+Omit positive certifications when returning revise."""
 
 _INFERENCE = {
     "type": "object",
@@ -158,6 +161,20 @@ CORRECT_LITERAL_INSTRUCTION_TOOL = spec(
     ["use_id", "text"],
 )
 VERIFY_SHARED_INFERENCES = [*_verdict_tools(), CORRECT_INFERENCES_TOOL, CORRECT_LITERAL_INSTRUCTION_TOOL]
+_INFERENCE_OBJECTION = {
+    "type": "object",
+    "properties": {
+        "inference_id": STR,
+        "use_id": STR,
+        "affected_text": STR,
+        "reason": STR,
+        "source_ids": REFS,
+        "recovery_condition": STR,
+    },
+    "required": ["reason", "source_ids", "recovery_condition"],
+    "additionalProperties": False,
+}
+_OBJECTION_SCHEMA = Draft202012Validator(_INFERENCE_OBJECTION)
 INFERENCE_CHECK_TOOLS = [
     spec(
         "submit_inference_check",
@@ -174,27 +191,13 @@ INFERENCE_CHECK_TOOLS = [
                 },
             },
             "supported_use_ids": REFS,
-            "objections": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "inference_id": STR,
-                        "use_id": STR,
-                        "affected_text": STR,
-                        "reason": STR,
-                        "source_ids": REFS,
-                        "recovery_condition": STR,
-                    },
-                    "required": ["affected_text", "reason", "source_ids", "recovery_condition"],
-                    "additionalProperties": False,
-                },
-            },
+            "objections": {"type": "array", "items": _INFERENCE_OBJECTION},
         },
         ["verdict"],
     ),
 ]
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
+_CHANGE_USE = re.compile(r"change_reviews\.(0|[1-9][0-9]*)\.reason\Z")
 
 
 def inference_uses(fields: dict[str, Any], inferences=()) -> list[dict[str, Any]]:
@@ -220,7 +223,7 @@ def inference_uses(fields: dict[str, Any], inferences=()) -> list[dict[str, Any]
     return uses
 
 
-def inference_evidence_envelope(inferences, source_ids, premise_reviews, absence_claims) -> list[str]:
+def inference_evidence_envelope(inferences, source_ids, premise_reviews, absence_claims, *, frozen=False) -> list[str]:
     referenced = list(
         dict.fromkeys(
             [
@@ -234,6 +237,11 @@ def inference_evidence_envelope(inferences, source_ids, premise_reviews, absence
         return referenced
     missing = set(referenced) - set(source_ids)
     if missing:
+        if frozen:
+            raise ValueError(
+                f"the revised proposal cites sources outside the frozen batch {sorted(missing)}. "
+                f"Use only these frozen source IDs {source_ids}"
+            )
         raise ValueError(f"source_ids omits proof sources {sorted(missing)}; omit source_ids to derive it")
     return source_ids
 
@@ -358,21 +366,86 @@ def validate_inference_decision(task: dict, result: dict, evidence_ids: list[str
         if not result.get("objections"):
             raise ValueError("revise requires at least one exact inference or literal instruction objection")
         for row in result["objections"]:
-            identity = row.get("inference_id")
-            inference = by_id.get(identity)
-            use = uses.get(row.get("use_id"))
-            if not identity and use and "literal_instruction" in use:
-                quoted = use["literal_instruction"]
-            elif inference and ("use_id" not in row or use and use.get("inference_id") == identity):
-                quoted = inference["text"]
-            else:
-                raise ValueError(f"unknown inference or mismatched use; available IDs {sorted(by_id)}")
-            if not row["affected_text"].strip() or row["affected_text"] not in quoted:
-                raise ValueError(f"objection must quote exact wording of {identity or row.get('use_id')}")
-            if not all(row[key].strip() for key in ("reason", "recovery_condition")) or not set(
-                row["source_ids"]
-            ).issubset(evidence_ids):
-                raise ValueError("inference objections require concrete reasons and supplied original evidence")
+            checked = _checked_objection(task, row, by_id, uses, evidence_ids)
+            if row.get("anchor") is not None and row["anchor"] != checked.get("anchor"):
+                raise ValueError("objection anchor differs from the frozen change use")
+
+
+def _change_use_target(task, use_id, inference_id):
+    match = _CHANGE_USE.fullmatch(use_id or "")
+    if not match:
+        return None
+    obligations = task.get("obligations") or {}
+    reviews = obligations.get("change_reviews") or []
+    index = int(match[1])
+    if index >= len(reviews) or reviews[index]["reason"] != inference_id:
+        return None
+    change_id = reviews[index]["change_id"]
+    changes = [row for row in obligations.get("changes", []) if row["id"] == change_id]
+    if len(changes) != 1:
+        return None
+    text = changes[0]["after"]
+    if not text.strip() or text not in task["public_text"]:
+        return None
+    return {"kind": "change_after", "change_id": change_id}, text
+
+
+def _checked_objection(task, row, by_id, uses, evidence_ids) -> dict:
+    use_id = row.get("use_id")
+    use = uses.get(use_id)
+    identity = row.get("inference_id") or (use or {}).get("inference_id")
+    if use_id is not None and (not use or use.get("inference_id") != identity):
+        raise ValueError(f"unknown use or mismatched inference; available use IDs {sorted(uses)}")
+    if not identity and use and "literal_instruction" in use:
+        quoted = use["literal_instruction"]
+    elif identity in by_id:
+        quoted = by_id[identity]["text"]
+    else:
+        raise ValueError(f"unknown inference; available inference IDs {sorted(by_id)}")
+    target = _change_use_target(task, use_id, identity) if identity else None
+    affected = row.get("affected_text")
+    anchor = None
+    if target and (affected is None or affected.strip() and affected in target[1]):
+        anchor, exact_text = target
+        affected = exact_text if affected is None else affected
+    elif affected is None or not affected.strip() or affected not in quoted:
+        suffix = " or the exact proposed wording for this use" if target else ""
+        raise ValueError(f"objection must quote exact wording of {identity or use_id}{suffix}")
+    if not all(row[key].strip() for key in ("reason", "recovery_condition")) or not set(row["source_ids"]).issubset(
+        evidence_ids
+    ):
+        raise ValueError("inference objections require concrete reasons and supplied original evidence")
+    return {
+        **row,
+        "affected_text": affected,
+        **({"inference_id": identity} if identity else {}),
+        **({"anchor": anchor} if anchor else {}),
+    }
+
+
+def project_inference_rejection(task: dict, reply: dict, evidence_ids: list[str]) -> dict:
+    by_id = {row["inference_id"]: row for row in task["inferences"]}
+    uses = {row["use_id"]: row for row in task["uses"]}
+    checked, rejected = [], []
+    objections = reply.get("objections", [])
+    if not isinstance(objections, list):
+        raise ValueError("objections must be an array")
+    for index, row in enumerate(objections, 1):
+        error = next(_OBJECTION_SCHEMA.iter_errors(row), None)
+        try:
+            if error:
+                raise ValueError(error.message)
+            checked.append(_checked_objection(task, row, by_id, uses, evidence_ids))
+        except ValueError as exc:
+            rejected.append({"index": index, "error": str(exc)})
+    if not checked:
+        details = " ".join(f"Objection {row['index']}: {row['error']}." for row in rejected)
+        raise ValueError(f"revise requires at least one valid exact objection. {details}".rstrip())
+    return {
+        "verdict": "revise",
+        "objections": checked,
+        **({"rejected_objections": rejected} if rejected else {}),
+    }
 
 
 def inference_text(verdict: dict, reference: str) -> str:

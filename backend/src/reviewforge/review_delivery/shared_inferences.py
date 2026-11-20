@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from copy import deepcopy
 from typing import Any
 
@@ -406,6 +407,41 @@ def validate_inferences(inferences, body, uses, units, sources, evidence_ids) ->
         raise ValueError(f"unused inference IDs {sorted(by_id.keys() - referenced)}")
 
 
+def _signature_id_issues(submitted, expected):
+    counts = Counter(submitted)
+    problems = {
+        "missing IDs": sorted(expected - counts.keys()),
+        "duplicate IDs": sorted(identity for identity, count in counts.items() if count > 1),
+        "unknown IDs": sorted(counts.keys() - expected),
+    }
+    return ", ".join(f"{label} {ids}" for label, ids in problems.items() if ids)
+
+
+def _signature_issues(rows, supported, by_id, uses, recovery):
+    inference_issues = _signature_id_issues((row["inference_id"] for row in rows), by_id.keys())
+    if inference_issues:
+        message = "support requires exactly one cited check for every frozen inference ID"
+        yield message, f"{message}: {inference_issues}"
+    use_issues = _signature_id_issues(supported, uses.keys())
+    if use_issues:
+        message = "support requires every exact formal use once"
+        yield f"{message}; available IDs {sorted(uses)}", f"{message}: {use_issues}"
+    for index, row in enumerate(rows):
+        identity = row["inference_id"]
+        if identity not in by_id:
+            continue
+        allowed = set(by_id[identity]["source_ids"])
+        cited = set(row["source_ids"])
+        outside = sorted(cited - allowed)
+        field = f"inference_checks[{index}].source_ids"
+        if not cited or outside:
+            message = f"inference {identity} requires evidence from that inference's cited scope"
+            yield message, (f"{message} at {field}. Outside IDs {outside}. Allowed IDs {sorted(allowed)}")
+        if recovery and identity == recovery["inference_id"] and recovery["source_id"] not in cited:
+            message = f"the independent {RECOVERY_REVIEW_USE} check must cite {recovery['source_id']}"
+            yield message, f"{message} in {field}"
+
+
 def validate_inference_decision(task: dict, result: dict, evidence_ids: list[str]) -> None:
     if result["verdict"] == ALIGN_BODY_USES:
         if not task.get("allow_body_alignment") or set(result) != {"verdict", "edits"} or not result["edits"]:
@@ -421,20 +457,14 @@ def validate_inference_decision(task: dict, result: dict, evidence_ids: list[str
         supported = result.get("supported_use_ids", [])
         if result.get("objections"):
             raise ValueError("supported cannot include objections; use verdict revise with objections to withhold")
-        if len(rows) != len(by_id) or {r["inference_id"] for r in rows} != by_id.keys():
-            raise ValueError("support requires exactly one cited check for every frozen inference ID")
-        if len(supported) != len(uses) or set(supported) != uses.keys():
-            raise ValueError(f"support requires every exact formal use once; available IDs {sorted(uses)}")
         recovery = task.get("obligations", {}).get("recovery_review")
-        for row in rows:
-            if not row["source_ids"] or not set(row["source_ids"]).issubset(by_id[row["inference_id"]]["source_ids"]):
-                raise ValueError(f"inference {row['inference_id']} requires evidence from that inference's cited scope")
-            if (
-                recovery
-                and row["inference_id"] == recovery["inference_id"]
-                and recovery["source_id"] not in row["source_ids"]
-            ):
-                raise ValueError(f"the independent {RECOVERY_REVIEW_USE} check must cite {recovery['source_id']}")
+        issues = _signature_issues(rows, supported, by_id, uses, recovery)
+        if recovery:
+            details = [detail for _, detail in issues]
+            if details:
+                raise ValueError(". ".join(details) + ".")
+        elif first := next(issues, None):
+            raise ValueError(first[0])
     else:
         conflicts = [key for key in ("inference_checks", "supported_use_ids") if result.get(key)]
         if conflicts:

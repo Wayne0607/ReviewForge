@@ -11,6 +11,7 @@ from reviewforge.review_delivery.shared_inferences import (
     RECOVERY_REVIEW_USE,
     SHARED_INFERENCE_CHECK,
     SHARED_INFERENCE_PARAGRAPH,
+    validate_inference_decision,
 )
 from reviewforge.review_delivery.store import DeliveryStore
 from tests.test_review_delivery_amendment_runtime import propose_update
@@ -37,6 +38,74 @@ def needs_evidence(source):
         "missing_fact": MISSING,
         "recovery_condition": RECOVERY,
     }
+
+
+def test_recovery_signature_reports_all_invalid_ids_and_source_scopes():
+    task = {
+        "inferences": [
+            {
+                "inference_id": "policy",
+                "text": "The contract applies.",
+                "source_ids": ["policy-original", "policy-context"],
+            },
+            inference("trigger", "The implementation returns zero.", "code-original"),
+            inference("limit", "The scenario is conditional.", "limit-original"),
+        ],
+        "uses": [
+            {"use_id": "historical-premise", "inference_id": "policy"},
+            {"use_id": "approval-trigger", "inference_id": "trigger"},
+            {"use_id": RECOVERY_REVIEW_USE, "inference_id": "policy"},
+        ],
+        "obligations": {"recovery_review": {"inference_id": "policy", "source_id": "policy-original"}},
+    }
+    rejected = {
+        "verdict": "supported",
+        "inference_checks": [
+            {"inference_id": "policy", "source_ids": ["policy-orignal", "code-original"]},
+            {"inference_id": "trigger", "source_ids": []},
+            {"inference_id": "policy", "source_ids": ["policy-context"]},
+            {"inference_id": "invented", "source_ids": ["code-original"]},
+        ],
+        "supported_use_ids": ["historical-premise", "historical-premise", "invented-use"],
+    }
+    evidence = ["policy-original", "policy-context", "code-original", "limit-original"]
+    before = json.dumps(rejected)
+    with pytest.raises(ValueError) as error:
+        validate_inference_decision(task, rejected, evidence)
+    for expected in (
+        "missing IDs ['limit'], duplicate IDs ['policy'], unknown IDs ['invented']",
+        "missing IDs ['approval-trigger', 'recovery_review.inference_id'], duplicate IDs ['historical-premise'], "
+        "unknown IDs ['invented-use']",
+        "inference_checks[0].source_ids. Outside IDs ['code-original', 'policy-orignal']. "
+        "Allowed IDs ['policy-context', 'policy-original']",
+        "inference_checks[1].source_ids. Outside IDs []. Allowed IDs ['code-original']",
+        "the independent recovery_review.inference_id check must cite policy-original "
+        "in inference_checks[2].source_ids",
+    ):
+        assert expected in str(error.value)
+    assert json.dumps(rejected) == before
+
+    legacy_task = {**task, "obligations": {}}
+    with pytest.raises(ValueError) as legacy:
+        validate_inference_decision(legacy_task, rejected, evidence)
+    assert str(legacy.value) == "support requires exactly one cited check for every frozen inference ID"
+
+    corrected = {
+        "verdict": "supported",
+        "inference_checks": [
+            {"inference_id": "policy", "source_ids": ["policy-original"]},
+            {"inference_id": "trigger", "source_ids": ["code-original"]},
+            {"inference_id": "limit", "source_ids": ["limit-original"]},
+        ],
+        "supported_use_ids": ["historical-premise", "approval-trigger", RECOVERY_REVIEW_USE],
+    }
+    validate_inference_decision(task, corrected, evidence)
+    with pytest.raises(ValueError, match="must cite policy-original"):
+        validate_inference_decision(
+            task,
+            {**corrected, "inference_checks": corrected["inference_checks"][1:] + [rejected["inference_checks"][2]]},
+            evidence,
+        )
 
 
 @pytest.mark.parametrize("route", ["direct", "encoded", "reuse", "unrelated", "active-missing"])

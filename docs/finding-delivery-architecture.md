@@ -89,10 +89,12 @@ With `public-text-10`, the proposed verdict defines each inference once, with it
 
 The verdict and its inferences are saved together. When rendering a comment or a recovery request, the consumer resolves its references against that verdict. A missing reference blocks publication. The controller can verify the identities and the exact text and evidence each reviewer received. A reviewer can still accept an incorrect inference about that evidence. The saved controls score that judgment separately from the persisted disposition and writes. [Implementation and control results](finding-delivery-shared-inference-2026-11-20.md)
 
+With `public-text-11`, the first independent reviewer sees the exact body units alongside their proposed inference references. Before signing, this reviewer can identify a unit that needs an additional inference already in the proposal. The author confirms the specific additions, and the updated graph goes through independent review. A signed graph is immutable. Each paragraph reviewer sees the verdict's frozen original evidence and the distinction between inferences linked to the paragraph and other available inferences. A missing link discovered after signing can pause the verification. It cannot by itself establish that the public wording is false.
+
 ### Supplying material for a current finding
 
 Use the run directory, finding ID and revision, and current verdict ID from the local report. For `needs_evidence`,
-the verdict identifies the fact to establish. From `public-text-3` through `public-text-10`, the same command also accepts a current `revise`
+the verdict identifies the fact to establish. From `public-text-3` through `public-text-11`, the same command also accepts a current `revise`
 verdict when the submitter names the disputed premise of the original public text in `--disputed-premise`.
 Capture the versioned external document as UTF-8 and use the SHA-256 of its exact bytes.
 

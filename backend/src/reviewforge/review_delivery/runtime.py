@@ -63,11 +63,14 @@ from .excerpts import original_ranges
 from .receipts import PAGED_EVIDENCE, ReceiptPageError, is_receipt_source, project_receipt, read_receipt_page
 from .shared_inferences import (
     CORRECT_INFERENCES,
+    CORRECT_LITERAL_INSTRUCTION,
     SHARED_INFERENCE_CHECK,
     SHARED_INFERENCE_PROMPT,
     VERIFY_SHARED_INFERENCES,
     bind_editorial_inferences,
     edit_inferences,
+    edit_literal_instruction,
+    shared_inference_repair,
 )
 from .tools import (
     COMMON,
@@ -499,16 +502,18 @@ class DeliveryRuntime:
                 phase = exc.check.task.get("phase")
                 if phase in {DECISION_REASON_CHECK, SHARED_INFERENCE_CHECK}:
                     shared = phase == SHARED_INFERENCE_CHECK
-                    if correcting_reason or (
-                        shared and any("inference_id" not in row for row in objection["objections"])
-                    ):
+                    if correcting_reason:
                         return self._paused_verification(
                             task_id,
                             "The corrected decision explanations did not pass independent verification.",
                             exc.check.session_id,
                             objection["objections"],
                         )
-                    correction_tool = CORRECT_INFERENCES if shared else CORRECT_DECISION_REASON
+                    actions, literal_use_id = (
+                        shared_inference_repair(verdict, fields, objection["objections"])
+                        if shared
+                        else ([CORRECT_DECISION_REASON], None)
+                    )
                     editable = (
                         [node["inference_id"] for node in exc.check.task["inferences"]]
                         if shared
@@ -520,16 +525,19 @@ class DeliveryRuntime:
                         "verdict": verdict,
                         "proposal": fields,
                         "field_ids": editable,
-                        "tool": correction_tool,
+                        "allowed_actions": actions,
+                        "literal_use_id": literal_use_id,
                         "editorial_session_id": exc.check.session_id,
                         "objections": objection["objections"],
                     }
                     self._append(session, repair, "reason_repair")
                     return {
                         "error": (
-                            "Public text and evidence remain frozen. "
-                            f"Correct the saved proposal with {correction_tool}."
+                            "Public text and evidence remain frozen. Choose one admissible action: "
+                            f"{', '.join(actions)}."
                         ),
+                        "allowed_actions": actions,
+                        **({"editable_literal_use_id": literal_use_id} if literal_use_id else {}),
                         "editable_inference_ids" if shared else "editable_field_ids": editable,
                         "editorial_session_id": exc.check.session_id,
                         "objections": objection["objections"],
@@ -947,19 +955,27 @@ class DeliveryRuntime:
             )
             raise ValueError("invalid tool arguments: " + details)
         repair = None
+        repairing = False
         if role == "verifier" and (
             self.store.binding.decision_reason_public_text or self.store.binding.shared_inference_public_text
         ):
             repair = next(
                 (event for event in reversed(self._events(session)) if event["type"] == "reason_repair"), None
             )
-            if repair:
-                correction = repair.get("tool", CORRECT_DECISION_REASON)
-                if invocation != repair["invocation"] and name != correction:
-                    raise ValueError(f"the saved verdict proposal only accepts {correction}")
+            if repair and invocation != repair["invocation"]:
+                repairing = True
+                actions = repair.get("allowed_actions", [repair.get("tool", CORRECT_DECISION_REASON)])
+                if name not in actions:
+                    raise ValueError(f"the saved verdict proposal only accepts {', '.join(actions)}")
+                if name in VERDICT_ACTIONS:
+                    if name == "submit_verdict" and args["verdict"] != "needs_evidence":
+                        raise ValueError("a saved proposal can only be withdrawn as revise or needs_evidence")
+                    source_ids = repair["proposal"]["source_ids"]
+                    if set(args["source_ids"]) != set(source_ids):
+                        raise ValueError(f"keep the frozen source_ids {source_ids} when withdrawing the proposal")
+                    args = {**args, "source_ids": source_ids}
         if role == "editorial":
-            editorial_check.validate(args)
-            return args, [], True
+            return editorial_check.effective_result(args), [], True
         if name == "read_receipt_page":
             self.store.require_source_access(session, args["source_id"])
             return read_receipt_page(self.store, **args), [], False
@@ -1130,14 +1146,17 @@ class DeliveryRuntime:
                 raise ValueError("research source not delivered to this session")
             self.store.complete_research(task_id, args)
             return args, [], True
-        if role == "verifier" and name in {CORRECT_DECISION_REASON, CORRECT_INFERENCES}:
+        if role == "verifier" and name in {CORRECT_DECISION_REASON, CORRECT_INFERENCES, CORRECT_LITERAL_INSTRUCTION}:
             if repair is None:
                 raise ValueError("there is no saved decision reason correction to make")
-            proposal = (
-                edit_inferences(repair["proposal"], args["edits"])
-                if name == CORRECT_INFERENCES
-                else apply_reason_edits(repair["proposal"], repair["field_ids"], args["edits"])
-            )
+            if name == CORRECT_INFERENCES:
+                proposal = edit_inferences(repair["proposal"], args["edits"])
+            elif name == CORRECT_LITERAL_INSTRUCTION:
+                proposal = edit_literal_instruction(
+                    repair["proposal"], repair["literal_use_id"], args["use_id"], args["text"]
+                )
+            else:
+                proposal = apply_reason_edits(repair["proposal"], repair["field_ids"], args["edits"])
             result = await self._record_verdict(
                 task_id,
                 repair["verdict"],
@@ -1148,6 +1167,8 @@ class DeliveryRuntime:
             )
             if result.get("status") == "partial":
                 return result, [], True
+            if result.get("error"):
+                return result, [], False
             if self.publisher:
                 await self.publisher()
             return result, [], True
@@ -1172,6 +1193,7 @@ class DeliveryRuntime:
                 verdict,
                 session=session,
                 invocation=invocation,
+                correcting_reason=repairing,
                 source_ids=args["source_ids"],
                 missing_fact=args.get("missing_fact"),
                 attempted=args.get("attempted"),

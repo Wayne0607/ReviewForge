@@ -584,6 +584,25 @@ class EditorialCheck:
         if not result["reason"].strip():
             raise ValueError("editorial decision requires a concrete reason")
 
+    def effective_result(self, result: dict[str, Any]) -> dict[str, Any]:
+        if self.task.get("phase") != SHARED_INFERENCE_CHECK or result["verdict"] != "revise":
+            self.validate(result)
+            return result
+        # A negative decision can withhold a proposal. Only a separate supported
+        # decision can certify it. The provider response itself remains in the ledger.
+        negative = {"verdict": "revise", "objections": result.get("objections", [])}
+        try:
+            self.validate(negative)
+        except ValueError as exc:
+            positive = [field for field in ("inference_checks", "supported_use_ids") if result.get(field)]
+            if positive:
+                raise ValueError(
+                    f"{exc}. Positive fields {', '.join(positive)} cannot certify a revise. "
+                    'Retry with {"verdict":"revise","objections":[<valid exact objections>]}.'
+                ) from exc
+            raise
+        return negative
+
 
 class EditorialCheckRequiredError(Exception):
     def __init__(self, check: EditorialCheck):

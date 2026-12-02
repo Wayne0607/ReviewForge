@@ -6,8 +6,8 @@ server:
   port: 8000
 
 llm:
-  base_url: "https://token-plan-cn.xiaomimimo.com/v1"
-  model: "mimo-v2.5-pro"
+  base_url: "https://opencode.ai/inference/go/openai/v1"
+  model: "deepseek-v4.1-flash"
   temperature_planner: 0.0
   temperature_reviewer: 0.1
   temperature_verifier: 0.0
@@ -16,11 +16,11 @@ llm:
   # 不同 agent 可以使用不同的模型配置
   profiles:
     fast:
-      model: "mimo-v2.5-pro"
+      model: "deepseek-v4.1-flash"
       temperature: 0.0
       max_tokens: 4096
     accurate:
-      model: "mimo-v2.5-pro"
+      model: "deepseek-v4.1-flash"
       temperature: 0.0
       max_tokens: 8192
 
@@ -110,11 +110,10 @@ escalation:
 
 # Final precision gate: every confirmed candidate must independently survive a
 # repository-aware tool loop before it can be published.
-# Phase 1 (perf/gate-dedup-20260729): tightened from 4 steps / 6000 tokens to
-# 2 steps / 4000 tokens.  Replay across planted-issue PRs showed gate-1 and
-# gate-4 reach the same verdict on >95% of candidates; the extra steps only
-# mattered for ambiguous findings already covered by the verifier.  All three
-# values remain env-overridable via REVIEWFORGE_PUBLICATION_GATE_*.
+# The final step is reserved for the verdict. Four steps permit reading the
+# candidate, locating a dependency, and reading it before deciding. The paired
+# historical-PR audit found that two steps prevented this sequence. Limits
+# remain env-overridable via REVIEWFORGE_PUBLICATION_GATE_*.
 # Phase 2 (perf/gate-dedup-20260729): ``dedup`` collapses same root-cause
 # findings with an exact ``(file, line, category)`` key before triage / gate.
 # It is deliberately a narrow final safety net; semantic duplicates anchored
@@ -124,7 +123,7 @@ escalation:
 # REVIEWFORGE_PUBLICATION_GATE_DEDUP=0 if a regression appears.
 publication_gate:
   enabled: true
-  max_steps: 2
+  max_steps: 4
   max_tokens: 4000
   concurrency: 4
   dedup: true

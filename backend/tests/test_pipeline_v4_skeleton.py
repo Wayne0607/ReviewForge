@@ -18,12 +18,18 @@ from reviewforge.tools.workspace import WorkspaceInfo
 @pytest.mark.asyncio
 async def test_legacy_dispatch_is_exactly_legacy(monkeypatch) -> None:
     legacy = AsyncMock(return_value={"confirmed": 1})
-    fake = SimpleNamespace(_pipeline_v4_config=PipelineV4Config(mode="legacy"), _run_legacy=legacy)
+    cleanup = AsyncMock()
+    fake = SimpleNamespace(
+        _pipeline_v4_config=PipelineV4Config(mode="legacy"),
+        _run_legacy=legacy,
+        _gateway=SimpleNamespace(cleanup_workspace=cleanup),
+    )
     shadow = AsyncMock()
     monkeypatch.setattr("reviewforge.engine.orchestrator.run_hypothesis_pipeline", shadow)
     state = StateStore()
     assert await Orchestrator.run(fake, state) == {"confirmed": 1}
     legacy.assert_awaited_once_with(state)
+    cleanup.assert_awaited_once_with(state)
     shadow.assert_not_awaited()
 
 

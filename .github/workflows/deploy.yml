@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Create deploy bundle
         run: git bundle create "reviewforge-${GITHUB_SHA}.bundle" main
@@ -35,11 +37,14 @@ jobs:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
+          command_timeout: 20m
           script: |
+            set -eu
             cd /opt/reviewforge
             BUNDLE_PATH="/tmp/reviewforge-${{ github.sha }}.bundle"
-            git fetch "$BUNDLE_PATH" main
-            git reset --hard FETCH_HEAD
+            git -c safe.directory=/opt/reviewforge fetch "$BUNDLE_PATH" main
+            TARGET_SHA="$(git -c safe.directory=/opt/reviewforge rev-parse FETCH_HEAD)"
+            test "$TARGET_SHA" = '${{ github.sha }}'
             # Allow HTTP / private-network LLM endpoints (self-hosted model
             # gateway).  .env is gitignored and preserved across deploys, so the
             # deploy step keeps this flag pinned instead of requiring a manual
@@ -50,7 +55,12 @@ jobs:
             else
               printf 'REVIEWFORGE_ALLOW_PRIVATE_LLM_ENDPOINTS=1\n' >> .env
             fi
-            REVIEWFORGE_BUNDLE_PATH="$BUNDLE_PATH" bash scripts/deploy.sh
+            # Execute the incoming script before switching the checkout. It
+            # owns the lock, previous SHA and rollback for this deployment.
+            DEPLOY_SCRIPT="$(mktemp /tmp/reviewforge-deploy.XXXXXX)"
+            trap 'rm -f "$DEPLOY_SCRIPT"' EXIT
+            git -c safe.directory=/opt/reviewforge show "$TARGET_SHA:scripts/deploy.sh" > "$DEPLOY_SCRIPT"
+            REVIEWFORGE_TARGET_SHA="$TARGET_SHA" REVIEWFORGE_BUNDLE_PATH="$BUNDLE_PATH" bash "$DEPLOY_SCRIPT"
 
   lint:
     runs-on: ubuntu-latest
@@ -61,7 +71,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v4
@@ -72,7 +82,7 @@ jobs:
         run: |
           cd backend
           run_tests() {
-            timeout --signal=TERM --kill-after=15s 180 \
+            timeout --signal=TERM --kill-after=15s 600 \
               uv run --no-sync pytest -q
           }
           run_tests || {

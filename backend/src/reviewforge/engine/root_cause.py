@@ -28,6 +28,13 @@ _CALL_IDENTIFIER = re.compile(
 _SHAPED_IDENTIFIER = re.compile(r"(?<![\w$@])@?[A-Za-z_$][A-Za-z0-9_$]*(?![\w$])")
 _QUOTED_CODE = re.compile(r"[`'\"](?P<code>@?[A-Za-z_$][A-Za-z0-9_$.]*)[`'\"]")
 _OPERATORS = re.compile(r"&&|\|\||===|!==|==|!=|<=|>=|<|>")
+# A single-line ``isinstance(<expr>, <type>)`` test is concrete code identity:
+# guard line, tested expression and expected type locate a candidate defect.
+# Claims still need the same concrete repair before they can be merged.
+_TYPE_GUARD = re.compile(r"\bisinstance\s*\(\s*(?P<expr>[^,()]+?)\s*,\s*(?P<type>[^()]+?)\s*\)")
+_TYPE_GUARD_CLAIM = re.compile(r"\bisinstance\b", re.IGNORECASE)
+_PROCESS_BEHAVIOR = re.compile(r"\.(kill|terminate|join)\s*\(")
+_GUARD_WINDOW_BEFORE = 2
 
 _STOPWORDS = {
     "action",
@@ -138,6 +145,9 @@ class RootCauseClaim:
     hunk_id: str
     is_detector: bool
     confidence: float
+    type_guard_key: str = ""
+    type_guard_actions: frozenset[str] = frozenset()
+    repair_fragments: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,6 +397,47 @@ def _anchor_for_line(patch: str, line: int) -> str:
     return ""
 
 
+def _type_guard_identity(patch: str, line: int) -> tuple[str, frozenset[str]]:
+    """Resolve the one concrete ``isinstance`` guard a finding points at.
+
+    Reviewers often anchor the same guard on its own line, on the following
+    ``kill()`` call, or on the enclosing ``try:``.  Only an unambiguous guard
+    is returned: the anchor must sit within two lines of exactly
+    one line carrying a single-line ``isinstance(...)`` test.  Missing source,
+    several candidate guards, or a multi-line test yield no identity, so the
+    caller keeps the findings separate instead of guessing.
+    """
+
+    lines = list(iter_right_lines(patch or ""))
+    window = [
+        (anchor_line, content)
+        for anchor_line, content in lines
+        if line - _GUARD_WINDOW_BEFORE <= anchor_line <= line + _GUARD_WINDOW_BEFORE
+    ]
+    guards = [
+        (anchor_line, match)
+        for anchor_line, content in window
+        for match in _TYPE_GUARD.finditer(content)
+        if all(part.strip() for part in match.groups())
+    ]
+    preceding = [(anchor_line, match) for anchor_line, match in guards if anchor_line <= line]
+    if preceding:
+        guards = preceding
+    if len(guards) != 1:
+        return "", frozenset()
+    guard_line, match = guards[0]
+    # Source identity includes the physical guard occurrence, not only its
+    # spelling: two identical checks in different branches are independent.
+    key = f"{guard_line}:" + " ".join(re.sub(r"\s+", "", part) for part in (match.group("expr"), match.group("type")))
+    actions = frozenset(
+        action.lower()
+        for action in _PROCESS_BEHAVIOR.findall(
+            "\n".join(content for anchor_line, content in lines if guard_line <= anchor_line <= guard_line + 2)
+        )
+    )
+    return key, actions
+
+
 def _scope_for_line(patch: str, line: int) -> str:
     """Return the nearest changed Python/JavaScript function at or before a line."""
 
@@ -442,6 +493,7 @@ def _build_claim(
     scope_identifier = _scope_for_line(patch, finding.line)
     anchor_identifiers, _anchor_strong = _extract_identifiers(anchor_text)
     evidence_text = f"{finding.message}\n{finding.suggestion}\n{anchor_text}\n{scope_identifier}"
+    type_guard_key, type_guard_actions = _type_guard_identity(patch, finding.line)
     return RootCauseClaim(
         finding_id=finding.id,
         file=finding.file,
@@ -461,6 +513,13 @@ def _build_claim(
         hunk_id=_hunk_for_line(patch, finding.line),
         is_detector=finding.verified_by.startswith("detector"),
         confidence=finding.confidence,
+        type_guard_key=type_guard_key,
+        type_guard_actions=type_guard_actions,
+        repair_fragments=frozenset(
+            fragment.strip()
+            for fragment in re.findall(r"`([^`\n]+)`", finding.suggestion)
+            if re.search(r"\b[A-Za-z_$][\w.$]*\s*(?:\(|=(?!=))", fragment)
+        ),
     )
 
 
@@ -529,11 +588,63 @@ def _same_code_identity(left: RootCauseClaim, right: RootCauseClaim) -> bool:
     return False
 
 
-def _are_duplicates(left: RootCauseClaim, right: RootCauseClaim) -> bool:
-    if not left.causal_family or left.causal_family != right.causal_family:
+def _same_type_guard(left: RootCauseClaim, right: RootCauseClaim) -> bool:
+    """Two claims target the same diff-verified type guard and behavior.
+
+    Categories vary between reviewers for one guard (``wrong-type-check``,
+    ``resource-lifecycle``, ``process-lifecycle-type-check`` ...), so this
+    compares concrete code identity instead: same file, the same unique
+    ``isinstance(expr, type)`` line from the patch, a candidate that names the
+    type mismatch, overlapping guarded behavior and the same concrete repair.
+    Anything short of that
+    stays separate; proximity and category equality are never sufficient.
+    """
+
+    if left.file != right.file:
         return False
+    if not left.type_guard_key or not right.type_guard_key:
+        return False
+    if left.type_guard_key != right.type_guard_key:
+        return False
+    # One guard can reject several worker strategies for different reasons.
+    # Source identity alone cannot establish that fixing either claim fixes
+    # the other: require an identical concrete repair as well.
+    if not (left.repair_fragments & right.repair_fragments):
+        return False
+    if not (left.type_guard_actions & right.type_guard_actions):
+        return False
+    if left.hunk_id and right.hunk_id and left.hunk_id != right.hunk_id:
+        return False
+    expected = left.type_guard_key.split()[-1].lower()
+    for claim in (left, right):
+        named = claim.identifiers | claim.strong_identifiers
+        # The candidate must actually describe a type-guard mismatch: it
+        # names ``isinstance`` and the same expected type from the patch.
+        if "isinstance" not in named or expected not in named:
+            return False
+    return True
+
+
+def _are_duplicates(left: RootCauseClaim, right: RootCauseClaim) -> bool:
     # Independent deterministic findings remain independent evidence.
     if left.is_detector and right.is_detector:
+        return False
+    # Category aliases need not be enumerated when two descriptions target
+    # the exact same source occurrence and quote the same concrete repair.
+    # Similar prose, nearby lines, and a common suggested API are insufficient.
+    if (
+        left.file == right.file
+        and left.line > 0
+        and left.line == right.line
+        and left.anchor_text
+        and left.anchor_text == right.anchor_text
+        and left.repair_fragments & right.repair_fragments
+        and left.strong_identifiers & right.strong_identifiers
+    ):
+        return True
+    if _same_type_guard(left, right):
+        return True
+    if not left.causal_family or left.causal_family != right.causal_family:
         return False
     if left.file != right.file:
         if left.causal_family != "stored-xss-flow":
@@ -600,7 +711,7 @@ def cluster_root_causes(
     groups: list[list[int]] = []
 
     for index, claim in enumerate(claims):
-        if not claim.causal_family:
+        if not claim.causal_family and not claim.type_guard_key and not claim.repair_fragments:
             groups.append([index])
             continue
         for group in groups:

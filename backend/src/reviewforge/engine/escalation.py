@@ -32,6 +32,7 @@ from reviewforge.engine.detectors.quality import is_diff_proven_quality_regressi
 from reviewforge.engine.reviewers import build_reviewer_tools
 from reviewforge.engine.security_categories import is_security_category, normalize_category
 from reviewforge.tools.gateway import ToolGateway
+from reviewforge.tools.source_excerpt import project_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +138,8 @@ _PUBLICATION_GATE_SYSTEM_PROMPT = """你是 ReviewForge 的最终发布仲裁器
    如果候选声称本次变更删除、移动或缩小了锁、guard、校验、参数或 API 契约，
    必须再调用 read_diff 核对删除行和新增行；当前文件内容不能证明“本次变更引入”。
 2. 只有证据能证明本次变更引入了具体、可复现且有用户影响的缺陷时，才输出 confirmed。
-3. 证据不足、只存在理论可能、依赖未证明前提、只是风格偏好或仅建议补测试/文档时，输出 false_positive。
+3. 证据不足、工具失败、原文被截断或仍依赖未证明前提时，继续补读；无法补齐则输出 inconclusive。
+   已有反证、只是风格偏好或仅建议补测试/文档时，输出 false_positive。缺证不是反证。
 4. 空指针/越界结论必须排除已有 guard、框架契约和调用方前置条件。
 5. 参数、返回值、单位、方向或 API 契约结论必须核对真实声明或至少两个独立一致的兄弟调用。
 6. 安全结论必须证明攻击者可控输入到危险 sink 的完整数据流；危险 API 名称本身不构成漏洞。
@@ -147,7 +149,7 @@ _PUBLICATION_GATE_SYSTEM_PROMPT = """你是 ReviewForge 的最终发布仲裁器
 
 只输出严格 JSON：
 {
-  "verdict": "confirmed 或 false_positive",
+  "verdict": "confirmed、false_positive 或 inconclusive",
   "confidence": 0.0-1.0,
   "reason": "简洁、基于证据的中文理由",
   "evidence_quote": "从工具结果逐字复制、直接支持 verdict 的最短代码片段"
@@ -251,8 +253,14 @@ class EscalationReviewer:
             if self._tool_result_loads.get(cache_key) is load and load.done():
                 self._tool_result_loads.pop(cache_key, None)
 
-        result_text = str(result)[:MAX_TOOL_OUTPUT_CHARS]
-        if scope == self._cache_key and self._is_cacheable_tool_result(result_text):
+        result_text = str(result)
+        # Cache only complete small results. A cached prefix permanently hid
+        # later anchor lines even after the caller requested a new projection.
+        if (
+            scope == self._cache_key
+            and len(result_text) <= MAX_TOOL_OUTPUT_CHARS
+            and self._is_cacheable_tool_result(result_text)
+        ):
             self._tool_result_cache[cache_key] = result_text
             self._tool_result_cache.move_to_end(cache_key)
             while len(self._tool_result_cache) > _MAX_VERIFICATION_TOOL_CACHE_ENTRIES:
@@ -311,6 +319,8 @@ class EscalationReviewer:
         tool_map: dict[str, Any],
         budget: TokenBudget,
         finding_id: str,
+        *,
+        finding: Finding | None = None,
     ) -> dict | None:
         """Run the bounded agentic tool loop. Returns parsed verdict or None."""
         call_counter: dict[str, int] = {}
@@ -371,7 +381,14 @@ class EscalationReviewer:
                     except Exception as e:
                         result = f"Tool error: {e}"
 
-                result = str(result)[:MAX_TOOL_OUTPUT_CHARS]
+                result = project_tool_result(
+                    name,
+                    args,
+                    result,
+                    limit=MAX_TOOL_OUTPUT_CHARS,
+                    anchor_file=finding.file if finding else "",
+                    anchor_line=finding.line if finding else 0,
+                )
                 chat.append(ToolMessage(content=result, tool_call_id=tc_id))
 
         return None
@@ -421,7 +438,7 @@ class EscalationReviewer:
         sys_msg, user_msg = self._build_prompt(finding)
         chat = [sys_msg, user_msg]
 
-        result = await self._run_tool_loop(chat, llm, tool_map, budget, finding.id)
+        result = await self._run_tool_loop(chat, llm, tool_map, budget, finding.id, finding=finding)
         if result:
             return self._apply_verdict(finding, result)
 
@@ -532,8 +549,10 @@ class PublicationGateReviewer(EscalationReviewer):
 - 初步核实理由: {finding.verify_reason}
 
 先调用 read_file(file_path="{finding.file}", start_line={max(1, finding.line - 120)}, end_line={finding.line + 120})。
-如果描述涉及删除、移动、回归或前后行为变化，再调用 read_diff(file_path="{finding.file}")；
-其余情况按需搜索契约。最后只输出 JSON，并从工具结果逐字复制 evidence_quote。
+如果描述涉及删除、移动、回归或前后行为变化，再调用 read_diff(file_path="{finding.file}", focus_line={finding.line})；
+其余情况按需搜索契约，并读取找到的真实声明。搜索范围或回执不完整不能证明代码不存在。
+遇到 incomplete 回执按提示缩小行窗口继续读取；不能补齐所需原文则输出 inconclusive。
+最后只输出 JSON，并从工具结果逐字复制 evidence_quote。
 若证据来自不相邻的多处代码，用单独一行 `...` 分隔逐字片段，不要自行改写。"""
         return SystemMessage(content=_PUBLICATION_GATE_SYSTEM_PROMPT), HumanMessage(content=user)
 
@@ -580,6 +599,11 @@ class PublicationGateReviewer(EscalationReviewer):
         """Require all approval evidence to be copied from tool output."""
 
         checked = dict(verdict)
+        if checked.get("verdict") == "inconclusive":
+            finding.status = "candidate"
+            finding.verified_by = "publication-gate-inconclusive"
+            finding.verify_reason = str(checked.get("reason") or "Required source evidence is unavailable.")
+            return finding
         ungrounded = False
         if checked.get("verdict") == "confirmed":
             quote = str(checked.get("evidence_quote") or "").strip()

@@ -108,6 +108,8 @@ class TriageStats:
     triage_filtered: int = 0
     triage_needs_tool: int = 0
     triage_failed: int = 0
+    triage_split_batches: int = 0
+    triage_recovered_batches: int = 0
     agentic_attempted: int = 0
     agentic_confirmed: int = 0
     agentic_filtered: int = 0
@@ -131,6 +133,8 @@ class TriageStats:
             "triage_filtered": self.triage_filtered,
             "triage_needs_tool": self.triage_needs_tool,
             "triage_failed": self.triage_failed,
+            "triage_split_batches": self.triage_split_batches,
+            "triage_recovered_batches": self.triage_recovered_batches,
             "agentic_attempted": self.agentic_attempted,
             "agentic_confirmed": self.agentic_confirmed,
             "agentic_filtered": self.agentic_filtered,
@@ -151,6 +155,7 @@ class _BatchOutcome:
     verdicts: tuple[TriageVerdict, ...] = ()
     error: str = ""
     provider_error: bool = False
+    truncated: bool = False
 
 
 def _provider_error_summary(exc: BaseException) -> str:
@@ -426,23 +431,22 @@ class PublicationTriage:
         outcomes = await asyncio.gather(*(run_batch(batch) for batch in batches))
         verdicts: dict[str, TriageVerdict] = {}
 
-        for batch, outcome in zip(batches, outcomes, strict=True):
-            if outcome.error:
-                stats.triage_failed += 1
-                stats.retryable = True
-                stats.errors.append(outcome.error)
-                if outcome.provider_error:
-                    stats.provider_errors += 1
-                for finding in batch:
-                    verdicts[finding.id] = TriageVerdict(
-                        finding.id,
-                        VERDICT_NEEDS_TOOL,
-                        finding.confidence,
-                        "Batch triage failed; tool verification required.",
-                    )
-                stats.triage_needs_tool += len(batch)
-                continue
+        def record_failure(batch: list[Finding], outcome: _BatchOutcome) -> None:
+            stats.triage_failed += 1
+            stats.retryable = True
+            stats.errors.append(outcome.error)
+            if outcome.provider_error:
+                stats.provider_errors += 1
+            for finding in batch:
+                verdicts[finding.id] = TriageVerdict(
+                    finding.id,
+                    VERDICT_NEEDS_TOOL,
+                    finding.confidence,
+                    "Batch triage failed; tool verification required.",
+                )
+            stats.triage_needs_tool += len(batch)
 
+        def record_verdicts(batch: list[Finding], outcome: _BatchOutcome) -> None:
             for finding, verdict in zip(batch, outcome.verdicts, strict=True):
                 if verdict.verdict == VERDICT_FALSE_POSITIVE and self._is_recall_protected(finding):
                     verdict = TriageVerdict(
@@ -469,6 +473,44 @@ class PublicationTriage:
                     stats.triage_filtered += 1
                 else:
                     stats.triage_needs_tool += 1
+
+        # A batch cut off at the output limit is retried once as two smaller
+        # batches.  Only the truncated batch is resent; batches that already
+        # returned verdicts, and transport or format failures, are untouched.
+        truncated_batches: list[list[Finding]] = []
+        for batch, outcome in zip(batches, outcomes, strict=True):
+            if outcome.error:
+                if outcome.truncated and len(batch) > 1:
+                    truncated_batches.append(batch)
+                else:
+                    record_failure(batch, outcome)
+                continue
+            record_verdicts(batch, outcome)
+
+        if truncated_batches:
+            split_batches: list[list[Finding]] = []
+            for batch in truncated_batches:
+                midpoint = len(batch) // 2
+                split_batches.append(batch[:midpoint])
+                split_batches.append(batch[midpoint:])
+            stats.triage_split_batches += len(truncated_batches)
+            if self._events:
+                self._events.emit(
+                    "publication_triage.split_retry",
+                    {
+                        "truncated_batches": len(truncated_batches),
+                        "split_batches": len(split_batches),
+                    },
+                )
+            split_outcomes = await asyncio.gather(*(run_batch(batch) for batch in split_batches))
+            for batch, outcome in zip(split_batches, split_outcomes, strict=True):
+                if outcome.error:
+                    record_failure(batch, outcome)
+                    continue
+                # Counted per recovered sub-batch: the audit trail shows how
+                # much of each truncated batch the split pass salvaged.
+                stats.triage_recovered_batches += 1
+                record_verdicts(batch, outcome)
 
         for finding in overflow:
             verdicts[finding.id] = TriageVerdict(
@@ -521,6 +563,18 @@ class PublicationTriage:
                 )
             return _BatchOutcome(error=error, provider_error=True)
 
+        # Provider termination is checked before parsing. Even syntactically
+        # complete JSON is not a successful verdict when generation hit length.
+        if self._was_truncated(response):
+            if self._events:
+                self._events.emit(
+                    "publication_triage.truncated",
+                    {"batch_size": len(batch), "finish_reason": self._finish_reason(response)},
+                )
+            return _BatchOutcome(
+                error="Publication triage response was truncated at the output limit.",
+                truncated=True,
+            )
         content = self._message_content(response)
         parsed = self._parse_verdicts(content, [finding.id for finding in batch])
         if parsed is None:
@@ -532,6 +586,17 @@ class PublicationTriage:
                 )
             return _BatchOutcome(error=error)
         return _BatchOutcome(verdicts=tuple(parsed))
+
+    @staticmethod
+    def _finish_reason(response: Any) -> str:
+        metadata = getattr(response, "response_metadata", None) or {}
+        if not isinstance(metadata, dict):
+            return ""
+        return str(metadata.get("finish_reason") or metadata.get("stop_reason") or "").strip().lower()
+
+    @classmethod
+    def _was_truncated(cls, response: Any) -> bool:
+        return cls._finish_reason(response) in {"length", "max_tokens"}
 
     @staticmethod
     def _message_content(response: Any) -> str:

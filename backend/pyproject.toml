@@ -1,6 +1,6 @@
 [project]
 name = "reviewforge"
-version = "0.2.0"
+version = "5.0.0"
 description = "AI multi-agent code review system"
 requires-python = ">=3.11"
 dependencies = [

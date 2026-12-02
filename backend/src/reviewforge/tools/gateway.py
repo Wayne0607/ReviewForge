@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from dataclasses import replace
 from typing import Any
 
@@ -26,6 +27,7 @@ from reviewforge.core.change_manifest import (
 from reviewforge.core.specs import SpecRegistry
 from reviewforge.core.state import StateStore
 from reviewforge.tools.github_api import MAX_REVIEW_COMMENTS_PER_REQUEST, GitHubClient
+from reviewforge.tools.source_excerpt import focus_diff
 from reviewforge.tools.workspace import DEFAULT_MAX_BYTES, PRHeadWorkspace, WorkspaceUnavailable
 
 logger = logging.getLogger(__name__)
@@ -115,7 +117,7 @@ class ToolGateway:
         # resulting patches are owned by the per-run StateStore.
         self._diff_loads: dict[int, asyncio.Task[dict[str, str]]] = {}
         self._change_loads: dict[int, asyncio.Task[dict[str, FileChange]]] = {}
-        # Hypothesis/shadow tool reads share one pinned workspace per run.  The
+        # Repository searches and non-legacy reads share one pinned workspace. The
         # map is intentionally keyed by StateStore identity because StateStore
         # is mutable and therefore not hashable.
         self._workspaces: dict[int, PRHeadWorkspace] = {}
@@ -181,11 +183,11 @@ class ToolGateway:
         await self.ensure_file_diffs(state)
         file_path = params["file_path"]
         if state.file_diffs is not None and file_path in state.file_diffs:
-            return state.file_diffs[file_path]
-        # Compatibility fallback for lightweight clients and a file missing
-        # from an otherwise valid bulk response. Real PR files normally hit the
-        # per-run cache above and never re-fetch the paginated list.
-        return await self._github.get_file_diff(state.repo, state.pr_number, file_path)
+            patch = state.file_diffs[file_path]
+        else:
+            # Compatibility fallback for a file missing from a bulk response.
+            patch = await self._github.get_file_diff(state.repo, state.pr_number, file_path)
+        return focus_diff(patch, params["focus_line"]) if params.get("focus_line") is not None else patch
 
     async def ensure_file_diffs(self, state: StateStore) -> None:
         """Populate the per-run diff cache with one bulk PR-files request."""
@@ -409,7 +411,7 @@ class ToolGateway:
             )
 
         content = await self._github.get_file_content(
-            state.repo,
+            state.head_repo or state.repo,
             state.head_sha,
             params["file_path"],
         )
@@ -426,23 +428,39 @@ class ToolGateway:
         return "\n".join(f"{line_no}: {lines[line_no - 1]}" for line_no in range(start, end + 1))
 
     async def _search_code(self, params: dict[str, Any], state: StateStore) -> str:
+        # GitHub's repository search is not pinned to the PR head. Never use
+        # that index for legacy either: historical and newly added definitions
+        # must be searched in the same version that read_file returns.
+        file_glob = params.get("file_glob", "")
         if self._pipeline_requires_workspace():
             workspace = await self._workspace_for(state)
-            file_glob = params.get("file_glob", "")
             hits = workspace.grep(
                 params["pattern"],
                 globs=[file_glob] if file_glob else None,
                 max_hits=10,
             )
             return "\n".join(f"- {hit.path}:{hit.line}: {hit.text}" for hit in hits) or "No results"
-        return await self._github.search_code(state.repo, params["pattern"], params.get("file_glob", ""))
+        re.compile(params["pattern"])
+        workspace = await self._workspace_for(state)
+        if workspace.source == "api-fallback":
+            raise WorkspaceUnavailable("pinned-search-unavailable: head archive could not be searched")
+        hits = workspace.grep(
+            params["pattern"], globs=[file_glob] if file_glob else None, max_hits=11, context=2, diverse=True
+        )
+        scope = (
+            f"[search scope: {workspace.info.head_repo}@{workspace.info.head_sha}; "
+            f"snapshot_complete={str(not workspace.truncated).lower()}; "
+            f"matches_limited={str(len(hits) > 10).lower()}; glob={file_glob or '*'}]"
+        )
+        results = "\n".join(f"- {hit.path}:{hit.line}\n{hit.excerpt}" for hit in hits[:10])
+        return scope + "\n" + (results or "No matches in the available snapshot and requested scope.")
 
     def _pipeline_requires_workspace(self) -> bool:
-        """Use the pinned workspace only for non-legacy pipeline modes.
+        """Use workspace file reads for non-legacy pipeline modes.
 
         T4 will add the typed PipelineV4Config.  Reading the kill switch here
-        keeps T2's gateway wiring independent of that later module while the
-        default remains byte-for-byte compatible with the legacy path.
+        keeps T2's gateway wiring independent of that later module. Legacy
+        file reads use the pinned contents API; searches always use workspace.
         """
 
         mode = self._pipeline_mode
@@ -461,6 +479,8 @@ class ToolGateway:
         generation = self._workspace_generations.get(state_key, 0)
         workspace = self._workspaces.get(state_key)
         if workspace is not None:
+            if workspace.info.head_sha != state.head_sha or workspace.info.head_repo != (state.head_repo or state.repo):
+                raise WorkspaceUnavailable("workspace-identity-mismatch")
             return workspace
 
         load = self._workspace_loads.get(state_key)
@@ -477,6 +497,9 @@ class ToolGateway:
             self._workspace_loads[state_key] = load
         try:
             workspace = await load
+            if workspace.info.head_sha != state.head_sha or workspace.info.head_repo != (state.head_repo or state.repo):
+                workspace.cleanup()
+                raise WorkspaceUnavailable("workspace-identity-mismatch")
             if self._workspace_generations.get(state_key, 0) != generation:
                 workspace.cleanup()
                 raise WorkspaceUnavailable("workspace cleaned before use", reason="workspace-cleaned")

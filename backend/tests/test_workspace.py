@@ -306,7 +306,7 @@ async def test_gateway_uses_workspace_only_when_pipeline_is_nonlegacy(monkeypatc
     )
     assert legacy == "fallback line 1\nfallback line 2\n"
     assert github.tarball_calls == []
-    assert github.content_calls == [("owner/repo", "head-sha", "python/service.py")]
+    assert github.content_calls == [("contributor/repo", "head-sha", "python/service.py")]
 
     monkeypatch.setenv("REVIEWFORGE_PIPELINE", "shadow")
     local = await gateway.invoke("read_file", {"file_path": "python/service.py"}, state, agent_name="security_reviewer")

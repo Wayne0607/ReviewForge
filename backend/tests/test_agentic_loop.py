@@ -334,6 +334,54 @@ def test_parse_findings_distinguishes_valid_empty_from_invalid(registry, gateway
     assert reviewer._parse_findings_result("not json") == ([], False)
 
 
+def test_candidate_ingestion_preserves_long_text_and_audits_invalid_peer(registry, gateway):
+    import json
+
+    from reviewforge.core.events import EventBus
+
+    events = []
+    bus = EventBus()
+    bus.subscribe(events.append)
+    reviewer = BaseReviewer(
+        name="test",
+        reviewer_type="test",
+        llm=MockChatLLM(),
+        registry=registry,
+        gateway=gateway,
+        event_bus=bus,
+    )
+    message = "A reachable call drops its required state. " * 50
+    findings, valid = reviewer._parse_findings_result(
+        json.dumps(
+            {
+                "findings": [
+                    {"file": "worker.py", "line": 9, "message": message},
+                    {"file": "", "message": "invalid path is retained only in the audit"},
+                ]
+            }
+        )
+    )
+    assert valid and len(findings) == 1
+    assert findings[0].message == message
+    proposals = [event for event in events if event.event_type == "reviewer.finding_proposed"]
+    assert len(proposals) == 2
+    assert proposals[0].data["finding_id"] == findings[0].id
+    assert proposals[1].data["raw"]["file"] == ""
+    rejected = [event for event in events if event.event_type == "reviewer.finding_rejected"]
+    assert rejected[0].data["reason"] == "schema-invalid"
+
+
+def test_all_invalid_candidates_are_not_a_successful_empty_review(registry, gateway):
+    reviewer = BaseReviewer(
+        name="test",
+        reviewer_type="test",
+        llm=MockChatLLM(),
+        registry=registry,
+        gateway=gateway,
+    )
+    assert reviewer._parse_findings_result('{"findings":[{"file":"","message":"bad"}]}') == ([], False)
+
+
 def test_parse_findings_recovers_complete_objects_from_truncated_output(registry, gateway):
     from reviewforge.engine.reviewers import BaseReviewer
 

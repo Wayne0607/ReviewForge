@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import tarfile
 
 from reviewforge.core.config import ReviewForgeConfig
 from reviewforge.core.database import Database
@@ -15,16 +17,22 @@ from reviewforge.tools.gateway import ToolGateway
 
 
 class _ContextGitHub:
+    async def get_repo_tarball(self, repo: str, ref: str) -> bytes:
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w:gz") as archive:
+            for path in ["src/service.py", "src/caller.py", "src/policy.py", "tests/test_service.py"]:
+                data = (await self.get_file_content(repo, ref, path)).encode()
+                entry = tarfile.TarInfo("snapshot/" + path)
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
+        return output.getvalue()
+
     async def get_file_content(self, repo: str, ref: str, file_path: str) -> str:
         assert ref == "head"
         return "def authorize(user):\n    return user.is_admin\n\ndef process(user):\n    return authorize(user)\n"
 
     async def search_code(self, repo: str, pattern: str, file_glob: str = "") -> str:
-        if pattern == "process":
-            return "- src/caller.py\n- tests/test_service.py\n- src/service.py"
-        if pattern == "authorize":
-            return "- tests/test_service.py\n- src/policy.py"
-        return "No results"
+        raise AssertionError("context references must use the pinned snapshot")
 
     async def get_pr_files(self, repo: str, pr_number: int):
         raise AssertionError("the supplied per-run diff cache should be reused")
@@ -55,7 +63,8 @@ async def test_context_engine_builds_symbol_references_tests_and_graph(tmp_path)
                 )
             },
         )
-        manifest = await ContextEngine(ToolGateway(build_registry(), _ContextGitHub()), db).build(state)
+        gateway = ToolGateway(build_registry(), _ContextGitHub())
+        manifest = await ContextEngine(gateway, db).build(state)
 
         assert manifest is state.impact_manifest
         indexed = manifest["files"][0]
@@ -63,6 +72,8 @@ async def test_context_engine_builds_symbol_references_tests_and_graph(tmp_path)
         assert indexed["changed_symbols"][0]["added_lines"] == [5]
         assert {item["symbol"] for item in manifest["references"]} >= {"process", "authorize"}
         assert manifest["candidate_tests"] == ["tests/test_service.py"]
+        assert all(not path.startswith(("[", "1:")) for item in manifest["references"] for path in item["paths"])
+        assert all("src/service.py" not in item["paths"] for item in manifest["references"])
         assert any(item["kind"] == "definition" for item in manifest["historical_graph"])
         assert any(item["kind"] == "call" for item in manifest["historical_graph"])
         assert all(item.get("file") != "unrelated/other.py" for item in manifest["historical_graph"])
@@ -73,6 +84,7 @@ async def test_context_engine_builds_symbol_references_tests_and_graph(tmp_path)
         assert any(fact["kind"] == "return-or-error" for fact in process_page["facts"])
         assert any(page["source"]["path"] == "src/caller.py" for page in manifest["wiki_pages"])
     finally:
+        await gateway.cleanup_workspace(state)
         await db.close()
 
 

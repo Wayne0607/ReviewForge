@@ -100,6 +100,85 @@ def test_category_and_proximity_without_concrete_identity_do_not_cluster() -> No
     assert result.absorbed == ()
 
 
+def test_same_source_occurrence_and_exact_repair_cross_category_cluster() -> None:
+    left = _finding("left", category="state-not-reset", message="setError(true) leaves the flag sticky")
+    right = _finding("right", category="validation-lifecycle", message="setError(true) retains a stale flag")
+    left.suggestion = "Reset it with `setError(false)` on success."
+    right.suggestion = "After success call `setError(false)`."
+    result = cluster_root_causes([left, right], file_diffs={left.file: _patch("start()", "setError(true)")})
+    assert len(result.kept) == 1
+    assert len(result.absorbed) == 1
+
+
+@pytest.mark.parametrize("different_line", [False, True])
+def test_similar_repair_does_not_merge_different_source_occurrences_or_edits(different_line) -> None:
+    left = _finding("left", category="state-not-reset", message="setError(true) leaves a flag sticky", line=1)
+    right = _finding(
+        "right",
+        category="validation-lifecycle",
+        message="setError(true) leaves another flag sticky",
+        line=2 if different_line else 1,
+    )
+    left.suggestion = "Use `setError(false)`."
+    right.suggestion = "Use `setError(false)`." if different_line else "Use `setError(null)`."
+    result = cluster_root_causes([left, right], file_diffs={left.file: _patch("setError(true)", "setError(true)")})
+    assert result.kept == (left, right)
+
+
+def test_same_guard_on_guard_and_body_line_clusters_but_separate_occurrences_do_not() -> None:
+    file = "worker.py"
+    patch = _patch(
+        "if isinstance(job, Worker):",
+        "    job.terminate()",
+        "next_job()",
+        "if isinstance(job, Worker):",
+        "    job.terminate()",
+    )
+    first = _finding(
+        "first", file=file, category="type-check", line=1, message="isinstance(job, Worker) misses the concrete worker"
+    )
+    body = _finding(
+        "body",
+        file=file,
+        category="resource-lifecycle",
+        line=2,
+        message="isinstance(job, Worker) prevents terminate() from running",
+    )
+    second = _finding(
+        "second", file=file, category="type-check", line=4, message="isinstance(job, Worker) misses the concrete worker"
+    )
+    for finding in (first, body, second):
+        finding.suggestion = "Use `isinstance(job, BaseWorker)` for workers from the factory."
+    result = cluster_root_causes([first, body, second], file_diffs={file: patch})
+    assert len(result.kept) == 2
+    assert len(result.absorbed) == 1
+    assert "second" not in dict(result.absorbed_to_representative)
+
+
+def test_same_guard_keeps_distinct_worker_strategy_failures_separate() -> None:
+    process = _finding(
+        "spawn",
+        file="worker.py",
+        category="type-check",
+        line=1,
+        message="isinstance(job, Worker) excludes a spawned process; terminate() is skipped",
+    )
+    thread = _finding(
+        "thread",
+        file=process.file,
+        category="resource-lifecycle",
+        line=2,
+        message="isinstance(job, Worker) skips terminate() for a thread, then replaces a still-live worker",
+    )
+    process.suggestion = "Check `isinstance(job, BaseWorker)` before calling terminate()."
+    thread.suggestion = "Call `job.request_stop()` and join the old thread before replacement."
+    result = cluster_root_causes(
+        [process, thread], file_diffs={process.file: _patch("if isinstance(job, Worker):", "    job.terminate()")}
+    )
+    assert result.kept == (process, thread)
+    assert result.absorbed == ()
+
+
 def test_same_identifier_in_different_files_does_not_cluster() -> None:
     left = _finding("left", category="context-loss", message="klog.NewContext loses fields", file="a.go")
     right = _finding("right", category="lost-logger", message="klog.NewContext loses fields", file="b.go")

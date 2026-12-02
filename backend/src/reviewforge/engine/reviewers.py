@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import uuid
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
@@ -27,6 +28,7 @@ from reviewforge.engine.language import resolve_output_language
 from reviewforge.engine.prompt import build_reviewer_prompt
 from reviewforge.engine.security_categories import is_security_category, normalize_category
 from reviewforge.tools.gateway import ToolGateway
+from reviewforge.tools.source_excerpt import project_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -59,15 +61,18 @@ def build_reviewer_tools(
         return await gw.invoke("read_file", params, state, agent_name=agent_name) or ""
 
     async def search_code(pattern: str, file_glob: str = "") -> str:
-        """Search code in repo by pattern."""
+        """Search a regex in the repository snapshot at the PR head."""
         return (
             await gw.invoke("search_code", {"pattern": pattern, "file_glob": file_glob}, state, agent_name=agent_name)
             or ""
         )
 
-    async def read_diff(file_path: str) -> str:
-        """Read diff for a specific file in this PR."""
-        return await gw.invoke("read_diff", {"file_path": file_path}, state, agent_name=agent_name) or ""
+    async def read_diff(file_path: str, focus_line: int | None = None) -> str:
+        """Read the PR diff, optionally selecting a hunk by its head line."""
+        params: dict[str, Any] = {"file_path": file_path}
+        if focus_line is not None:
+            params["focus_line"] = focus_line
+        return await gw.invoke("read_diff", params, state, agent_name=agent_name) or ""
 
     async def get_change_context(file_path: str = "", symbol: str = "") -> str:
         """Read changed symbols, repository references and historical graph context."""
@@ -83,9 +88,11 @@ def build_reviewer_tools(
         StructuredTool.from_function(
             coroutine=search_code,
             name="search_code",
-            description="在仓库搜索代码，定位调用方/定义，判断输入是否在别处已被校验",
+            description="在 PR head 固定快照搜索正则，定位调用方/定义；范围不完整时不能证明不存在",
         ),
-        StructuredTool.from_function(coroutine=read_diff, name="read_diff", description="读取某文件在本 PR 的 diff"),
+        StructuredTool.from_function(
+            coroutine=read_diff, name="read_diff", description="读取 PR diff；focus_line 可按 head 行号选择其他 hunk"
+        ),
         StructuredTool.from_function(
             coroutine=get_change_context,
             name="get_change_context",
@@ -312,7 +319,7 @@ class BaseReviewer:
                     except Exception as e:
                         result = f"Tool error: {e}"
 
-                result = str(result)[:MAX_TOOL_OUTPUT_CHARS]
+                result = project_tool_result(name, args, result, limit=MAX_TOOL_OUTPUT_CHARS)
                 chat.append(ToolMessage(content=result, tool_call_id=tc_id))
 
         # Budget/steps exhausted: force final findings
@@ -435,6 +442,11 @@ class BaseReviewer:
             recovered = data is not None
         if data is None:
             logger.warning(f"{self.name}: invalid JSON output")
+            if self._events:
+                self._events.emit(
+                    "reviewer.output_invalid",
+                    {"reviewer": self.name, "reason": "invalid-json", "raw_output": content},
+                )
             return [], False
 
         if recovered:
@@ -457,15 +469,26 @@ class BaseReviewer:
             return [], False
 
         findings = []
-        for item in raw_findings:
+        invalid_count = 0
+        for index, item in enumerate(raw_findings):
+            proposal_id = f"finding_{uuid.uuid4().hex[:8]}"
+            audit = {"reviewer": self.name, "finding_id": proposal_id, "index": index}
+            if self._events:
+                self._events.emit("reviewer.finding_proposed", {**audit, "raw": item})
             if not isinstance(item, dict):
+                invalid_count += 1
+                if self._events:
+                    self._events.emit("reviewer.finding_rejected", {**audit, "reason": "not-an-object"})
                 continue
             category = normalize_category(str(item.get("category", "")))
             if self.reviewer_type not in {"security", "dependency"} and is_security_category(category):
+                if self._events:
+                    self._events.emit("reviewer.finding_rejected", {**audit, "reason": "outside-reviewer-dimension"})
                 continue
             try:
                 findings.append(
                     Finding(
+                        id=proposal_id,
                         file=item.get("file", ""),
                         line=item.get("line", 0),
                         severity=item.get("severity", "info"),
@@ -475,9 +498,31 @@ class BaseReviewer:
                         confidence=item.get("confidence", 0.5),
                     )
                 )
+                if self._events:
+                    self._events.emit("reviewer.finding_parsed", audit)
             except Exception as e:
+                invalid_count += 1
                 logger.warning(f"{self.name}: skipped invalid finding {item!r}: {e}")
-        return self._cap_findings(findings), True
+                if self._events:
+                    self._events.emit(
+                        "reviewer.finding_rejected", {**audit, "reason": "schema-invalid", "error": str(e)}
+                    )
+        kept = self._cap_findings(list(findings))
+        kept_ids = {finding.id for finding in kept}
+        if self._events:
+            for finding in findings:
+                self._events.emit(
+                    "reviewer.finding_selected",
+                    {
+                        "reviewer": self.name,
+                        "finding_id": finding.id,
+                        "selected": finding.id in kept_ids,
+                        "reason": "parsed" if finding.id in kept_ids else "existing-reviewer-cap",
+                    },
+                )
+        # Malformed proposals are not a successful empty review. Keep valid
+        # siblings when present; their rejected peers remain in the audit log.
+        return kept, not (invalid_count and not findings)
 
     def _parse_findings(self, content: str) -> list[Finding]:
         """Parse LLM JSON output into Finding objects."""

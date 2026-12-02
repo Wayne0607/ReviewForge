@@ -136,6 +136,7 @@ def build_registry() -> SpecRegistry:
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "File path in the PR"},
+                    "focus_line": {"type": "integer", "description": "Optional head line selecting a diff hunk"},
                 },
                 "required": ["file_path"],
             },
@@ -169,7 +170,7 @@ def build_registry() -> SpecRegistry:
     registry.register_tool(
         ToolSpec(
             name="search_code",
-            description="Search for a pattern in the repository",
+            description="Search a regex in the repository snapshot pinned to the PR head",
             input_schema={
                 "type": "object",
                 "properties": {

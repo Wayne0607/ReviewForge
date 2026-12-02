@@ -21,6 +21,8 @@ LANG_MAP = {
     ".js": "javascript",
     ".jsx": "javascript",
     ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".es6": "javascript",
     ".ts": "typescript",
     ".tsx": "typescript",
     ".vue": "typescript",

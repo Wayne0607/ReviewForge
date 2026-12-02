@@ -1,4 +1,4 @@
-name: V4 Dev CI
+name: Development CI
 
 on:
   push:

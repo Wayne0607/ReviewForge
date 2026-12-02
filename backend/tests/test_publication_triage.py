@@ -26,16 +26,38 @@ from reviewforge.tools.mock_github import MockGitHubClient
 
 
 class _StaticLLM:
-    def __init__(self, content: str = "", error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        content: str = "",
+        error: Exception | None = None,
+        *,
+        finish_reason: str | None = None,
+    ) -> None:
         self.content = content
         self.error = error
+        self.finish_reason = finish_reason
         self.calls = []
 
     async def ainvoke(self, messages, **kwargs):
         self.calls.append((messages, kwargs))
         if self.error:
             raise self.error
-        return AIMessage(content=self.content)
+        metadata = {"finish_reason": self.finish_reason} if self.finish_reason else {}
+        return AIMessage(content=self.content, response_metadata=metadata)
+
+
+class _SequenceLLM:
+    """Answers each call from a queue; records how many findings each call saw."""
+
+    def __init__(self, responses: list[tuple[str, str | None]]) -> None:
+        self._responses = list(responses)
+        self.calls: list[tuple[list, dict]] = []
+
+    async def ainvoke(self, messages, **kwargs):
+        self.calls.append((messages, kwargs))
+        content, finish_reason = self._responses.pop(0)
+        metadata = {"finish_reason": finish_reason} if finish_reason else {}
+        return AIMessage(content=content, response_metadata=metadata)
 
 
 def _state() -> StateStore:
@@ -275,6 +297,101 @@ async def test_invalid_batch_response_routes_everything_to_tools_and_retries():
     assert stats.triage_needs_tool == 2
     assert stats.retryable is True
     assert stats.provider_errors == 0
+
+
+@pytest.mark.asyncio
+async def test_truncated_batch_is_split_once_and_recovers_every_verdict():
+    findings = [_finding("f1"), _finding("f2"), _finding("f3"), _finding("f4")]
+    for index, finding in enumerate(findings):
+        finding.line = index + 1
+    llm = _SequenceLLM(
+        [
+            # Truncated at the output limit: a body that even looks complete
+            # must never be partially trusted.
+            (_response(("f1", VERDICT_CONFIRMED)), "length"),
+            (_response(("f1", VERDICT_FALSE_POSITIVE), ("f2", VERDICT_NEEDS_TOOL)), "stop"),
+            (_response(("f3", VERDICT_NEEDS_TOOL), ("f4", VERDICT_NEEDS_TOOL)), "stop"),
+        ]
+    )
+    triage = PublicationTriage(llm, config=PublicationTriageConfig(enabled=True))
+
+    verdicts, stats = await triage.classify(findings, _state())
+
+    # Only the truncated batch is resent, as two halves of the original.
+    assert len(llm.calls) == 3
+    assert stats.triage_split_batches == 1
+    assert stats.triage_recovered_batches == 2
+    assert stats.triage_failed == 0
+    assert stats.retryable is False
+    assert {finding_id: verdict.verdict for finding_id, verdict in verdicts.items()} == {
+        "f1": VERDICT_FALSE_POSITIVE,
+        "f2": VERDICT_NEEDS_TOOL,
+        "f3": VERDICT_NEEDS_TOOL,
+        "f4": VERDICT_NEEDS_TOOL,
+    }
+
+
+@pytest.mark.asyncio
+async def test_split_retry_keeps_unrecovered_sub_batch_partial():
+    findings = [_finding("f1"), _finding("f2"), _finding("f3"), _finding("f4")]
+    for index, finding in enumerate(findings):
+        finding.line = index + 1
+    llm = _SequenceLLM(
+        [
+            ("", "length"),
+            (_response(("f1", VERDICT_NEEDS_TOOL), ("f2", VERDICT_NEEDS_TOOL)), "stop"),
+            ("", "length"),
+        ]
+    )
+    triage = PublicationTriage(llm, config=PublicationTriageConfig(enabled=True))
+
+    verdicts, stats = await triage.classify(findings, _state())
+
+    assert len(llm.calls) == 3
+    assert stats.triage_split_batches == 1
+    assert stats.triage_recovered_batches == 1
+    assert stats.triage_failed == 1
+    assert stats.retryable is True
+    assert stats.provider_errors == 0
+    assert {verdict.verdict for verdict in verdicts.values()} == {VERDICT_NEEDS_TOOL}
+
+
+@pytest.mark.asyncio
+async def test_truncated_single_finding_batch_fails_without_resplitting():
+    llm = _SequenceLLM([("", "length")])
+    triage = PublicationTriage(llm, config=PublicationTriageConfig(enabled=True))
+
+    verdicts, stats = await triage.classify([_finding("only")], _state())
+
+    assert len(llm.calls) == 1
+    assert verdicts["only"].verdict == VERDICT_NEEDS_TOOL
+    assert stats.triage_split_batches == 0
+    assert stats.triage_failed == 1
+    assert stats.retryable is True
+
+
+@pytest.mark.asyncio
+async def test_complete_json_with_length_finish_is_never_an_approved_verdict():
+    llm = _SequenceLLM([(_response(("f1", VERDICT_CONFIRMED)), "length")])
+    triage = PublicationTriage(llm, config=PublicationTriageConfig(enabled=True))
+    verdicts, stats = await triage.classify([_finding("f1")], _state())
+    assert verdicts["f1"].verdict == VERDICT_NEEDS_TOOL
+    assert stats.triage_failed == 1
+    assert stats.retryable is True
+
+
+@pytest.mark.asyncio
+async def test_incomplete_response_without_length_finish_reason_is_not_split():
+    llm = _SequenceLLM([('{"verdicts": [{"id": "f1", "verdict": "confirmed"}]}', "stop")])
+    triage = PublicationTriage(llm, config=PublicationTriageConfig(enabled=True))
+
+    verdicts, stats = await triage.classify([_finding("f1"), _finding("f2")], _state())
+
+    assert len(llm.calls) == 1
+    assert stats.triage_split_batches == 0
+    assert stats.triage_failed == 1
+    assert stats.retryable is True
+    assert {verdict.verdict for verdict in verdicts.values()} == {VERDICT_NEEDS_TOOL}
 
 
 @pytest.mark.asyncio

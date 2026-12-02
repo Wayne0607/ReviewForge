@@ -276,8 +276,18 @@ class ContextEngine:
                     output = await self._gateway.invoke("search_code", {"pattern": symbol}, state)
                 except Exception as exc:
                     return {"symbol": symbol, "paths": [], "status": "unavailable", "error": type(exc).__name__}
-                paths = _parse_search_paths(str(output), state.files_changed)
-                return {"symbol": symbol, "paths": paths[:_MAX_REFERENCE_PATHS], "status": "ok"}
+                rendered = str(output)
+                paths = _parse_search_paths(rendered, state.files_changed)
+                scope = rendered.split("\n", 1)[0]
+                partial = len(paths) > _MAX_REFERENCE_PATHS or (
+                    scope.startswith("[search scope:")
+                    and ("snapshot_complete=false" in scope or "matches_limited=true" in scope)
+                )
+                return {
+                    "symbol": symbol,
+                    "paths": paths[:_MAX_REFERENCE_PATHS],
+                    "status": "partial" if partial else "ok",
+                }
 
         return list(await asyncio.gather(*(search(symbol) for symbol in symbols)))
 
@@ -596,11 +606,13 @@ def _parse_search_paths(output: str, changed_files: list[str]) -> list[str]:
     changed = set(changed_files)
     paths: list[str] = []
     for raw in output.splitlines():
-        candidate = raw.strip().removeprefix("- ").strip()
-        if not candidate or candidate == "No results" or candidate in changed:
+        # Search scope headers and numbered source context are not paths.
+        # Both the repository API and pinned search list hits with a bullet.
+        if not raw.startswith("- "):
             continue
-        # Mock/plugin clients may include a short ``path:line`` suffix.
-        candidate = re.sub(r":\d+(?::\d+)?$", "", candidate)
+        candidate = re.sub(r":\d+(?::.*)?$", "", raw[2:].strip())
+        if not candidate or candidate in changed:
+            continue
         if candidate not in paths:
             paths.append(candidate)
     return paths

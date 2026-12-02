@@ -30,6 +30,7 @@ _MAX_REVIEWER_NAME_LENGTH = 100
 _MAX_FILE_PATH_LENGTH = 1024
 _MAX_RATIONALE_INPUT_LENGTH = TASK_RATIONALE_MAX_LENGTH * 10
 _MAX_LOCALIZATION_FILES = 16
+_MAX_CORRECTNESS_FILES_PER_TASK = 32
 
 # ── 通用安全模式（不限语言）────────────────────────────────────────────
 _UNIVERSAL_SECURITY = [
@@ -337,11 +338,12 @@ class Planner:
     ) -> list[ReviewTask]:
         """Merge forced reviewers with LLM decisions.
 
-        On the first round, exactly one correctness_reviewer task covers all
+        On the first round, bounded correctness_reviewer tasks cover all
         production source files, even when security_reviewer or another
         specialised reviewer exists.  Duplicate LLM correctness proposals are
         collapsed (first rationale kept).  On re-planning rounds an empty
         result is valid (it signals convergence — nothing more to dispatch).
+        The per-task file bound partitions work; it must not drop later files.
         """
         correctness_files = _correctness_files(files)
         normalized_tasks: list[ReviewTask] = []
@@ -350,12 +352,13 @@ class Planner:
             if task.reviewer == "correctness_reviewer":
                 if correctness_added or not correctness_files:
                     continue
-                normalized_tasks.append(
+                normalized_tasks.extend(
                     ReviewTask(
                         reviewer="correctness_reviewer",
-                        files=correctness_files,
+                        files=correctness_files[i : i + _MAX_CORRECTNESS_FILES_PER_TASK],
                         rationale=task.rationale,
                     )
+                    for i in range(0, len(correctness_files), _MAX_CORRECTNESS_FILES_PER_TASK)
                 )
                 correctness_added = True
                 continue
@@ -383,12 +386,13 @@ class Planner:
             and correctness_files
             and "correctness_reviewer" not in {task.reviewer for task in merged}
         ):
-            merged.append(
+            merged.extend(
                 ReviewTask(
                     reviewer="correctness_reviewer",
-                    files=correctness_files,
+                    files=correctness_files[i : i + _MAX_CORRECTNESS_FILES_PER_TASK],
                     rationale="default observable-correctness review",
                 )
+                for i in range(0, len(correctness_files), _MAX_CORRECTNESS_FILES_PER_TASK)
             )
 
         return merged
@@ -576,6 +580,9 @@ def _correctness_files(files: list[str]) -> list[str]:
         ".go",
         ".java",
         ".js",
+        ".es6",
+        ".mjs",
+        ".cjs",
         ".jsx",
         ".kt",
         ".kts",
@@ -588,6 +595,15 @@ def _correctness_files(files: list[str]) -> list[str]:
         ".ts",
         ".tsx",
         ".vue",
+        ".svelte",
+        ".erb",
+        ".hbs",
+        ".handlebars",
+        ".html",
+        ".css",
+        ".scss",
+        ".sass",
+        ".less",
     )
     selected: list[str] = []
     for file_path in files:
@@ -597,8 +613,6 @@ def _correctness_files(files: list[str]) -> list[str]:
         if any(marker in f"/{normalized}" for marker in ("/examples/", "/fixtures/", "/generated/", "/vendor/")):
             continue
         selected.append(file_path)
-        if len(selected) >= 32:
-            break
     return selected
 
 

@@ -788,7 +788,10 @@ class Orchestrator:
 
         mode = self._pipeline_v4_config.mode
         if mode == "legacy":
-            return await self._run_legacy(state)
+            try:
+                return await self._run_legacy(state)
+            finally:
+                await self._gateway.cleanup_workspace(state)
         if mode == "hypothesis":
             return await self._run_hypothesis(state)
         if mode == "review_v42":
@@ -1270,6 +1273,7 @@ class Orchestrator:
                 )
             if dropped_ids:
                 self._events.emit("verifier.completed", {"kept": len(candidates), "merged": len(dropped_ids)})
+            self._audit_finding_stage(state, "verifier")
 
             # Remove generic "missing tests/docs" advice before the escalation
             # split.  This deterministic evidence gate avoids spending an
@@ -1447,6 +1451,7 @@ class Orchestrator:
             # causal description during calibration; removing those duplicates
             # here also avoids repeated Publication Gate calls.
             confirmed_for_publication = state.list_findings(status="confirmed")
+            self._audit_finding_stage(state, "calibration-and-escalation")
             if confirmed_for_publication:
                 self._apply_root_cause_clustering(
                     confirmed_for_publication,
@@ -1479,6 +1484,7 @@ class Orchestrator:
                 state,
                 phase="normal-publication",
             )
+            self._audit_finding_stage(state, "publication")
 
             # Persist all findings to DB
             if self._db:
@@ -1595,6 +1601,24 @@ class Orchestrator:
                 await self._db.fail_run(run_id, str(e))
             raise
 
+    def _audit_finding_stage(self, state: StateStore, phase: str) -> None:
+        """Observe candidate dispositions without changing the review state."""
+        self._events.emit(
+            "finding.pipeline_snapshot",
+            {
+                "phase": phase,
+                "findings": [
+                    {
+                        "finding_id": finding.id,
+                        "status": finding.status,
+                        "verified_by": finding.verified_by,
+                        "reason": finding.verify_reason,
+                    }
+                    for finding in state.list_findings()
+                ],
+            },
+        )
+
     def _apply_root_cause_clustering(
         self,
         candidates: list[Finding],
@@ -1655,7 +1679,10 @@ class Orchestrator:
                     f"Merged into root-cause representative {representative_id} (family={family_by_id[absorbed.id]})."
                 ),
             )
-        self._events.emit("root_cause_cluster.completed", {**result.stats, "phase": phase})
+        self._events.emit(
+            "root_cause_cluster.completed",
+            {**result.stats, "phase": phase, "absorbed_to_representative": representative_by_id},
+        )
         return list(result.kept)
 
     def _apply_publication_global_dedup(
@@ -1718,7 +1745,10 @@ class Orchestrator:
             )
             stats["collapsed"] += 1
         stats["pending_output"] = len(state.list_findings(status="confirmed"))
-        self._events.emit("publication_global_dedup.completed", {**stats, "phase": phase})
+        self._events.emit(
+            "publication_global_dedup.completed",
+            {**stats, "phase": phase, "absorbed_to_representative": representative_by_id},
+        )
         return stats
 
     @staticmethod

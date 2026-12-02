@@ -31,8 +31,12 @@ class FindingSchema(BaseModel):
     line: int = Field(..., ge=0)
     severity: str = Field(default="info", pattern="^(info|warning|error)$")
     category: str = Field(default="", max_length=50)
-    message: str = Field(..., min_length=1, max_length=1000)
-    suggestion: str = Field(default="", max_length=2000)
+    # These are internal candidate facts, not a rendered comment field.
+    # A display-size constraint used to discard complete model discoveries
+    # before independent verification could evaluate them. Preserve the text;
+    # short public wording is a reviewer/editor concern, not an ingestion cap.
+    message: str = Field(..., min_length=1)
+    suggestion: str = Field(default="")
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     reviewer: str = Field(default="")
     status: str = Field(default="candidate", pattern="^(candidate|confirmed|false_positive|reported)$")

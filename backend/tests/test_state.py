@@ -11,6 +11,19 @@ def test_state_add_finding():
     assert len(state.findings) == 1
 
 
+def test_long_candidate_text_survives_creation_update_and_snapshot():
+    message = "trigger and concrete consequence; " * 100
+    suggestion = "preserve the contract and fix the branch; " * 100
+    finding = Finding(file="worker.py", line=7, message=message, suggestion=suggestion)
+    state = StateStore()
+    state.add_finding(finding)
+    state.update_finding(finding.id, status="confirmed")
+    stored = state.snapshot()["findings"]
+    value = stored[finding.id] if isinstance(stored, dict) else stored[0]
+    assert value["message"] == message
+    assert value["suggestion"] == suggestion
+
+
 def test_finding_persists_validated_line_coercion():
     finding = Finding(file="test.py", line="123", message="normalized")  # type: ignore[arg-type]
 

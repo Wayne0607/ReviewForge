@@ -51,9 +51,12 @@ def build_reviewer_tools(
         file_path: str,
         start_line: int | None = None,
         end_line: int | None = None,
+        side: str = "head",
     ) -> str:
-        """Read full or line-windowed file content at the PR head commit."""
+        """Read original content at the fixed PR head or base commit (rename: use the old path on base)."""
         params: dict[str, Any] = {"file_path": file_path}
+        if side != "head":
+            params["side"] = side
         if start_line is not None:
             params["start_line"] = start_line
         if end_line is not None:
@@ -83,7 +86,7 @@ def build_reviewer_tools(
         StructuredTool.from_function(
             coroutine=read_file,
             name="read_file",
-            description="读取文件在 PR head 版本的完整内容或指定的 1-based 行窗口",
+            description="读取固定 PR head/base 原文或 1-based 行窗口；base 的重命名文件使用旧路径",
         ),
         StructuredTool.from_function(
             coroutine=search_code,
@@ -178,6 +181,10 @@ class BaseReviewer:
 
     async def execute(self, task: ReviewTask, state: StateStore) -> list[Finding]:
         """Dispatch to single-shot or agentic execution."""
+        discovery = getattr(self, "_contract_discovery", None)
+        if discovery is not None:
+            self._discovery_result = await discovery.run(task, state)
+            return self._discovery_result.findings
         if self._agentic:
             return await self.execute_agentic(task, state)
         return await self.execute_singleshot(task, state)

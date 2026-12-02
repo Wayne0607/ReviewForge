@@ -16,7 +16,7 @@ from typing import Any
 
 from langchain_openai import ChatOpenAI
 
-from reviewforge.core.config import PipelineV4Config
+from reviewforge.core.config import DiscoveryConfig, PipelineV4Config
 from reviewforge.core.database import Database
 from reviewforge.core.evaluation_telemetry import build_evaluation_telemetry
 from reviewforge.core.events import EventBus
@@ -98,6 +98,8 @@ _SLICE_MAX_DIFF_CHARS = 24_000
 def _split_oversized_correctness_tasks(
     tasks: list[ReviewTask],
     file_diffs: dict[str, str],
+    *,
+    max_files: int = _SLICE_MAX_FILES,
 ) -> list[ReviewTask]:
     """Split oversized ``correctness_reviewer`` tasks into bounded chunks.
 
@@ -133,7 +135,7 @@ def _split_oversized_correctness_tasks(
             continue
 
         # Check whether splitting is needed: file-count *or* char budget.
-        needs_split = len(files) > _SLICE_MAX_FILES
+        needs_split = len(files) > max_files
         if not needs_split:
             total_cost = sum(len(f"### {fp}\n{file_diffs.get(fp, '')}\n\n") for fp in files)
             needs_split = total_cost > _SLICE_MAX_DIFF_CHARS
@@ -153,7 +155,7 @@ def _split_oversized_correctness_tasks(
 
             if current:
                 # Would adding this file exceed either budget?
-                if len(current) + 1 > _SLICE_MAX_FILES or current_cost + cost > _SLICE_MAX_DIFF_CHARS:
+                if len(current) + 1 > max_files or current_cost + cost > _SLICE_MAX_DIFF_CHARS:
                     chunks.append(current)
                     current = []
                     current_cost = 0
@@ -294,6 +296,7 @@ class Orchestrator:
         v3_evidence_max_candidates: int = 20,
         output_language: str = "zh-CN",
         pipeline_v4_config: PipelineV4Config | None = None,
+        discovery_config: DiscoveryConfig | None = None,
     ) -> None:
         self._registry = registry
         self._gateway = gateway
@@ -302,6 +305,7 @@ class Orchestrator:
         self._model_router = model_router  # D6: 多模型路由
         self._output_language = output_language
         self._pipeline_v4_config = pipeline_v4_config or PipelineV4Config()
+        self._discovery_config = discovery_config or DiscoveryConfig()
         self._agentic_reviewers = set(agentic_reviewers or [])  # W1: agentic 显式 allowlist
         self._agentic_default = agentic_default  # #1: 无 allowlist 时所有 reviewer 默认走工具循环
 
@@ -1056,6 +1060,7 @@ class Orchestrator:
             # a Note that the Planner consumes when re-planning the next round.
             scheduler = Scheduler(concurrency=4)
             max_rounds = 3
+            discovery_outcomes: dict[str, Any] = {}
 
             async def _run_one(task: ReviewTask) -> None:
                 self._events.emit("reviewer.started", {"reviewer": task.reviewer, "files": task.files})
@@ -1100,8 +1105,16 @@ class Orchestrator:
                     # Completion is flushed only after findings are persisted;
                     # until then the durable task stays claimed and is safely
                     # retried after a crash.
-                    state.update_task(task.id, status="completed")
-                    if self._v3_enabled:
+                    outcome = getattr(reviewer, "_discovery_result", None)
+                    if outcome is not None:
+                        discovery_outcomes[task.id] = outcome
+                    partial = outcome is not None and not outcome.completed
+                    state.update_task(
+                        task.id,
+                        status="failed" if partial else "completed",
+                        error="discovery partial: " + "; ".join(outcome.gaps)[:450] if partial else "",
+                    )
+                    if self._v3_enabled and not partial:
                         self._track_broad_pass_coverage(
                             task_id=task.id,
                             reviewer=task.reviewer,
@@ -1109,7 +1122,7 @@ class Orchestrator:
                             findings=accepted_task_findings,
                         )
                     self._events.emit(
-                        "reviewer.completed",
+                        "reviewer.partial" if partial else "reviewer.completed",
                         {"reviewer": task.reviewer, "findings_count": len(accepted_task_findings)},
                     )
                     if self._db:
@@ -1118,6 +1131,7 @@ class Orchestrator:
                             task.reviewer,
                             findings_count=len(accepted_task_findings),
                             duration_ms=int((time.monotonic() - t_start) * 1000),
+                            status="failed" if partial else "completed",
                         )
                 except Exception as e:
                     await self._update_task_checkpointed(
@@ -1167,7 +1181,11 @@ class Orchestrator:
                     # Slice oversized correctness tasks before they enter
                     # StateStore/Scheduler so each chunk fits the reviewer
                     # prompt's 36k-char diff budget.
-                    proposed = _split_oversized_correctness_tasks(proposed, state.file_diffs or {})
+                    proposed = _split_oversized_correctness_tasks(
+                        proposed,
+                        state.file_diffs or {},
+                        max_files=4 if self._discovery_config.enabled else _SLICE_MAX_FILES,
+                    )
                     if planner_succeeded:
                         round_id, task_hash = await self._add_planner_round_checkpointed(
                             state,
@@ -1225,6 +1243,9 @@ class Orchestrator:
                 if runnable:
                     await scheduler.dispatch(runnable, _run_one)  # #4: priority + concurrency
 
+                if any(t.error.startswith("discovery partial:") for t in state.list_tasks(status="failed")):
+                    break  # Keep this task/pass identity; no fresh-budget re-plan.
+
                 if loop_detector.is_stalled:
                     self._events.emit("planner.stalled", {"round": round_no})
                     break
@@ -1235,13 +1256,14 @@ class Orchestrator:
             # Phase 2.5: spend one bounded call only on high-risk changed
             # symbols that the broad first pass did not cover. Its output still
             # passes through every normal verifier/calibration gate below.
-            if self._coverage_gap_enabled:
+            if self._coverage_gap_enabled and not self._discovery_config.enabled:
                 await self._run_coverage_gap_pass(state, run_id, phase0_keys)
 
             # V3: mark unresolved broad-pass cells as ABSTAINED, then run targeted closure
             if self._v3_enabled:
                 self._v3_mark_unresolved_cells()
-                await self._v3_run_targeted_closure(state, run_id, phase0_keys)
+                if not self._discovery_config.enabled:
+                    await self._v3_run_targeted_closure(state, run_id, phase0_keys)
 
             # Phase 3: Verifier (#5, pure-logic de-dupe/merge) → Dynamic Calibration.
             raw_candidates = state.list_findings(status="candidate")
@@ -1533,6 +1555,18 @@ class Orchestrator:
                 "comment_delivery": comment_result.to_dict(),
                 "publication_global_dedup": publication_dedup_stats,
             }
+            if self._discovery_config.enabled:
+                summary["discovery"] = {
+                    "strategy": "v5.1-contract-1",
+                    "tasks": len(discovery_outcomes),
+                    "partial_tasks": sum(not result.completed for result in discovery_outcomes.values()),
+                    "requests": sum(result.requests for result in discovery_outcomes.values()),
+                    "known_tokens": sum(result.known_tokens for result in discovery_outcomes.values()),
+                    "unknown_usage_responses": sum(
+                        result.unknown_usage_responses for result in discovery_outcomes.values()
+                    ),
+                    "gaps": {task_id: result.gaps for task_id, result in discovery_outcomes.items() if result.gaps},
+                }
 
             # V3: add coverage summary
             if self._v3_enabled:
@@ -3127,6 +3161,15 @@ class Orchestrator:
             # Keep custom plugin constructors on their historical three-arg
             # contract while still wiring output language into base prompts.
             reviewer._output_language = self._output_language
+            if self._discovery_config.enabled and reviewer.reviewer_type == "correctness":
+                from reviewforge.engine.contract_discovery import ContractDiscovery
+
+                if self._model_router:
+                    effective = self._model_router.effective(route_name)
+                    reviewer._discovery_model = {name: effective[name] for name in ("model", "base_url")}
+                reviewer._contract_discovery = ContractDiscovery(
+                    reviewer, self._discovery_config, self._db, self._token_ctx.run_id
+                )
             return reviewer
         return None
 

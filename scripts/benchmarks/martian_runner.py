@@ -329,7 +329,9 @@ async def _build_runtime(
     llm_retry_404: bool = False,
 ) -> tuple[Orchestrator, Database, GitHubClient]:
     retry_policy = RetryPolicy(
-        max_attempts=llm_max_attempts, retry_404=llm_retry_404, extended_attempts=pipeline == "review_v42"
+        max_attempts=llm_max_attempts,
+        retry_404=llm_retry_404,
+        extended_attempts=pipeline == "review_v42",
     )
     if investigator_thinking not in {"default", "enabled", "disabled"}:
         raise ValueError("investigator thinking must be default, enabled, or disabled")
@@ -483,6 +485,7 @@ async def _build_runtime(
             v3_evidence_max_candidates=cfg.v3.evidence_max_candidates,
             output_language=cfg.output_language,
             pipeline_v4_config=cfg.pipeline_v4,
+            discovery_config=cfg.discovery if pipeline == "legacy" else None,
         )
         return orchestrator, db, raw_github
     except BaseException:
@@ -733,6 +736,9 @@ async def _main_async(args: argparse.Namespace) -> None:
         endpoint = urlsplit(effective.base_url)
         metadata["provider"] = {"host": endpoint.hostname, "path": endpoint.path}
         metadata["effective_model"] = effective.model
+        discovery = getattr(orchestrator, "_discovery_config", None)
+        if discovery is not None:
+            metadata["discovery_strategy"] = "v5.1-contract-1" if discovery.enabled else "v5.0-baseline"
         metadata["effective_generator_max_input_chars"] = orchestrator._pipeline_v4_config.generator_max_input_chars
         if args.pipeline == "review_v42":
             transport = orchestrator._pipeline_v4_config
@@ -882,6 +888,13 @@ def main() -> None:
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
+    if args.pipeline != "legacy":
+        parser.error("v4 pipelines are retired; use legacy with the v5/v5.1 config, or an archived tag")
+    if args.model_override and args.model_override not in {
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-free",
+    }:
+        parser.error("v5.1 benchmarks keep the current DeepSeek Flash model fixed")
     if args.profile:
         faulthandler.dump_traceback_later(60, repeat=True)
     logging.basicConfig(

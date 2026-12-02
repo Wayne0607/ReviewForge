@@ -22,3 +22,9 @@ v4 未提交工作保留在工作区，不混入本次基线；已追踪的历�
 基线从 Git 索引导出独立源码，使用固定本地依赖执行测试。验证回执位于 `.reviewforge/v5-transition-20261202/`。Owner 已在本会话授权推送 v5 到 main，并沿既有流水线自动部署公网服务器。v5.1 开发改动不随本次稳定起点上线。v5.1 本地机制测试不能证明召回改善；真实模型校准与冻结验收集对照必须单独进行，保留 partial、错误与未知用量。
 
 部署入口同步修复：完整历史 bundle；目标 SHA 对账；切换交由部署脚本在锁内执行，保留真实前版本以便健康检查失败回滚。部署 shell 回归已通过。
+
+## 2026-12-02 验收进展
+
+`v5.0.0` 指向 `9980719f`，已推 main 并自动部署。Windows 基线 4549 passed、1 skipped；Linux 云端 4547 passed、3 skipped；lint、前端构建、spec-check 和部署回滚回归通过。服务器 live OpenAPI 版本为 5.0.0，健康检查通过。线上现有控制台配置为 DeepSeek `deepseek-v4.1-flash-free`，各角色一致；历史 Go 对照使用 `deepseek-v4.1-flash`，两种配置分别记录。
+
+v5.1 开发包版本 `5.1.0.dev0`，发现策略 `v5.1-contract-1`，设计与实现见 `v5.1-discovery-design.md`。最终独立 Linux 全量 4570 passed、3 skipped，Windows 新增专项 23 passed，lint、格式、spec-check 和依赖锁校验通过；仅本地 dev 提交。尚未启动真实模型质量校准、10/50 PR 复测或对外评论，不用本地机制通过宣称超过 v5/v3/Qodo。

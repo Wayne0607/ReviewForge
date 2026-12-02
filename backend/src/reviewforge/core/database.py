@@ -98,6 +98,18 @@ CREATE TABLE IF NOT EXISTS review_task_rounds (
     FOREIGN KEY (run_id) REFERENCES review_runs(run_id)
 );
 
+-- V5.1 has one durable owner for each discovery pass. Its append-only chat,
+-- original source receipts, private hypotheses and incremental candidates are
+-- checkpointed together; a completed task never depends on volatile output.
+CREATE TABLE IF NOT EXISTS discovery_sessions (
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    pass_name TEXT NOT NULL,
+    session_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, task_id, pass_name),
+    FOREIGN KEY (run_id) REFERENCES review_runs(run_id)
+);
+
 -- Append-only hypothesis history.  Resume selects the latest revision for
 -- each identity; prior revisions remain available for audit.
 CREATE TABLE IF NOT EXISTS hypotheses (
@@ -274,6 +286,25 @@ class Database:
         if self._db:
             await self._db.close()
             self._db = None
+
+    async def load_discovery_session(self, run_id: str, task_id: str, pass_name: str) -> dict[str, Any] | None:
+        cursor = await self._db.execute(
+            "SELECT session_json FROM discovery_sessions WHERE run_id=? AND task_id=? AND pass_name=?",
+            (run_id, task_id, pass_name),
+        )
+        row = await cursor.fetchone()
+        return json.loads(row["session_json"]) if row else None
+
+    async def save_discovery_session(self, run_id: str, task_id: str, pass_name: str, session: dict[str, Any]) -> None:
+        # One statement commits candidate identity, source receipts and the
+        # matching tool response together. There are no external write tools.
+        payload = json.dumps(session, ensure_ascii=False, allow_nan=False)
+        await self._db.execute(
+            "INSERT INTO discovery_sessions (run_id,task_id,pass_name,session_json) VALUES (?,?,?,?) "
+            "ON CONFLICT (run_id,task_id,pass_name) DO UPDATE SET session_json=excluded.session_json",
+            (run_id, task_id, pass_name, payload),
+        )
+        await self._db.commit()
 
     async def _migrate_schema(self) -> None:
         """Apply additive schema migrations for existing SQLite databases."""

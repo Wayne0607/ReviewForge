@@ -147,11 +147,12 @@ def build_registry() -> SpecRegistry:
     registry.register_tool(
         ToolSpec(
             name="read_file",
-            description="Read the full content of a file at the PR head commit",
+            description="Read original content at the fixed PR head or base commit",
             input_schema={
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string"},
+                    "side": {"type": "string", "enum": ["head", "base"]},
                     "start_line": {
                         "type": "integer",
                         "description": "Optional 1-based first line to return",

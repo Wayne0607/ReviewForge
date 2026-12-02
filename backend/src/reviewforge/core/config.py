@@ -19,6 +19,25 @@ _VALID_OUTPUT_LANGUAGES = frozenset({"auto", "en", "zh-CN"})
 _VALID_PIPELINE_MODES = frozenset({"legacy", "shadow", "hypothesis", "review_v42", "review_delivery"})
 
 
+@dataclass(frozen=True)
+class DiscoveryConfig:
+    """V5.1 policy; embedders and the v5 stable comparison opt out by default."""
+
+    enabled: bool = False
+    max_steps: int = 10
+    max_tokens: int = 40000
+    context_chars: int = 24000
+    max_relations: int = 4
+    supplemental: bool = True
+
+    def __post_init__(self) -> None:
+        for name in ("max_steps", "max_tokens", "context_chars", "max_relations"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 1:
+                raise ValueError(f"discovery.{name} must be a positive integer")
+        if type(self.enabled) is not bool or type(self.supplemental) is not bool:
+            raise ValueError("discovery switches must be booleans")
+
+
 def _normalize_int(value: Any, default: int, minimum: int = 1) -> int:
     """Parse an int from *value*, clamping to *minimum*. Returns *default* on failure."""
     try:
@@ -412,6 +431,7 @@ class ReviewForgeConfig:
     # V3 coverage-driven pipeline
     v3: V3Config = field(default_factory=V3Config)
     pipeline_v4: PipelineV4Config = field(default_factory=PipelineV4Config)
+    discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
 
     @classmethod
     def load(cls, config_path: str | Path | None = None) -> ReviewForgeConfig:
@@ -478,6 +498,8 @@ class ReviewForgeConfig:
 
     def _apply_dict(self, data: dict[str, Any]) -> None:
         """Apply values from a dict."""
+        if "discovery" in data:
+            self.discovery = DiscoveryConfig(**data["discovery"])
         if "llm" in data:
             for k, v in data["llm"].items():
                 if k == "profiles" and isinstance(v, dict):

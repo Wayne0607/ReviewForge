@@ -65,6 +65,8 @@ class LLMRuntimeManager:
 
     def build(self, llm_config: LLMConfig) -> RuntimeBundle:
         """Build a complete detached runtime; this does not change live state."""
+        if self.config.pipeline_v4.mode != "legacy":
+            raise ValueError("v4 pipelines are retired; select the v5 legacy baseline or v5.1 discovery")
         registry = build_registry()
         errors = registry.validate()
         if errors:
@@ -82,6 +84,11 @@ class LLMRuntimeManager:
             from reviewforge.engine.model_router import ModelRouter
 
             model_router = ModelRouter(llm_config)
+            if self.config.discovery.enabled:
+                agents = {*registry.agents, *_ROLE_AGENT_NAMES.values()}
+                models = {model_router.effective(name)["model"] for name in agents}
+                if len(models) != 1 or not models <= {"deepseek-v4.1-flash", "deepseek-v4.1-flash-free"}:
+                    raise ValueError("v5.1 requires one fixed DeepSeek Flash model across all effective routes")
             # Source a dedicated LLM for each internal agent from the
             # model_router so role overrides propagate automatically.  The
             # 5 fixed roles (planner / fast_review / deep_review / verifier
@@ -157,6 +164,7 @@ class LLMRuntimeManager:
             v3_evidence_max_candidates=cfg.v3.evidence_max_candidates,
             output_language=cfg.output_language,
             pipeline_v4_config=cfg.pipeline_v4,
+            discovery_config=cfg.discovery,
         )
 
         if os.environ.get("REVIEWFORGE_ENABLE_PLUGINS") == "1":

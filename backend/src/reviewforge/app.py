@@ -126,7 +126,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
     app = FastAPI(
         title="ReviewForge",
         description="AI multi-agent code review system",
-        version="5.0.0",
+        version="5.1.0-dev.0",
         lifespan=lifespan,
     )
 

@@ -396,6 +396,20 @@ class ToolGateway:
             return failed(_metadata_failure(stage, error))
 
     async def _read_file(self, params: dict[str, Any], state: StateStore) -> str | None:
+        side = params.get("side", "head")
+        if side not in {"base", "head"}:
+            raise ValueError("read_file side must be base or head")
+        if side == "base":
+            if not state.base_sha:
+                raise ValueError("fixed PR base SHA unavailable")
+            content = await self._github.get_file_content(state.repo, state.base_sha, params["file_path"])
+            if params.get("start_line") is None and params.get("end_line") is None:
+                return content
+            lines = content.splitlines()
+            start, end = int(params.get("start_line") or 1), int(params.get("end_line") or len(lines))
+            if start < 1 or end < start:
+                raise ValueError("read_file requires a valid 1-based range")
+            return "\n".join(f"{n}: {lines[n - 1]}" for n in range(start, min(end, len(lines)) + 1))
         if self._pipeline_requires_workspace():
             workspace = await self._workspace_for(state)
             if workspace.source == "api-fallback":

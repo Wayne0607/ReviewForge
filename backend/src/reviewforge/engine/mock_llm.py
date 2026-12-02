@@ -44,6 +44,9 @@ class MockChatLLM(BaseChatModel):
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content="{}"))])
 
         system = messages[0].content if messages else ""
+        if any(tool.name == "save_hypothesis" for tool in self._bound_tools):
+            response = json.dumps({"findings": [], "unresolved": [], "summary": "Mock discovery fixture completed"})
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=response))])
 
         # W3: Agentic loop — check if tools are bound
         if self._bound_tools:

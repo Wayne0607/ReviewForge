@@ -171,22 +171,15 @@ coverage_gap:
   max_cards: 3
   min_confidence: 0.65
 
-# Hypothesis pipeline remains opt-in through the holdout gate (T11).
-pipeline_v4:
-  mode: "legacy"
-  protocol_version: 13
-  # Each discovery read carries visible progress that remains available on resume.
-  # Ordered journal history retains earlier findings when later notes update local questions.
-  # Shared investigation progress and source reuse are scoped to this run/head/workspace.
-  # Completion-driven review: no token, request, step, repair, candidate,
-  # citation, result-size or inline-comment quota. Old checkpoint policies stay frozen.
-  budget_policy: "metered"
-  output_language: "auto"
-  # Host protection, separate from model work allowances.
-  workspace_max_bytes: 200000000
-  investigator_concurrency: 4
-  # Initial context/batching targets are navigation seeds, never review stop conditions.
-  context_pack_max_chars: 40000
+# V5.1 discovery. The frozen v5.0.0 tag keeps the baseline strategy.
+# Active public runtime always uses the v5 engine; v4 modes are retired.
+discovery:
+  enabled: true
+  max_steps: 10
+  max_tokens: 40000
+  context_chars: 24000
+  max_relations: 4
+  supplemental: true
 
 # V3 coverage-driven pipeline. Evidence remains shadow-only until benchmarked.
 v3:

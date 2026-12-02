@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage, messages_from_dict
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, messages_from_dict
 from test_v51_discovery import Gateway, Model, candidate_call, db, final, reviewer, state_and_task  # noqa: F401
 
 from reviewforge.core.config import DiscoveryConfig
@@ -271,3 +271,33 @@ async def test_restart_before_recovery_request_does_not_duplicate_receipts_or_in
         assert sum("Your response hit the output limit" in str(m.content) for m in history) == 1
     else:
         assert sum("All read tools" in str(m.content) for m in history) == 1
+
+
+async def test_truncation_recovery_uses_closing_budget_instead_of_256_token_residual(monkeypatch):
+    state, task = state_and_task()
+    rows = json.loads((Path(__file__).parent / "fixtures/v51_truncated_assessments.json").read_bytes())
+    truncated = messages_from_dict([rows[0]["message"]])[0]
+    monkeypatch.setattr(
+        "reviewforge.engine.contract_discovery.forecast_input",
+        lambda chat, tools, session: 2000 if session["steps"] == 0 else 17000,
+    )
+    model = BoundModel([truncated, assessment(finished=True)])
+    result = await ContractDiscovery(reviewer(model), DiscoveryConfig(max_steps=3, supplemental=False)).run(task, state)
+    assert result.completed and len(model.requests) == 2
+    assert model.bindings[1]["options"]["max_tokens"] == 40000 - 16451 - 17000
+
+
+def test_native_reasoning_history_counts_toward_next_input_admission():
+    from reviewforge.engine.discovery_protocol import forecast_input, request_phase
+
+    config = DiscoveryConfig()
+    session = {"steps": 1, "tokens": 16451, "input_tokens_per_char": 0.25}
+    visible = [HumanMessage(content="a" * 27000), AIMessage(content="")]
+    native = [
+        HumanMessage(content="a" * 27000),
+        AIMessage(content="", additional_kwargs={"reasoning_content": "b" * 36500}),
+    ]
+    assert forecast_input(native, [], session) > forecast_input(visible, [], session) + 9000
+    assert request_phase(session, config, forecast_input(visible, [], session)) == "investigation"
+    assert request_phase(session, config, forecast_input(native, [], session)) == "closing"
+    assert config.max_tokens - session["tokens"] - forecast_input(native, [], session) > 2000

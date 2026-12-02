@@ -36,6 +36,10 @@ class DiscoveryHypothesis(BaseModel):
 
 def request_characters(chat, tools) -> int:
     characters = sum(len(str(m.content)) + len(json.dumps(getattr(m, "tool_calls", []))) for m in chat)
+    # Go forwards native reasoning history too. Empty visible content does
+    # not make an 8k-token reasoning response free in the next input.
+    characters += sum(len(str(getattr(m, "additional_kwargs", {}).get("reasoning_content") or "")) for m in chat)
+    characters += sum(len(str(call.get("args") or "")) for m in chat for call in getattr(m, "invalid_tool_calls", []))
     characters += sum(len(json.dumps(t.args_schema.model_json_schema())) for t in tools)
     return max(1, characters)
 
@@ -45,7 +49,7 @@ def forecast_input(chat, tools, session) -> int:
     characters = request_characters(chat, tools)
     # Calibrate against actual input receipts as history grows. Keep a floor
     # for protocol overhead and do not treat cached input as free tokens.
-    rate = max(1 / 3, session.get("input_tokens_per_char", 0))
+    rate = max(1 / 4, session.get("input_tokens_per_char", 0))
     return int(characters * rate) + 256
 
 

@@ -469,10 +469,12 @@ class ContractDiscovery:
                     session["assessment_continued_step"] = session["steps"]
                     await checkpoint()
                 estimate = forecast_input(chat, tools, session)
+                budget_phase = request_phase(session, self.config, estimate)
+                # Recovery does not bypass admission. If another input cannot
+                # fit after this one, reserve this response for closing rather
+                # than squeezing it to 256 tokens for a nonexistent next turn.
                 phase = (
-                    "repair"
-                    if session.get("pending_phase") == "repair"
-                    else request_phase(session, self.config, estimate)
+                    "repair" if session.get("pending_phase") == "repair" and budget_phase != "closing" else budget_phase
                 )
                 options = {}
                 if phase != "investigation":

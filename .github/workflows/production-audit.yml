@@ -1,0 +1,54 @@
+name: Production runtime audit
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          command_timeout: 3m
+          script: |
+            set -eu
+            cd /opt/reviewforge
+            if test -f .env; then
+              set -a
+              . ./.env
+              set +a
+            fi
+            UV_BIN="$HOME/.local/bin/uv"
+            if ! test -x "$UV_BIN"; then UV_BIN="$(command -v uv)"; fi
+            cd backend
+            "$UV_BIN" run --no-sync python - <<'PY'
+            import json, os, subprocess, urllib.request
+            from pathlib import Path
+            from urllib.parse import urlsplit
+            from reviewforge.core.config import ReviewForgeConfig
+            from reviewforge.core.llm_settings import EncryptedLLMSettingsStore, apply_override
+            from reviewforge.engine.model_router import ModelRouter
+            cfg = ReviewForgeConfig.load()
+            stored = EncryptedLLMSettingsStore(Path(cfg.events_dir).parent).load()
+            llm = apply_override(apply_override(cfg.llm, None), stored)
+            router = ModelRouter(llm)
+            routes = {}
+            for agent in ('planner','security_reviewer','performance_reviewer','correctness_reviewer','verifier','publication_gate'):
+                route = router.effective(agent)
+                parsed = urlsplit(route['base_url'])
+                routes[agent] = {'model':route['model'],'host':parsed.hostname,'path':parsed.path,'key_configured':bool(route['api_key'])}
+            with urllib.request.urlopen('http://127.0.0.1:8000/openapi.json',timeout=10) as response:
+                live_version = json.load(response)['info']['version']
+            print('RUNTIME_AUDIT=' + json.dumps({
+                'commit':subprocess.check_output(['git','-c','safe.directory=/opt/reviewforge','rev-parse','HEAD'],text=True).strip(),
+                'live_version':live_version,'pipeline':cfg.pipeline_v4.mode,
+                'console_override':stored is not None,'routes':routes,
+                'go_key_environment':{name:bool(os.environ.get(name)) for name in ('OPENCODE_GO_API_KEY','OPENCODE_API_KEY')}
+            },sort_keys=True))
+            PY

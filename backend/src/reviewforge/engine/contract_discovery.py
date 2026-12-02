@@ -28,7 +28,7 @@ from reviewforge.engine.discovery_protocol import (
 )
 from reviewforge.tools.source_excerpt import project_tool_result
 
-STRATEGY = "v5.1-contract-2"
+STRATEGY = "v5.1-contract-3"
 
 
 @dataclass
@@ -343,11 +343,41 @@ class ContractDiscovery:
                         result = f"Tool failed ({type(error).__name__}): {error}"
                     chat.append(ToolMessage(content=result, tool_call_id=call["id"]))
                     await checkpoint()
+                # A length stop is not a final JSON answer. Pair incomplete
+                # native calls with explicit non-execution receipts, then use
+                # the remaining original budget to obtain a complete action.
+                invalid = getattr(chat[last_ai], "invalid_tool_calls", []) if last_ai >= 0 else []
+                truncated = (
+                    last_ai >= 0
+                    and chat[last_ai].response_metadata.get("finish_reason") == "length"
+                    and (invalid or not calls)
+                )
+                if truncated and session.get("response_repair_step") != session["steps"]:
+                    for call in invalid:
+                        if call.get("id") and call["id"] not in done:
+                            chat.append(
+                                ToolMessage(
+                                    content="Response truncated: incomplete arguments were not executed. "
+                                    "Resubmit a complete, concise assessment.",
+                                    tool_call_id=call["id"],
+                                )
+                            )
+                    chat.append(
+                        HumanMessage(
+                            content="Your response hit the output limit before a complete action. "
+                            "Do not repeat the exhaustive analysis. Record a concise assessment with supported "
+                            "candidates and concrete unanswered questions now. Reading tools remain available "
+                            "on later turns unless the final budget has been reserved."
+                        )
+                    )
+                    session["response_repair_step"] = session["steps"]
+                    session["pending_phase"] = "repair"
+                    await checkpoint()
                 assessment = session.get("assessment_result")
                 if (
                     assessment
                     and session.get("assessment_step") == session["steps"]
-                    and (assessment["finished"] or session.get("closing_requested"))
+                    and ((assessment["finished"] and not assessment["unresolved"]) or session.get("closing_requested"))
                 ):
                     session["summary"] = assessment["summary"]
                     session["gaps"] = [*assessment["unresolved"], *self._undelivered_scope(session)]
@@ -363,7 +393,11 @@ class ContractDiscovery:
                     session["terminal"] = True
                     await checkpoint()
                     return
-                if session.get("closing_requested") and session.get("pending_phase") != "closing":
+                if (
+                    session.get("closing_requested")
+                    and session.get("pending_phase") not in {"closing", "repair"}
+                    and not truncated
+                ):
                     session["gaps"] = [
                         "Discovery final assessment was not accepted; prior candidates and history retained"
                     ]
@@ -372,7 +406,7 @@ class ContractDiscovery:
                     return
                 # A final AI response saved before a process crash is handled
                 # locally, without requesting another model answer.
-                if last_ai >= 0 and not calls and last_ai == len(chat) - 1:
+                if last_ai >= 0 and not calls and not truncated and last_ai == len(chat) - 1:
                     data = extract_json_value(str(chat[-1].content), required_key="findings")
                     if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
                         raise ValueError("final response must contain findings and unresolved arrays")
@@ -419,8 +453,27 @@ class ContractDiscovery:
                     session["terminal"] = True
                     await checkpoint()
                     return
+                if (
+                    assessment
+                    and session.get("assessment_step") == session["steps"]
+                    and assessment["unresolved"]
+                    and session.get("assessment_continued_step") != session["steps"]
+                ):
+                    chat.append(
+                        HumanMessage(
+                            content="Your assessment still names unresolved questions. All read tools are "
+                            "available on the next turn; use them for those questions. If evidence is genuinely "
+                            "unavailable, finish with the concrete gap in final JSON rather than claiming completion."
+                        )
+                    )
+                    session["assessment_continued_step"] = session["steps"]
+                    await checkpoint()
                 estimate = forecast_input(chat, tools, session)
-                phase = request_phase(session, self.config, estimate)
+                phase = (
+                    "repair"
+                    if session.get("pending_phase") == "repair"
+                    else request_phase(session, self.config, estimate)
+                )
                 options = {}
                 if phase != "investigation":
                     options["tool_choice"] = "record_assessment"
@@ -435,7 +488,7 @@ class ContractDiscovery:
                     if session.get("pending_phase") != phase:
                         chat.append(HumanMessage(content=instruction))
                         session["pending_phase"] = phase
-                        session["closing_requested"] = phase == "closing"
+                        session["closing_requested"] = session.get("closing_requested", False) or phase == "closing"
                         await checkpoint()
                     estimate = forecast_input(chat, tools, session)
                 available = self.config.max_tokens - session["tokens"] - estimate
@@ -445,7 +498,7 @@ class ContractDiscovery:
                     session["terminal"] = True
                     await checkpoint()
                     return
-                reserve = estimate + 2048 if phase != "closing" else 0
+                reserve = 0 if session.get("closing_requested") else estimate + 2048
                 options["max_tokens"] = max(256, min(8192, available - reserve))
                 llm = self.reviewer._llm.bind_tools(tools, **options)
                 input_chars = request_characters(chat, tools)

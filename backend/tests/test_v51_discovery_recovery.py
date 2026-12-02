@@ -4,8 +4,10 @@ import asyncio
 import copy
 import json
 import threading
+from pathlib import Path
 
-from langchain_core.messages import AIMessage
+import pytest
+from langchain_core.messages import AIMessage, ToolMessage, messages_from_dict
 from test_v51_discovery import Gateway, Model, candidate_call, db, final, reviewer, state_and_task  # noqa: F401
 
 from reviewforge.core.config import DiscoveryConfig
@@ -203,3 +205,69 @@ def test_body_braces_do_not_reparse_ever_growing_typescript_signature(monkeypatc
     scan = next(s for s in symbols if s.name == "scan")
     assert scan.end_line == 1002
     assert calls == [len(": number ")]
+
+
+@pytest.mark.parametrize("case", [0, 1])
+async def test_saved_real_length_responses_recover_without_executing_fragments(db, case):  # noqa: F811
+    state, task = state_and_task()
+    rows = json.loads((Path(__file__).parent / "fixtures/v51_truncated_assessments.json").read_bytes())
+    truncated = messages_from_dict([rows[case]["message"]])[0]
+    model = BoundModel([truncated, assessment(finished=True)])
+    config = DiscoveryConfig(max_steps=3, supplemental=False)
+    result = await ContractDiscovery(reviewer(model), config, db, "run").run(task, state)
+    assert result.completed and result.requests == 2
+    assert not result.findings
+    assert model.bindings[1]["options"]["tool_choice"] == "record_assessment"
+    for call in truncated.invalid_tool_calls:
+        receipts = [m for m in model.requests[1] if isinstance(m, ToolMessage) and m.tool_call_id == call["id"]]
+        assert len(receipts) == 1 and "not executed" in receipts[0].content
+    restored = BoundModel([AssertionError("terminal restart must not request again")])
+    again = await ContractDiscovery(reviewer(restored), config, db, "run").run(task, state)
+    assert again.completed and not restored.requests
+
+
+async def test_truncation_at_step_limit_remains_partial_without_extending_budget():
+    state, task = state_and_task()
+    truncated = AIMessage(content="", response_metadata={"finish_reason": "length"})
+    model = BoundModel([truncated])
+    result = await ContractDiscovery(reviewer(model), DiscoveryConfig(max_steps=1, supplemental=False)).run(task, state)
+    assert not result.completed and len(model.requests) == 1
+    assert "budget" in str(result.gaps)
+
+
+async def test_initial_finished_with_answerable_question_keeps_read_phase_available():
+    state, task = state_and_task()
+    read = AIMessage(
+        content="", tool_calls=[{"id": "read", "name": "read_file", "args": {"file_path": "app.py", "side": "base"}}]
+    )
+    model = BoundModel(
+        [assessment(finished=True, unresolved=["Check the base arithmetic"]), read, assessment(finished=True)]
+    )
+    result = await ContractDiscovery(reviewer(model), DiscoveryConfig(max_steps=3, supplemental=False)).run(task, state)
+    assert result.completed and len(model.requests) == 3
+    assert model.bindings[1]["options"].get("tool_choice") is None
+    assert any("All read tools" in str(m.content) for m in model.requests[1])
+
+
+@pytest.mark.parametrize("kind", ["truncated", "unfinished"])
+async def test_restart_before_recovery_request_does_not_duplicate_receipts_or_instruction(db, kind):  # noqa: F811
+    state, task = state_and_task()
+    config = DiscoveryConfig(max_steps=3, supplemental=False)
+    if kind == "truncated":
+        rows = json.loads((Path(__file__).parent / "fixtures/v51_truncated_assessments.json").read_bytes())
+        first = messages_from_dict([rows[1]["message"]])[0]
+    else:
+        first = assessment(finished=True, unresolved=["Read the arithmetic consumer"])
+    model = BoundModel([first, asyncio.CancelledError()])
+    with pytest.raises(asyncio.CancelledError):
+        await ContractDiscovery(reviewer(model), config, db, "run").run(task, state)
+    restored = BoundModel([assessment(finished=True)])
+    result = await ContractDiscovery(reviewer(restored), config, db, "run").run(task, state)
+    assert result.completed and len(restored.requests) == 1
+    history = restored.requests[0]
+    if kind == "truncated":
+        ident = first.invalid_tool_calls[0]["id"]
+        assert sum(isinstance(m, ToolMessage) and m.tool_call_id == ident for m in history) == 1
+        assert sum("Your response hit the output limit" in str(m.content) for m in history) == 1
+    else:
+        assert sum("All read tools" in str(m.content) for m in history) == 1

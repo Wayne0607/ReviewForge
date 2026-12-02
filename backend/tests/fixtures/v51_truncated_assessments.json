@@ -1,0 +1,154 @@
+[
+  {
+    "source": "v51-weak6-repair-20261202-r2/13/task_e5af127c/primary",
+    "original_message_sha256": "9cb168334e2f85494e8b8ee58f59fe6abada5626586b50b2404899781a1db3e7",
+    "projection": "Only hidden reasoning text omitted; native calls, argument fragments, finish reason and usage preserved",
+    "message": {
+      "type": "ai",
+      "data": {
+        "content": "",
+        "additional_kwargs": {
+          "refusal": null
+        },
+        "response_metadata": {
+          "token_usage": {
+            "completion_tokens": 8192,
+            "prompt_tokens": 8259,
+            "total_tokens": 16451,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": null,
+              "audio_tokens": null,
+              "reasoning_tokens": 8192,
+              "rejected_prediction_tokens": null
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cached_tokens": 0
+            },
+            "cost": 0,
+            "opencode": {
+              "billing_source": "go",
+              "list_cost": 0.0123081,
+              "allowance": 0.00738486,
+              "tokens": {
+                "input": 8259,
+                "output": 8192,
+                "reasoning": 8192,
+                "cache_read": 0,
+                "cache_write_5m": 0,
+                "cache_write_1h": 0
+              }
+            }
+          },
+          "model_provider": "openai",
+          "model_name": "deepseek-v4.1-flash",
+          "system_fingerprint": null,
+          "id": "021796200828402aaaf13501739a5ff290af8d9343e27fc14e917",
+          "finish_reason": "length",
+          "logprobs": null
+        },
+        "type": "ai",
+        "name": null,
+        "id": "lc_run--01a235e9-3f31-70e1-a7b3-0af971cbd2f2-0",
+        "tool_calls": [],
+        "invalid_tool_calls": [],
+        "usage_metadata": {
+          "input_tokens": 8259,
+          "output_tokens": 8192,
+          "total_tokens": 16451,
+          "input_token_details": {
+            "cache_read": 0
+          },
+          "output_token_details": {
+            "reasoning": 8192
+          }
+        }
+      }
+    }
+  },
+  {
+    "source": "v51-weak6-repair-20261202-r2/13/task_88db7db6/independent",
+    "original_message_sha256": "bd017071738c27ed225e87e96e4b79a47a7b2a930540fbad117b31845d72b7c1",
+    "projection": "Only hidden reasoning text omitted; native calls, argument fragments, finish reason and usage preserved",
+    "message": {
+      "type": "ai",
+      "data": {
+        "content": "",
+        "additional_kwargs": {
+          "refusal": null,
+          "reviewforge_raw_tool_calls": [
+            {
+              "id": "call_00_mcewp98g2fsxvod3pt3985za",
+              "function": {
+                "arguments": "{\"summary\": \"Changed behavior: MgmtPermissionsV2 now declares its own `clientPermissions` cache field (line 29) and overrides `clients()` (lines 63-68) so that callers of a V2 permission evaluator receive a `ClientPermissionsV2` (which evaluates client-resource scopes via the new AdminPermissionsSchema CLIENT resource type) instead of the inherited V1 `ClientPermissions`. Checked: (a) the override is a covariant, public, cached override that mirrors the sibling `users()` override in the same class (same null-check/lazy",
+                "name": "record_assessment"
+              },
+              "type": "function"
+            }
+          ]
+        },
+        "response_metadata": {
+          "token_usage": {
+            "completion_tokens": 8192,
+            "prompt_tokens": 6145,
+            "total_tokens": 14337,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": null,
+              "audio_tokens": null,
+              "reasoning_tokens": 8046,
+              "rejected_prediction_tokens": null
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": null,
+              "cached_tokens": 0
+            },
+            "cost": 0,
+            "opencode": {
+              "billing_source": "go",
+              "list_cost": 0.0116739,
+              "allowance": 0.00700434,
+              "tokens": {
+                "input": 6145,
+                "output": 8192,
+                "reasoning": 8046,
+                "cache_read": 0,
+                "cache_write_5m": 0,
+                "cache_write_1h": 0
+              }
+            }
+          },
+          "model_provider": "openai",
+          "model_name": "deepseek-v4.1-flash",
+          "system_fingerprint": null,
+          "id": "0217962008580939cf4adffd4482a40b9bfd1b5a653f234b5cf86",
+          "finish_reason": "length",
+          "logprobs": null
+        },
+        "type": "ai",
+        "name": null,
+        "id": "lc_run--01a235e9-eb04-7a43-8afb-ac01e333c0f5-0",
+        "tool_calls": [],
+        "invalid_tool_calls": [
+          {
+            "type": "invalid_tool_call",
+            "id": "call_00_mcewp98g2fsxvod3pt3985za",
+            "name": "record_assessment",
+            "args": "{\"summary\": \"Changed behavior: MgmtPermissionsV2 now declares its own `clientPermissions` cache field (line 29) and overrides `clients()` (lines 63-68) so that callers of a V2 permission evaluator receive a `ClientPermissionsV2` (which evaluates client-resource scopes via the new AdminPermissionsSchema CLIENT resource type) instead of the inherited V1 `ClientPermissions`. Checked: (a) the override is a covariant, public, cached override that mirrors the sibling `users()` override in the same class (same null-check/lazy",
+            "error": "Function record_assessment arguments:\n\n{\"summary\": \"Changed behavior: MgmtPermissionsV2 now declares its own `clientPermissions` cache field (line 29) and overrides `clients()` (lines 63-68) so that callers of a V2 permission evaluator receive a `ClientPermissionsV2` (which evaluates client-resource scopes via the new AdminPermissionsSchema CLIENT resource type) instead of the inherited V1 `ClientPermissions`. Checked: (a) the override is a covariant, public, cached override that mirrors the sibling `users()` override in the same class (same null-check/lazy\n\nare not valid JSON. Received JSONDecodeError Unterminated string starting at: line 1 column 13 (char 12)\nFor troubleshooting, visit: https://docs.langchain.com/oss/python/langchain/errors/OUTPUT_PARSING_FAILURE "
+          }
+        ],
+        "usage_metadata": {
+          "input_tokens": 6145,
+          "output_tokens": 8192,
+          "total_tokens": 14337,
+          "input_token_details": {
+            "cache_read": 0
+          },
+          "output_token_details": {
+            "reasoning": 8046
+          }
+        }
+      }
+    }
+  }
+]

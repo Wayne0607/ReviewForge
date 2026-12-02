@@ -6,10 +6,12 @@ cuts a function in half or treats an omitted block as evidence of absence.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from reviewforge.engine.symbol_extractor import extract_calls, extract_definitions
@@ -21,9 +23,64 @@ class DiscoveryBundle:
     relations: list[dict[str, Any]] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
     scope: dict[str, Any] = field(default_factory=dict)
+    projection_limit: int = 0
 
     def render(self) -> str:
-        return json.dumps(asdict(self), ensure_ascii=False)
+        scope = dict(self.scope)
+        scope["changed_ranges"] = {
+            path: {side: compact_ranges(lines) for side, lines in sides.items()}
+            for path, sides in scope.get("changed_ranges", {}).items()
+        }
+        relations = [
+            {**row, "calls": row["calls"][:8], "calls_omitted": max(0, len(row["calls"]) - 8)}
+            for row in self.relations[:8]
+        ]
+        projection = {
+            "sources": self.sources,
+            "scope": scope,
+            "relations": relations,
+            "relations_omitted": max(0, len(self.relations) - len(relations)),
+            "gaps": self.gaps[:8],
+            "gaps_omitted": max(0, len(self.gaps) - 8),
+        }
+        text = json.dumps(projection, ensure_ascii=False)
+        if self.projection_limit and len(text) > self.projection_limit:
+            # A pathological scope/very small configured budget cannot be
+            # silently presented as complete. Full scope stays in SQLite.
+            fallback = '{"incomplete":true,"next":"Read task diffs and source originals on demand"}'
+            return fallback if len(fallback) <= self.projection_limit else ""
+        return text
+
+    def fit(self, max_chars: int) -> None:
+        """Bound the entire initial projection, retaining only delivered IDs."""
+        self.projection_limit = 0
+        while len(self.render()) > max_chars and self.sources:
+            identity = next(reversed(self.sources))
+            source = self.sources.pop(identity)
+            self.gaps.append(
+                f"{source['side']}:{source['path']}:{source['start']}-{source['end']}: "
+                "original deferred; read as needed"
+            )
+        if len(self.render()) > max_chars:
+            self.sources.clear()
+            self.gaps.append("Initial scope metadata exceeds projection budget; read scope on demand")
+        self.projection_limit = max_chars
+
+
+def compact_ranges(positions: list[int] | set[int]) -> list[list[int]]:
+    result: list[list[int]] = []
+    for line in sorted(set(positions)):
+        if result and line <= result[-1][1] + 1:
+            result[-1][1] = line
+        else:
+            result.append([line, line])
+    return result
+
+
+@lru_cache(maxsize=32)
+def _definitions(raw: str, path: str):
+    """Fixed-content cache; discovery only reads these symbol records."""
+    return tuple(extract_definitions(raw, path))
 
 
 def changed_lines(patch: str, side: str) -> set[int]:
@@ -133,7 +190,7 @@ class DiscoveryContextBuilder:
                 if raw is None:
                     continue
                 positions = changed_lines(patch, side)
-                symbols = extract_definitions(raw, actual_path)
+                symbols = await asyncio.to_thread(_definitions, raw, actual_path)
                 relevant = [
                     s
                     for s in symbols
@@ -149,17 +206,27 @@ class DiscoveryContextBuilder:
                     include(actual_path, side, raw, start, end)
                     covered.update(range(start, end + 1))
                     body = "\n".join(raw.splitlines()[start - 1 : end])
-                    calls = sorted({c.callee for c in extract_calls(body, actual_path) if c.callee != symbol.name})
+                    calls = sorted(
+                        {
+                            c.callee
+                            for c in await asyncio.to_thread(extract_calls, body, actual_path)
+                            if c.callee != symbol.name
+                        }
+                    )
                     bundle.relations.append(
                         {"path": path, "side": side, "symbol": symbol.name, "calls": calls, "resolved": False}
                     )
                     if side == "head":
                         navigation.extend((name, "callee") for name in calls)
                         navigation.append((symbol.name, "caller"))
-                for line in sorted(positions - covered):
-                    start, end = max(1, line - 8), min(len(raw.splitlines()), line + 8)
+                windows = set()
+                for first, last in compact_ranges(positions - covered):
+                    windows.update(range(max(1, first - 8), min(len(raw.splitlines()), last + 8) + 1))
+                for start, end in compact_ranges(windows):
                     include(actual_path, side, raw, start, end)
-                    bundle.gaps.append(f"{side}:{actual_path}:{line}: no complete enclosing declaration resolved")
+                    bundle.gaps.append(
+                        f"{side}:{actual_path}:{start}-{end}: no complete enclosing declaration resolved"
+                    )
 
         # A small, deterministic first hop. Unresolved names remain visible so
         # the agent can choose additional investigations instead of trusting a graph.
@@ -182,7 +249,7 @@ class DiscoveryContextBuilder:
                     continue
                 enclosing = [
                     s
-                    for s in extract_definitions(raw, path)
+                    for s in await asyncio.to_thread(_definitions, raw, path)
                     if s.end_line and (s.start_line or s.line) <= int(line) <= s.end_line
                 ]
                 if enclosing:
@@ -190,4 +257,5 @@ class DiscoveryContextBuilder:
                     include(path, "head", raw, symbol.start_line or symbol.line, symbol.end_line)
                 else:
                     bundle.gaps.append(f"{direction}:{name}:{path}:{line}: no complete declaration; read on demand")
+        bundle.fit(self.max_chars)
         return bundle

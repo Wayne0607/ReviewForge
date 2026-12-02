@@ -785,16 +785,20 @@ def _find_braced_symbol_end(
                 return_type_start = len(signature)
             elif char == "{":
                 top_level = paren_depth == 0 and bracket_depth == 0 and angle_depth == 0
-                type_literal = top_level and (
-                    (lang == "go" and re.search(r"\b(?:struct|interface)\s*$", "".join(signature)))
-                    or (
-                        lang == "typescript"
-                        and return_type_start >= 0
-                        and _typescript_type_literal_brace("".join(signature[return_type_start:]))
+                type_literal = (
+                    not started
+                    and top_level
+                    and (
+                        (lang == "go" and re.search(r"\b(?:struct|interface)\s*$", "".join(signature)))
+                        or (
+                            lang == "typescript"
+                            and return_type_start >= 0
+                            and _typescript_type_literal_brace("".join(signature[return_type_start:]))
+                        )
+                        # Before an arrow's top-level ``=>``, any brace belongs to
+                        # a parameter/generic/return type rather than its body.
+                        or (arrow_declaration and not arrow_seen)
                     )
-                    # Before an arrow's top-level ``=>``, any brace belongs to
-                    # a parameter/generic/return type rather than its body.
-                    or (arrow_declaration and not arrow_seen)
                 )
                 if not started and type_literal:
                     type_brace_depth = 1
@@ -805,10 +809,12 @@ def _find_braced_symbol_end(
                 depth -= 1
                 if depth == 0:
                     return source_line
-            signature.append(char)
+            if not started:
+                signature.append(char)
             index += 1
 
-        signature.append("\n")
+        if not started:
+            signature.append("\n")
 
         # A declaration without an opening brace should not scan arbitrarily
         # far into another symbol and manufacture a range.

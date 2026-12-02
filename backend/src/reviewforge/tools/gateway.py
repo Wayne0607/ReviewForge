@@ -448,7 +448,8 @@ class ToolGateway:
         file_glob = params.get("file_glob", "")
         if self._pipeline_requires_workspace():
             workspace = await self._workspace_for(state)
-            hits = workspace.grep(
+            hits = await asyncio.to_thread(
+                workspace.grep,
                 params["pattern"],
                 globs=[file_glob] if file_glob else None,
                 max_hits=10,
@@ -458,8 +459,13 @@ class ToolGateway:
         workspace = await self._workspace_for(state)
         if workspace.source == "api-fallback":
             raise WorkspaceUnavailable("pinned-search-unavailable: head archive could not be searched")
-        hits = workspace.grep(
-            params["pattern"], globs=[file_glob] if file_glob else None, max_hits=11, context=2, diverse=True
+        hits = await asyncio.to_thread(
+            workspace.grep,
+            params["pattern"],
+            globs=[file_glob] if file_glob else None,
+            max_hits=11,
+            context=2,
+            diverse=True,
         )
         scope = (
             f"[search scope: {workspace.info.head_repo}@{workspace.info.head_sha}; "

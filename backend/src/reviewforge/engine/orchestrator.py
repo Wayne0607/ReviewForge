@@ -27,6 +27,7 @@ from reviewforge.core.specs import SpecRegistry
 from reviewforge.core.state import Finding, Note, ReviewTask, StateStore
 from reviewforge.engine.calibrator import DynamicCalibrator, apply_actionability_gate, apply_code_evidence_gate
 from reviewforge.engine.context_engine import ContextEngine, render_impact_manifest
+from reviewforge.engine.contract_discovery import STRATEGY as DISCOVERY_STRATEGY
 from reviewforge.engine.coverage_gap import build_evidence_cards, filter_gap_findings
 from reviewforge.engine.coverage_ledger import (
     CoverageCell,
@@ -1557,7 +1558,7 @@ class Orchestrator:
             }
             if self._discovery_config.enabled:
                 summary["discovery"] = {
-                    "strategy": "v5.1-contract-1",
+                    "strategy": DISCOVERY_STRATEGY,
                     "tasks": len(discovery_outcomes),
                     "partial_tasks": sum(not result.completed for result in discovery_outcomes.values()),
                     "requests": sum(result.requests for result in discovery_outcomes.values()),

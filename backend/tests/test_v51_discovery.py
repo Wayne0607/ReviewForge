@@ -46,7 +46,7 @@ class Model:
         self.responses = iter(responses)
         self.requests = []
 
-    def bind_tools(self, tools):
+    def bind_tools(self, tools, **kwargs):
         return self
 
     async def ainvoke(self, chat):
@@ -172,7 +172,7 @@ async def test_crash_after_saved_response_replays_pending_tool_without_repeating
     assert len(first.requests) == len(second.requests) == 1
     session = await db.load_discovery_session("run", task.id, "primary")
     assert len(session["hypotheses"]["arithmetic"]) == 1
-    assert [item["type"] for item in session["chat"]] == ["system", "human", "ai", "tool", "ai"]
+    assert [item["type"] for item in session["chat"] if item["type"] != "human"] == ["system", "ai", "tool", "ai"]
 
 
 async def test_changed_snapshot_cannot_reuse_saved_candidates(db):
@@ -191,7 +191,7 @@ async def test_independent_pass_does_not_receive_primary_findings_or_history(db)
     model = Model([candidate_call, final(), final()])
     result = await ContractDiscovery(reviewer(model), DiscoveryConfig(), db, "run").run(task, state)
     assert result.completed and result.passes == 2 and len(result.findings) == 1
-    assert len(model.requests[-1]) == 2
+    assert not any(message.type in {"ai", "tool"} for message in model.requests[-1])
     assert "FIRST_PASS_ONLY" not in str(model.requests[-1])
     assert "Independently inspect" in model.requests[-1][0].content
 
@@ -405,4 +405,4 @@ async def test_later_same_key_proposal_cannot_erase_an_incrementally_saved_candi
     assert len(result.findings) == 1
     assert result.findings[0].message.startswith("FIRST_PASS_ONLY")
     assert not result.completed
-    assert "immutable" in str(model.requests[-1][-1].content)
+    assert any("immutable" in str(message.content) for message in model.requests[-1])

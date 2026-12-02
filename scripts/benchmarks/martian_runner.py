@@ -51,6 +51,7 @@ from reviewforge.core.llm_settings import (
 from reviewforge.core.scheduler import Scheduler
 from reviewforge.core.specs import build_registry
 from reviewforge.core.state import StateStore
+from reviewforge.engine.contract_discovery import STRATEGY as DISCOVERY_STRATEGY
 from reviewforge.engine.model_router import ModelRouter
 from reviewforge.engine.orchestrator import Orchestrator
 from reviewforge.engine.provider_retry import (
@@ -738,7 +739,7 @@ async def _main_async(args: argparse.Namespace) -> None:
         metadata["effective_model"] = effective.model
         discovery = getattr(orchestrator, "_discovery_config", None)
         if discovery is not None:
-            metadata["discovery_strategy"] = "v5.1-contract-1" if discovery.enabled else "v5.0-baseline"
+            metadata["discovery_strategy"] = DISCOVERY_STRATEGY if discovery.enabled else "v5.0-baseline"
         metadata["effective_generator_max_input_chars"] = orchestrator._pipeline_v4_config.generator_max_input_chars
         if args.pipeline == "review_v42":
             transport = orchestrator._pipeline_v4_config

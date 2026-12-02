@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import tarfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -186,4 +187,51 @@ async def test_parallel_archive_reads_preserve_exact_file_binding(use_archive):
         expected = "".join(f"{p}:{len(files[p])}:1700000000\n" for p in sorted(files))
         assert workspace.digest == hashlib.sha256(expected.encode()).hexdigest()
     finally:
+        workspace.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_archive_searches_keep_each_scan_contiguous(use_archive, monkeypatch):
+    workspace = await PRHeadWorkspace.build(
+        state(), GitHub(archive({f"src/file_{i}.py": b"needle = True\n" for i in range(5)}))
+    )
+    entered, release, second_started, second_read = (threading.Event() for _ in range(4))
+    original = workspace._read_local
+    reads = []
+    first_thread = None
+
+    def tracked(path, candidate):
+        nonlocal first_thread
+        ident = threading.get_ident()
+        if first_thread is None:
+            first_thread = ident
+            entered.set()
+            assert release.wait(2)
+        elif ident != first_thread:
+            second_read.set()
+        reads.append(ident)
+        return original(path, candidate)
+
+    monkeypatch.setattr(workspace, "_read_local", tracked)
+
+    def search(pattern):
+        if pattern == "True":
+            second_started.set()
+        return workspace.grep(pattern, globs=None, max_hits=10)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(search, "needle")
+            assert entered.wait(2)
+            second = pool.submit(search, "True")
+            try:
+                assert second_started.wait(2)
+                assert not second_read.wait(0.1), "concurrent scan moved the compressed stream cursor"
+            finally:
+                release.set()
+            assert len(first.result(timeout=2)) == len(second.result(timeout=2)) == 5
+        assert reads[:5] == [first_thread] * 5
+        assert all(ident != first_thread for ident in reads[5:])
+    finally:
+        release.set()
         workspace.cleanup()

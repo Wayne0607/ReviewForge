@@ -480,6 +480,10 @@ class PRHeadWorkspace:
         self._file_entries: tuple[tuple[str, Path], ...] | None = None
         self._glob_cache: dict[tuple[str, ...], tuple[tuple[str, Path], ...]] = {}
         self._grep_cache: dict[tuple[str, tuple[str, ...], int, int, bool], tuple[GrepHit, ...]] = {}
+        # A compressed archive has one seek cursor. Serialize complete scans,
+        # not just each member read, so thread offloading cannot interleave
+        # traversals and repeatedly decompress the same archive prefixes.
+        self._grep_lock = threading.Lock()
         self._closed = False
 
     @classmethod
@@ -684,6 +688,18 @@ class PRHeadWorkspace:
         return output.getvalue()
 
     def grep(
+        self,
+        pattern: str,
+        *,
+        globs: list[str] | None,
+        max_hits: int,
+        context: int = 0,
+        diverse: bool = False,
+    ) -> list[GrepHit]:
+        with self._grep_lock:
+            return self._grep(pattern, globs=globs, max_hits=max_hits, context=context, diverse=diverse)
+
+    def _grep(
         self,
         pattern: str,
         *,

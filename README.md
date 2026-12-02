@@ -1,15 +1,15 @@
-# ReviewForge v3
+# ReviewForge v5
 
 面向小型研发团队的自部署 AI Pull Request 审查系统。
 
 ReviewForge 不把一次代码审查当成单轮聊天，而是把 PR 编译成语义变更单元，规划需要覆盖的风险维度，让专业 Reviewer 并行取证，再通过确定性规则、动态校准、根因合并和最终发布门控筛掉无法证明或重复的问题。最终评论、审查过程、延迟和 Token 消耗都会被记录并展示在管理控制台中。
 
-> 当前状态：v3 是短期稳定版，审查核心基线标记为
-> `v3-final-50pr-baseline-20260730`。生产默认配置已经完成固定 50 PR
-> 严格评测，适合约 10 人团队异步使用。它不是零误报工具，也不应替代
-> 测试、静态分析和人工审批。
+> 当前稳定起点：`v5.0.0`，基于优化后的 legacy，已部署到 main 对应服务器。
+> v3 保留历史稳定 tag；v4 全系列已淘汰；后续发现流程改造属于 v5.1。
+> 本轮固定 DeepSeek Flash，模型路由与版本、验证边界见 [版本说明](docs/versions.md)。
+> 下列跑分属于历史 v3，不能用作 v5 或 v5.1 的效果证明。
 
-## 当前效果
+## 历史 v3 评测
 
 2026-07-30，ReviewForge v3 在固定 50 PR Martian Code Review Benchmark
 上与 Qodo v2 进行了同口径严格评测。两组候选使用相同金标、相同
@@ -27,13 +27,13 @@ MiniMax-M3 裁判和相同重复规则；同一根因只有最强候选计为命
 | F1 | 44.98% | **50.82%** |
 
 ReviewForge 多命中 3 个金标问题，召回率高 2.19 个百分点，但严格口径下
-多出 42 个误报，F1 低 5.84 个百分点，因此当前版本尚未在总体审查效果上
+多出 42 个误报，F1 低 5.84 个百分点，因此该历史版本尚未在总体审查效果上
 超过 Qodo。相对上一轮 ReviewForge 全量测试，本版在召回仅下降 0.73 个
 百分点的情况下，将评论数减少 40.08%、Token 减少 21.26%、误报减少
 93 条，F1 从 34.46% 提升到 44.98%。
 
 50 PR 共消耗 16,577,583 个审查 Token，平均每个 PR 约 331,552；三分片
-实际运行约 3 小时 45 分钟。结果说明当前主要瓶颈已不是发现候选问题，
+实际运行约 3 小时 45 分钟。该历史轮次当时认为主要瓶颈已不是发现候选问题，
 而是发布层的语义去重、误报抑制、空审查恢复和内部 Reviewer 失败恢复。
 
 详细口径、成本、可靠性观察和限制见
@@ -141,7 +141,7 @@ GITHUB_WEBHOOK_SECRET=webhook-secret
 
 LLM_BASE_URL=https://your-openai-compatible-endpoint/v1
 LLM_API_KEY=llm-api-key
-REVIEWFORGE_MODEL=your-model
+REVIEWFORGE_MODEL=deepseek-v4.1-flash
 
 REVIEWFORGE_API_TOKEN=dashboard-api-token
 REVIEWFORGE_CORS_ORIGINS=https://review.example.com
@@ -234,7 +234,7 @@ ReviewForge/
 │  ├─ src/reviewforge/
 │  │  ├─ api/               # Webhook、Dashboard、Admin API
 │  │  ├─ core/              # 配置、状态、数据库、事件与 Agent Spec
-│  │  ├─ engine/            # v3 编排、上下文、覆盖、验证与 Reviewer
+│  │  ├─ engine/            # v5 编排、上下文、覆盖、验证与 Reviewer
 │  │  ├─ eval/              # 统一评分实现
 │  │  ├─ skills/            # Reviewer 方法与语言规则
 │  │  └─ tools/             # GitHub 与受控工具网关

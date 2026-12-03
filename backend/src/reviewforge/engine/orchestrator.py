@@ -1735,16 +1735,10 @@ class Orchestrator:
         stats.dedup_input = len(eligible)
         stats.dedup_collapsed = len(duplicates)
         stats.dedup_output = len(candidates)
-        # Actionability is a publication policy, not a disproof of the claim.
-        candidates, withheld = apply_actionability_gate(candidates, state.diff_summary)
-        for finding in withheld:
-            finding.status = "withheld"
-            finding.assessment = decision_for(finding, "withheld", "actionability", finding.verify_reason)
-        candidates, refuted = apply_code_evidence_gate(candidates, state.diff_summary)
-        for finding in refuted:
-            finding.assessment = decision_for(finding, "refuted", "deterministic-code-proof", finding.verify_reason)
-        for finding in [*withheld, *refuted]:
-            state.update_finding(finding.id, **{k: v for k, v in finding.to_dict().items() if k != "id"})
+        # Legacy diff-only prefilters cannot decide a claim carrying originals
+        # outside that diff. The independent session owns semantic refutation
+        # and actionability together, including fixed-argv and specialist claims.
+        # Deterministic detectors remain inputs, not competing final judges.
         # Make the handoff durable before the first independent model request.
         if self._db:
             for finding in state.findings.values():

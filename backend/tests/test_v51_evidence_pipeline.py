@@ -475,6 +475,73 @@ async def test_orchestrator_v51_uses_one_verifier_and_preserves_unknown_and_dupl
     assert s.get_finding(first.id).status == "confirmed"
 
 
+@pytest.mark.parametrize("case", ["cross-file-query-loop", "file-reader-argv"])
+async def test_v51_semantic_prefilters_cannot_override_delivered_cross_file_evidence(case):
+    s = state()
+    if case == "cross-file-query-loop":
+        code = "def endpoint(ids):\n    return load_profiles(ids)\n"
+        helper = "def load_profiles(ids):\n    return [database.fetch_one(user_id) for user_id in ids]\n"
+        patch = (
+            "@@ -1,2 +1,2 @@\n def endpoint(ids):\n-    return database.fetch_all(ids)\n+    return load_profiles(ids)"
+        )
+        finding = Finding(
+            id=case,
+            file="caller.py",
+            line=2,
+            category="n-plus-one",
+            reviewer="performance_reviewer",
+            message="The endpoint replaces one bulk query with load_profiles(ids), whose implementation issues "
+            "one query per ID. A 1000-ID request now performs 1000 database round trips.",
+        )
+    else:
+        code = (
+            "import subprocess\n\ndef endpoint(request):\n"
+            '    return subprocess.check_output(["cat", request.args["path"]])\n'
+        )
+        helper = ""
+        patch = "@@ -0,0 +1,4 @@\n" + "".join("+" + line + "\n" for line in code.splitlines())
+        finding = Finding(
+            id=case,
+            file="caller.py",
+            line=4,
+            category="path-traversal",
+            reviewer="security_reviewer",
+            message='The endpoint passes request.args["path"] directly to cat and returns its output. '
+            "A request for /etc/passwd reads outside the document directory. Separate argv elements "
+            "prevent shell expansion but do not constrain which file cat opens.",
+        )
+    s.file_diffs = {"caller.py": patch}
+    s.diff_summary = "--- caller.py\n" + patch
+    sources = {}
+    for path, text in [("caller.py", code), ("helper.py", helper)]:
+        if text:
+            identity, original = source_record(s, path, "head", 1, len(text.splitlines()), text)
+            sources[identity] = original
+    finding.evidence = packet_for(finding, s, sources)
+    original_packet = copy.deepcopy(finding.evidence)
+    s.add_finding(finding)
+    model = Model([verdict()])
+    orch = Orchestrator(
+        registry=build_registry(),
+        gateway=Gateway(),
+        event_bus=EventBus(),
+        planner_llm=model,
+        reviewer_llm=model,
+        calibrator_llm=model,
+        publication_gate_llm=model,
+        discovery_config=DiscoveryConfig(enabled=True),
+    )
+    stats, _ = await orch._run_v51_evidence_pipeline(s, "run")
+    # These claims used to be terminally rejected from the anchor diff alone.
+    # The independent session must receive their actual fixed originals first.
+    assert len(model.calls) == 1
+    assert stats.agentic_confirmed == 1
+    actual = s.get_finding(case)
+    assert actual.status == "confirmed" and actual.assessment["stage"] == "independent-verification"
+    assert actual.evidence == original_packet
+    assert set(json.loads(model.calls[0][1].content)["originals"]) == set(sources)
+
+
 async def test_schema_migrates_old_finding_table_without_changing_legacy_data(tmp_path):
     path = tmp_path / "old.db"
     with sqlite3.connect(path) as connection:

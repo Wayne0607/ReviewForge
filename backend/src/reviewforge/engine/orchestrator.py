@@ -1045,14 +1045,16 @@ class Orchestrator:
             # and Reviewer health. Keep its keys so later reviewer overlap can be
             # merged at ingestion instead of becoming duplicate findings.
             self._events.emit("deterministic_scan.started", {"file_count": len(state.files_changed)})
-            scan_result = await scan_changed_files(self._gateway, state)
+            scan_options = {"preserve_claims": True} if self._discovery_config.enabled else {}
+            scan_result = await scan_changed_files(self._gateway, state, **scan_options)
             sibling_findings = findings_from_sibling_invariants(state.impact_manifest)
             scan_result.findings.extend(sibling_findings)
             phase0_keys = {finding_identity(finding) for finding in scan_result.findings}
-            existing_keys = {finding_identity(finding) for finding in state.list_findings()}
+            scan_identity = claim_digest if self._discovery_config.enabled else finding_identity
+            existing_keys = {scan_identity(finding) for finding in state.list_findings()}
             added_count = 0
             for finding in scan_result.findings:
-                key = finding_identity(finding)
+                key = scan_identity(finding)
                 if key in existing_keys:
                     continue
                 state.add_finding(finding)

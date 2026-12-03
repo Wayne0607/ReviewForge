@@ -21,7 +21,7 @@ from reviewforge.core.state import Finding, StateStore
 from reviewforge.engine.candidate_verification import CandidateVerifier, consolidate_candidates
 from reviewforge.engine.discovery_context import source_record
 from reviewforge.engine.orchestrator import CommentDeliveryResult, Orchestrator
-from reviewforge.engine.phase0 import Phase0ScanResult
+from reviewforge.engine.phase0 import Phase0ScanResult, scan_changed_files
 
 
 def state():
@@ -440,3 +440,15 @@ async def test_external_comment_boundary_rejects_changed_approved_revision(mutat
     assert not gateway.calls and not model.calls
     assert s.get_finding(result.id).status == "withheld"
     assert s.get_finding(result.id).assessment["outcome"] == "withheld"
+
+
+async def test_deterministic_ingestion_also_preserves_distinct_claims_at_one_coordinate(monkeypatch):
+    first = Finding(file="caller.py", line=3, category="correctness", message="incorrect argument binding")
+    second = replace(first, message="resource lifetime ends before consumption")
+    monkeypatch.setattr("reviewforge.engine.phase0.detect_security_findings", lambda diffs: [first, second])
+    for scanner in ("detect_dependency_findings", "detect_accessibility_findings", "detect_quality_findings"):
+        monkeypatch.setattr("reviewforge.engine.phase0." + scanner, lambda diffs: [])
+    modern = await scan_changed_files(Gateway(), state(), preserve_claims=True)
+    legacy = await scan_changed_files(Gateway(), state())
+    assert len(modern.findings) == 2 and len(legacy.findings) == 1
+    assert {f.message for f in modern.findings} == {first.message, second.message}

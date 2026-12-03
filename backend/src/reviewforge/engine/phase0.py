@@ -12,6 +12,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 
+from reviewforge.core.candidate_evidence import claim_digest
 from reviewforge.core.state import Finding, StateStore
 from reviewforge.engine.detectors import (
     detect_dependency_findings,
@@ -46,6 +47,7 @@ async def scan_changed_files(
     state: StateStore,
     *,
     concurrency: int = 4,
+    preserve_claims: bool = False,
 ) -> Phase0ScanResult:
     """Read every changed diff and run deterministic rules without an LLM.
 
@@ -87,7 +89,7 @@ async def scan_changed_files(
         ("accessibility", "accessibility_reviewer", detect_accessibility_findings),
         ("quality", "quality_reviewer", detect_quality_findings),
     )
-    deduped: dict[tuple[str, int, str], Finding] = {}
+    deduped: dict[tuple[str, int, str] | str, Finding] = {}
     for scanner_name, reviewer_name, scanner in scanner_specs:
         try:
             detected = scanner(diffs)
@@ -116,7 +118,7 @@ async def scan_changed_files(
                 logger.warning("Phase 0 ignored invalid %s scanner finding: %s", scanner_name, exc)
                 result.scanner_errors.setdefault(scanner_name, str(exc))
                 continue
-            key = finding_identity(finding)
+            key = claim_digest(finding) if preserve_claims else finding_identity(finding)
             current = deduped.get(key)
             if current is None or finding.confidence > current.confidence:
                 deduped[key] = finding

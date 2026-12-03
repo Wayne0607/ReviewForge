@@ -20,8 +20,113 @@ Issue 库当前没有登记项；相关分析在 v5.1 设计、contract-3 报告
 
 ## 结果
 
-待实现、验证、运行和判分完成后填写。
+联合优化与同六项复测、判分均已完成。**公开参考提案召回改善，最终召回没有提高；原始参考成绩回退，整体质量未验收。** 公开提案 11→14/30，最终仍 6/30，未匹配评论 5→2，F1 29.27%→31.58%；原始 20 条参考最终 TP6→5、F1 38.71%→35.71%。不能以公开 F1 的局部提升代替全面质量结论。
 
 ## 下游损失复盘
 
 旧 contract-3 的五项提案匹配但未交付，已按原 ID 对齐真实最终状态：Grafana 重复冷启动读取因新引入/影响门槛被拒；Keycloak 的候选以“如果 scope 更宽”为前提，被判缺具体越权证据；Discourse 测试方法不匹配被控制器测试派发机制反证；Cal.com 字面量 refresh token 留在候选态，缺最小 schema 与持久化消费链；另一项 Cal.com 返回结构候选被判与已有问题重复且把经过 JSON 解析的路径说成直接 safeParse Response。不能将这五项直接算成五次误拒；本轮保持核验门槛，改善发现取材及收据，评分后再作逐项对照。原始判断及消息保存在 `.reviewforge/v51-optimize-20261203/previous-delivery-losses.json`。
+
+<!-- completed-results -->
+
+## 冻结运行结果
+
+源码 `194c2aa6513ece3e8df7f20b4c31a8defebbf0ab`，策略 `v5.1-contract-4`。六份原快照三并发两批完整结束；固定 Go `deepseek-v4.1-flash`，无只增预算对照组。旧 120 评分逐字沿用，本轮新增 24 项评论/提案评分，全部 144 项评分完成，所有 partial/failed 纳入。没有推送、部署或真实 GitHub 评论。
+
+## 公开更新参考（同六项，30 条）
+
+| 来源 | TP | FP（未匹配参考） | FN | Precision | Recall | F1 |
+|---|---:|---:|---:|---:|---:|---:|
+| 历史优化版（v5 前身，非精确 v5.0 对照） | 2 | 2 | 28 | 50.00% | 6.67% | 11.76% |
+| v5.1 修复前 | 3 | 3 | 27 | 50.00% | 10.00% | 16.67% |
+| contract-2 | 5 | 2 | 25 | 71.43% | 16.67% | 27.03% |
+| contract-3 | 6 | 5 | 24 | 54.55% | 20.00% | 29.27% |
+| 本次 contract-4 | 6 | 2 | 24 | 75.00% | 20.00% | 31.58% |
+| Qodo v2 同裁判重判 | 13 | 6 | 17 | 68.42% | 43.33% | 53.06% |
+| Qodo extended v2 同裁判重判 | 15 | 4 | 15 | 78.95% | 50.00% | 61.22% |
+
+## 原始参考（同六项，20 条）
+
+| 来源 | TP | FP | FN | F1 |
+|---|---:|---:|---:|---:|
+| 历史优化版（v5 前身，非精确 v5.0 对照） | 2 | 2 | 18 | 16.67% |
+| v5.1 修复前 | 2 | 4 | 18 | 15.38% |
+| contract-2 | 4 | 3 | 16 | 29.63% |
+| contract-3 | 6 | 5 | 14 | 38.71% |
+| 本次 contract-4 | 5 | 3 | 15 | 35.71% |
+| Qodo v2 同裁判重判 | 9 | 10 | 11 | 46.15% |
+| Qodo extended v2 同裁判重判 | 10 | 9 | 10 | 51.28% |
+
+## 提案与逐 PR 结果
+
+| 来源 | 公开参考提案 TP | 提案数量 |
+|---|---:|---:|
+| historical-proposals | 17/30 | 109 |
+| v51-proposals | 8/30 | 33 |
+| v51-repair-proposals | 12/30 | 35 |
+| v51-recovery-proposals | 11/30 | 45 |
+| v51-investigation-proposals | 14/30 | 36 |
+
+| PR | 状态 | 评论 | contract-3 TP | 本次 TP | 本次提案 TP |
+|---|---|---:|---:|---:|---:|
+| grafana/grafana #90939 | completed | 1 | 0 | 0 | 1 |
+| getsentry/sentry #80168 | partial | 1 | 1 | 1 | 2 |
+| keycloak/keycloak #36880 | partial | 0 | 0 | 0 | 0 |
+| grafana/grafana #79265 | partial | 2 | 2 | 1 | 2 |
+| ai-code-review-evaluation/discourse-graphite #8 | partial | 1 | 1 | 1 | 2 |
+| calcom/cal.com #11059 | partial | 3 | 2 | 3 | 7 |
+
+## 调查轨迹
+
+| 指标 | contract-3 | 本次 contract-4 |
+|---|---:|---:|
+| 发现会话 | 23 | 27 |
+| 预算停止 | 19 | 18 |
+| 两次及以下响应 | 13 | 0 |
+| 没有额外读取/搜索 | 13 | 0 |
+| 最终总结 | 19 | 25 |
+| 正确性候选 | 11 | 13 |
+| 发现已知 tokens | 753145 | 1932861 |
+
+本轮 27 会话保存简短观察，7 次读取显式关联私有疑点；1 会话结束时保留逐项错误。16/30 条参考未匹配提案，8 条匹配提案未匹配最终评论。具体身份见 `reference-flow.json`，逐项处置见 `candidate-disposition.json`。未匹配不等于事实错误，匹配也不代替人工证实；这些是已反复分析的弱例回归，不是 holdout。
+
+## 用量与验证
+
+| 阶段 | 完整响应 | 已知 tokens | Go 额度 USD | 未知用量请求 | 在途 |
+|---|---:|---:|---:|---:|---:|
+| review | 293 | 2,747,917 | 0.48419885 | 0 | 0 |
+| judge | 22 | 69,210 | 0.03548346 | 0 | 0 |
+| 合计 | 315 | 2,817,127 | 0.51968231 | 0 | 0 |
+
+正式审查队列 28.44 分钟，物理模型请求并发峰值 7，Job 峰值内存 0.97 GiB。Go 额度来自实际响应，非账单；余额实报扣费 0 USD。预算为每任务每 pass，不是整个 PR 限额；实际 PR 用量保留在 `final-audit.json` 各行。
+
+最终冻结源码 Linux 4594 passed、3 skipped；Windows 联合 68 项通过；lint/format/spec/strict matcher 通过。真实终态 discovery 入口只读重放见 `restart-audit.json`，不是完整 orchestrator 进程重启验收。十个旧 tracked WIP SHA256 未改变。
+
+## Qodo 原公开成绩（冻结同六项，单列口径）
+
+| 原裁判 | 工具 | TP | FP | FN | F1 |
+|---|---|---:|---:|---:|---:|
+| anthropic_claude-opus-4-5-20251101 | qodo-v2 | 17 | 4 | 13 | 66.67% |
+| anthropic_claude-opus-4-5-20251101 | qodo-extended-v2 | 18 | 4 | 12 | 69.23% |
+| anthropic_claude-sonnet-4-5-20250929 | qodo-v2 | 15 | 9 | 15 | 55.56% |
+| anthropic_claude-sonnet-4-5-20250929 | qodo-extended-v2 | 17 | 4 | 13 | 66.67% |
+| openai_gpt-5.2 | qodo-v2 | 16 | 10 | 14 | 57.14% |
+| openai_gpt-5.2 | qodo-extended-v2 | 17 | 5 | 13 | 65.38% |
+
+来自已冻结公开仓库 commit `23a35d0d64f7de5a68e5679da08414e0edacea9b`，未重新获取排行榜。原公开裁判/匹配与本次严格一对一不同，须单列，不能把同裁判重判分数称作 Qodo 原公开分数。
+
+
+## 解释边界
+
+预算和调查机制一并改变，无单独预算对照，不能精确拆分收益。每版本一次运行，模型存在随机性；是否改善、是否仍 partial 和剩余质量缺口须按上表判断，不按机制复杂度推断。原生历史完整保留，来源与不可变身份校验、独立核验及发表门槛均未放松。
+
+## 复盘结论与下一处设计缺口
+
+1. 调查不再在前两次响应内普遍耗尽，27 个 pass 都有实际额外读取/搜索；但发现已知 tokens 为前轮的 2.57 倍，完整审查已知 tokens 为前轮的 1.69 倍（前轮另有三次失败用量未知），最终仍只命中六条。不能宣称成本效率提升。18/27 预算停止，两个 Discourse 会话来不及保存最终总结；有界预算仍不足以承载所有重复历史和未答疑点。
+2. 改善集中在 Cal.com：提案命中七条、交付三条；Grafana #79265 的最终 TP2→1 抵消了它新增的一条。Keycloak 仍没有匹配提案。关系分组和公平投影提供了调查机会，不保证模型追到关键契约；已保存疑点也不等于已解决问题。
+3. 新增的逐项隔离确实在真实 Grafana 会话保住总结：候选 `limit-error-cache-poison` 引用未送达原文，被单独拒绝而未丢弃整份回包；该项错误仍保留，任务 partial。这是机械健壮性证据，不是新增 TP 的证明。
+4. **发现原文到校准的交接未闭合。** Cal.com 的 Webex `discovery_77c6807e1df1eff037f07d84`、HubSpot `discovery_c1ffcc43941034334b16203e`、Zoho `discovery_f53e88b2b5649dd327720c49` 都在持久候选关联中保存了 `refreshOAuthTokens.ts` 原文（含 `return response;`）。实际校准请求 `0c95089302614266859b266cfa443cec` 和 `187c71b2a0374dc8867a5bd81c3120fe` 包含这三项候选，却均没有 helper 实现，也没有工具。最终理由以返回形状未展示为由拒绝。发现输出有证据，校准输入没有消费它，不能归因成模型看到了却不理解。
+5. `git blame` 将此校准上下文入口追溯至 `41c36733`：`orchestrator.py:1404` 仅构造 wiki/coverage 上下文（3000 字符），随后传 `state.diff_summary`。仅靠 diff 和 wiki 的旧假设不覆盖新发现流程读到的未变更 helper。下一步应传递带版本/范围的实际候选原文，并区分缺证与具体反证，保持独立判决；不能直接批准上述三项，也不能将八条“提案匹配但未交付”统称为八次误拒。
+
+八条参考身份损失中，Grafana 冷缓存重复读取涉及影响门槛，Sentry 测试数字涉及未使用参数，Grafana RowsAffected 涉及预期语义，Discourse 控制器测试动词有直接 action 派发反证；Cal.com 则包含占位 refresh token、HubSpot 返回形状、webhook 错误码及 computed-key schema。参考中的 computed-key“非法语法必抛错”等描述也不能直接作为产品判决事实。判分只衡量匹配，修复应依据实际代码与契约。
+
+原始补充证据位于本运行目录：`postmortem.json`、`calibration-evidence-routing.json`、`calibration-rejected-candidate-evidence.json`；完整来源字段、原文、会话及请求分别保存在 SQLite 与 `v51/prs/47/wire-bodies/`。本轮止于已授权的联合优化、复测和复盘；不继续叠加调参或扩跑。

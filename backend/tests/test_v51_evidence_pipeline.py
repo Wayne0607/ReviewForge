@@ -154,7 +154,8 @@ async def test_cross_file_original_reaches_single_independent_decision(original,
     assert original in model.calls[0][1].content.replace("\\n", "\n")
     assert result.assessment["presented_ids"] == list(result.evidence["sources"])
     assert result.assessment["evidence_sha256"] == digest(result.evidence)
-    assert "confidence" not in json.loads(model.calls[0][1].content)["proposal"]
+    proposal = json.loads(model.calls[0][1].content)["proposal"]
+    assert "confidence" not in proposal and proposal["severity"] == finding.severity
     await db.insert_finding("run", result.to_dict())
     stored = (await db.get_findings(run_id="run"))[0]
     assert stored["evidence"] == result.evidence and stored["assessment"] == result.assessment
@@ -194,6 +195,102 @@ async def test_refutation_requires_delivered_originals_and_preserves_counterevid
     result = await CandidateVerifier(model, Gateway(), DiscoveryConfig(enabled=True)).verify(finding, s)
     assert result.status == "false_positive" and result.assessment["outcome"] == "refuted"
     assert result.assessment["citations"][0]["quote"].endswith("Payload(value=payload['value'])")
+
+
+async def test_host_read_in_same_batch_is_not_a_model_received_original():
+    s = state()
+    finding = candidate(s, "def decode(payload): return '" + "a" * 200 + "'")
+    identity, original = source_record(
+        s, "consumer.py", "head", 1, 1, "def consume(record): return '" + "b" * 200 + "'"
+    )
+    finding.evidence["sources"][identity] = original
+    config = DiscoveryConfig(enabled=True, verification_context_chars=700)
+    _, delivered, deferred = project_packet(check_packet(finding, s), max_chars=700)
+    assert delivered and identity in deferred
+    premature = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "read_source", "args": {"source_id": identity}, "id": "read-deferred"},
+            {
+                "name": "record_verdict",
+                "args": {
+                    "outcome": "confirmed",
+                    "reason": "A model must receive this original before citing it.",
+                    "citations": [{"source_id": identity, "quote": original["text"]}],
+                    "missing_evidence": [],
+                },
+                "id": "premature-verdict",
+            },
+        ],
+    )
+    model = Model([premature, gap()])
+    result = await CandidateVerifier(model, Gateway(), config).verify(finding, s)
+    assert result.assessment["outcome"] == "needs_evidence"
+    assert len(model.calls) == 2
+    assert "Action rejected" in model.calls[1][-1].content
+
+
+@pytest.mark.parametrize("outcome", ["confirmed", "refuted"])
+async def test_decisive_verdict_cannot_retain_an_unresolved_fact(outcome):
+    s = state()
+    finding = candidate(s)
+
+    def contradictory(chat):
+        response = verdict(outcome)(chat)
+        response.tool_calls[0]["args"]["missing_evidence"] = ["Need the caller contract to establish the trigger"]
+        return response
+
+    model = Model([contradictory, gap()])
+    result = await CandidateVerifier(model, Gateway(), DiscoveryConfig(enabled=True)).verify(finding, s)
+    assert result.assessment["outcome"] == "needs_evidence"
+    assert len(model.calls) == 2
+
+
+async def test_host_resolves_line_citations_without_retranscribing_the_source():
+    s = state()
+    finding = candidate(s, "if enabled:\n    return result;\nraise Failure()")
+    identity = next(iter(finding.evidence["sources"]))
+    model = Model(
+        [
+            action(
+                "record_verdict",
+                {
+                    "outcome": "confirmed",
+                    "reason": "The cited return establishes the contract.",
+                    "citations": [{"source_id": identity, "start_line": 2, "end_line": 2}],
+                    "missing_evidence": [],
+                },
+            )
+        ]
+    )
+    result = await CandidateVerifier(model, Gateway(), DiscoveryConfig(enabled=True)).verify(finding, s)
+    assert result.status == "confirmed"
+    assert result.assessment["citations"] == [
+        {"source_id": identity, "start_line": 2, "end_line": 2, "quote": "    return result;"}
+    ]
+
+
+@pytest.mark.parametrize("first,last,quote", [(None, 2, ""), (2, 1, ""), (1, 4, ""), (2, 2, "raise Failure()")])
+async def test_line_citations_cannot_escape_or_replace_the_delivered_original(first, last, quote):
+    s = state()
+    finding = candidate(s, "if enabled:\n    return result;\nraise Failure()")
+    identity = next(iter(finding.evidence["sources"]))
+    model = Model(
+        [
+            action(
+                "record_verdict",
+                {
+                    "outcome": "confirmed",
+                    "reason": "Invalid range must not be approved.",
+                    "citations": [{"source_id": identity, "start_line": first, "end_line": last, "quote": quote}],
+                    "missing_evidence": [],
+                },
+            ),
+            gap(),
+        ]
+    )
+    result = await CandidateVerifier(model, Gateway(), DiscoveryConfig(enabled=True)).verify(finding, s)
+    assert result.assessment["outcome"] == "needs_evidence" and len(model.calls) == 2
 
 
 @pytest.mark.parametrize(

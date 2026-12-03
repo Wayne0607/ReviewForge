@@ -1,7 +1,7 @@
 """Persistent discovery policy on the existing reviewer/model/tool adapters.
 
-This is not a publication engine. Proposals are private; validated candidates
-still pass through the existing root-cause, verification and publication chain.
+Proposals stay private. V5.1 hands snapshot-bound originals and the exact claim
+to one independent verification session before publication policy and delivery.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage, me
 from langchain_core.tools import StructuredTool
 from pydantic import SkipValidation
 
-from reviewforge.core.candidate_evidence import packet_for
+from reviewforge.core.candidate_evidence import acknowledge_originals, packet_for, stage_original
 from reviewforge.core.config import DiscoveryConfig
 from reviewforge.core.json_output import extract_json_value
 from reviewforge.core.state import Finding, FindingSchema
@@ -30,7 +30,7 @@ from reviewforge.engine.discovery_protocol import (
 )
 from reviewforge.tools.source_excerpt import project_tool_result
 
-STRATEGY = "v5.1-contract-5"
+STRATEGY = "v5.1-contract-6"
 
 
 @dataclass
@@ -163,6 +163,8 @@ class ContractDiscovery:
             "binding": binding,
             "bundle": asdict(bundle),
             "sources": dict(bundle.sources),
+            "presented_ids": [],
+            "pending_source_ids": list(bundle.sources),
             "chat": messages_to_dict([SystemMessage(content=prompt), HumanMessage(content="Investigate this scope.")]),
             "hypotheses": {},
             "candidates": {},
@@ -211,7 +213,7 @@ class ContractDiscovery:
     def _candidate(
         self, session: dict[str, Any], state: Any, key: str, candidate: dict[str, Any], refs: list[str]
     ) -> str:
-        if not key.strip() or not refs or any(ref not in session["sources"] for ref in refs):
+        if not key.strip() or not refs or any(ref not in session["presented_ids"] for ref in refs):
             raise ValueError("candidate requires a stable key and actually delivered source IDs")
         if not any(session["sources"][ref]["complete"] for ref in refs):
             raise ValueError("candidate requires an intact original excerpt, not only clipped output")
@@ -301,7 +303,9 @@ class ContractDiscovery:
             for side, positions in sides.items():
                 actual = scope["source_paths"][path][side]
                 missing = set(positions)
-                for source in session["sources"].values():
+                for identity, source in session["sources"].items():
+                    if identity not in session["presented_ids"]:
+                        continue
                     if source["side"] == side and source["path"] == actual and source["complete"]:
                         missing.difference_update(range(source["start"], source["end"] + 1))
                 if missing:
@@ -362,7 +366,7 @@ class ContractDiscovery:
             if key not in session["hypotheses"] or not judgment.strip():
                 raise ValueError("resolution needs an existing question key and concrete judgment")
             if not evidence_ids or any(
-                identity not in session["sources"] or not session["sources"][identity]["complete"]
+                identity not in session["presented_ids"] or not session["sources"][identity]["complete"]
                 for identity in evidence_ids
             ):
                 raise ValueError("resolution needs intact originals delivered to this session")
@@ -461,6 +465,7 @@ class ContractDiscovery:
                 ref, record = source_record(state, args["file_path"], side, start, end, result)
                 record["complete"] = bool(raw) and str(raw) == result
                 session["sources"][ref] = record
+                stage_original(session, ref)
                 session["read_receipts"][read_key] = ref
                 return json.dumps({"source_id": ref, **record}, ensure_ascii=False)
             session["read_receipts"][read_key] = "tool receipt " + receipt_id
@@ -709,6 +714,7 @@ class ContractDiscovery:
                 llm = self.reviewer._llm.bind_tools(tools, **options)
                 input_chars = request_characters(chat, tools)
                 response = await llm.ainvoke(chat)
+                acknowledge_originals(session)
                 session.pop("pending_phase", None)
                 chat.append(response)
                 session["steps"] += 1

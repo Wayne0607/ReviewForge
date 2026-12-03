@@ -34,6 +34,23 @@ def snapshot(state: Any) -> dict[str, str]:
     }
 
 
+def stage_original(session: dict[str, Any], identity: str) -> None:
+    """A host read is pending until a successful model request includes it."""
+    if identity not in session["presented_ids"]:
+        pending = session.setdefault("pending_source_ids", [])
+        if identity not in pending:
+            pending.append(identity)
+
+
+def acknowledge_originals(session: dict[str, Any]) -> None:
+    """Commit source exposure together with the response consuming the request.
+
+    Native tool batches may contain a read and a verdict. Executing the read
+    must not let that same response cite bytes it has never received.
+    """
+    session["presented_ids"] = list(dict.fromkeys([*session["presented_ids"], *session.pop("pending_source_ids", [])]))
+
+
 class SourceExcerpt(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -84,7 +101,9 @@ class EvidencePacket(BaseModel):
 class Citation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_id: str = Field(min_length=1)
-    quote: str = Field(min_length=1)
+    start_line: int | None = Field(default=None, ge=1, description="Original one-based line, within this source")
+    end_line: int | None = Field(default=None, ge=1, description="Inclusive original line, within this source")
+    quote: str = Field(default="", description="Optional verbatim alternative to the line range; no ellipses")
 
 
 class CandidateDecision(BaseModel):
@@ -167,10 +186,36 @@ def project_packet(packet: EvidencePacket, *, max_chars: int = 24000) -> tuple[s
     return json.dumps(chosen, ensure_ascii=False), list(chosen), deferred
 
 
-def quote_in_source(quote: str, source: SourceExcerpt) -> bool:
-    def normalize(text: str) -> str:
-        text = "\n".join(re.sub(r"^\s*\d+\s*:\s?", "", line) for line in text.splitlines())
-        return re.sub(r"\s+", " ", text).strip()
+def _normalize_quote(text: str) -> str:
+    text = "\n".join(re.sub(r"^\s*\d+\s*:\s?", "", line) for line in text.splitlines())
+    return re.sub(r"\s+", " ", text).strip()
 
-    normalized = normalize(quote)
-    return source.complete and len(re.sub(r"\s", "", normalized)) >= 16 and normalized in normalize(source.text)
+
+def quote_in_source(quote: str, source: SourceExcerpt) -> bool:
+    normalized = _normalize_quote(quote)
+    return source.complete and bool(normalized) and normalized in _normalize_quote(source.text)
+
+
+def resolve_citation(citation: Citation, source: SourceExcerpt) -> Citation:
+    """Let the host quote its immutable original instead of making a model copy it.
+
+    A range is resolved only within the actual intact excerpt. Disjoint facts
+    require separate citations, and an optional quote must still match the range.
+    """
+    if not source.complete:
+        raise ValueError("citation needs an intact original")
+    if citation.start_line is not None or citation.end_line is not None:
+        first, last = citation.start_line, citation.end_line
+        rows = source.text.splitlines()
+        actual_end = min(source.end, source.start + len(rows) - 1)
+        if first is None or last is None or first < source.start or last > actual_end or first > last:
+            raise ValueError(f"citation range must be within delivered lines {source.start}-{actual_end}")
+        text = "\n".join(rows[first - source.start : last - source.start + 1])
+        if not text.strip():
+            raise ValueError("citation range contains no original content")
+        if citation.quote and _normalize_quote(citation.quote) not in _normalize_quote(text):
+            raise ValueError("optional quote does not match the cited line range")
+        return citation.model_copy(update={"quote": text})
+    if not quote_in_source(citation.quote, source):
+        raise ValueError("use source_id and start_line/end_line, or a nonempty contiguous verbatim quote")
+    return citation

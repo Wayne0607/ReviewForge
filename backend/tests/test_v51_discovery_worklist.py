@@ -4,10 +4,11 @@ import json
 import re
 
 from langchain_core.messages import AIMessage
-from test_v51_discovery import Model, final, reviewer, state_and_task
+from test_v51_discovery import NEW, Model, final, reviewer, state_and_task
 
 from reviewforge.core.config import DiscoveryConfig
 from reviewforge.engine.contract_discovery import ContractDiscovery
+from reviewforge.engine.discovery_context import source_record
 
 
 def action(name, arguments, identity):
@@ -75,3 +76,31 @@ async def test_final_assessment_cannot_hide_open_questions_behind_finished_true(
     assert not result.completed
     receipt = json.loads(model.requests[2][-1].content)
     assert receipt["finished"] is False and receipt["open_questions"][0]["key"] == "return-contract"
+
+
+async def test_same_batch_read_cannot_support_a_candidate_before_a_model_receives_it():
+    s, task = state_and_task()
+    identity, _ = source_record(s, "helper.py", "head", 1, len(NEW.splitlines()), NEW)
+    premature = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "read_file", "args": {"file_path": "helper.py"}, "id": "read-helper"},
+            {
+                "name": "submit_candidate",
+                "args": {
+                    "key": "premature",
+                    "candidate": {
+                        "file": "app.py",
+                        "line": 2,
+                        "message": "Claim based on an original not yet consumed by the model",
+                    },
+                    "evidence_ids": [identity],
+                },
+                "id": "submit-before-receipt",
+            },
+        ],
+    )
+    model = Model([premature, final()])
+    result = await ContractDiscovery(reviewer(model), DiscoveryConfig(supplemental=False)).run(task, s)
+    assert not result.findings
+    assert "Tool failed" in model.requests[1][-1].content

@@ -7,10 +7,70 @@ was delivered; omitted source is never evidence that code does not exist.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Any
 
 _HUNK = re.compile(r"(?m)^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@[^\n]*")
 _LINE = re.compile(r"^(\d+):")
+
+
+@dataclass(frozen=True)
+class ReadFileExcerpt:
+    """An intact contiguous source range; completeness of a read is separate."""
+
+    text: str
+    start: int
+    end: int
+    requested_start: int
+    requested_end: int
+    request_complete: bool
+
+
+def project_read_file(args: dict[str, Any], result: Any, *, limit: int) -> ReadFileExcerpt | None:
+    """Preserve actual whole lines, without making a clipped file an unusable source.
+
+    Ranged gateway reads are numbered; full reads are original bytes. Never
+    infer an intact range from a truncated line, an error, or discontinuous
+    numbered output. Omitted rows stay outside the returned source identity.
+    """
+    text = str(result or "")
+    if not text.strip() or text.lstrip().lower().startswith(
+        ("error:", "read failed:", "tool error:", "file not found", "[read failed")
+    ):
+        return None
+    rows = text.splitlines(keepends=True)
+    start = int(args.get("start_line") or 1)
+    numbered = (args.get("start_line") is not None or args.get("end_line") is not None) and all(
+        _LINE.match(row) for row in rows
+    )
+    if numbered:
+        numbers = [int(_LINE.match(row)[1]) for row in rows]
+        if numbers != list(range(start, start + len(rows))):
+            return None
+        originals = []
+        for row in rows:
+            body = row[_LINE.match(row).end() :]
+            originals.append(body[1:] if body.startswith(" ") else body)
+        display_rows = rows
+    else:
+        numbers = list(range(start, start + len(rows)))
+        originals = rows
+        display_rows = [f"{number}: {row}" for number, row in zip(numbers, rows, strict=True)]
+    first, last = 0, len(rows)
+    if len(text) > limit:
+        focus = args.get("focus_line")
+        at = numbers.index(focus) if focus in numbers else 0
+        first, last = _window(display_rows, at, max(0, limit - 500))
+    if first == last or not "".join(originals[first:last]).strip():
+        return None
+    return ReadFileExcerpt(
+        text="".join(originals[first:last]),
+        start=numbers[first],
+        end=numbers[last - 1],
+        requested_start=start,
+        requested_end=int(args.get("end_line") or numbers[-1]),
+        request_complete=first == 0 and last == len(rows),
+    )
 
 
 def _hunks(patch: str) -> list[tuple[int, int, str]]:

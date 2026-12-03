@@ -19,7 +19,7 @@ from reviewforge.core.candidate_evidence import acknowledge_originals, packet_fo
 from reviewforge.core.config import DiscoveryConfig
 from reviewforge.core.json_output import extract_json_value
 from reviewforge.core.state import Finding, FindingSchema
-from reviewforge.engine.discovery_context import DiscoveryBundle, DiscoveryContextBuilder, source_record
+from reviewforge.engine.discovery_context import DiscoveryBundle, DiscoveryContextBuilder, original_read_receipt
 from reviewforge.engine.discovery_protocol import (
     DiscoveryCandidate,
     DiscoveryHypothesis,
@@ -30,7 +30,7 @@ from reviewforge.engine.discovery_protocol import (
 )
 from reviewforge.tools.source_excerpt import project_tool_result
 
-STRATEGY = "v5.1-contract-6"
+STRATEGY = "v5.1-contract-7"
 
 
 @dataclass
@@ -459,15 +459,12 @@ class ContractDiscovery:
             raw = await tool_map[name].ainvoke(args)
             result = project_tool_result(name, args, raw, limit=12000)
             if name == "read_file":
-                side = args.get("side", "head")
-                start = args.get("start_line") or 1
-                end = start + len(str(raw).splitlines()) - 1
-                ref, record = source_record(state, args["file_path"], side, start, end, result)
-                record["complete"] = bool(raw) and str(raw) == result
-                session["sources"][ref] = record
-                stage_original(session, ref)
-                session["read_receipts"][read_key] = ref
-                return json.dumps({"source_id": ref, **record}, ensure_ascii=False)
+                ref, record, result = original_read_receipt(state, args, raw)
+                if record is not None:
+                    session["sources"][ref] = record
+                    stage_original(session, ref)
+                    session["read_receipts"][read_key] = ref
+                    return result
             session["read_receipts"][read_key] = "tool receipt " + receipt_id
             return result
 

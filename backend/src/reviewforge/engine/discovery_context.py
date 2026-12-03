@@ -15,6 +15,7 @@ from functools import lru_cache
 from typing import Any
 
 from reviewforge.engine.symbol_extractor import extract_calls, extract_definitions
+from reviewforge.tools.source_excerpt import project_read_file, project_tool_result
 
 
 @dataclass
@@ -115,6 +116,34 @@ def source_record(state: Any, path: str, side: str, start: int, end: int, text: 
     record = {"repo": repo, "sha": sha, "side": side, "path": path, "start": start, "end": end, "text": text}
     digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
     return "source_" + digest[:24], {**record, "sha256": digest, "complete": True}
+
+
+def original_read_receipt(
+    state: Any, args: dict[str, Any], raw: Any, *, limit: int = 12000
+) -> tuple[str, dict[str, Any] | None, str]:
+    """One provenance adapter for discovery and verification read_file results.
+
+    A source ID binds the intact delivered range, while read_scope states which
+    requested rows were omitted. A failed/empty/overlong-line read is navigation,
+    never an original that can satisfy a citation or a coverage obligation.
+    """
+    excerpt = project_read_file(args, raw, limit=limit)
+    if excerpt is None:
+        return "", None, project_tool_result("read_file", args, raw, limit=limit)
+    identity, original = source_record(
+        state, args["file_path"], args.get("side", "head"), excerpt.start, excerpt.end, excerpt.text
+    )
+    payload = {
+        "source_id": identity,
+        **original,
+        "read_scope": {
+            "requested_start": excerpt.requested_start,
+            "requested_end": excerpt.requested_end,
+            "request_complete": excerpt.request_complete,
+            "note": "Only the delivered source range is evidence; omitted code cannot prove absence.",
+        },
+    }
+    return identity, original, json.dumps(payload, ensure_ascii=False)
 
 
 class DiscoveryContextBuilder:

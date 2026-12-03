@@ -353,6 +353,37 @@ async def test_tool_read_adds_actual_original_and_survives_interrupted_receipt(d
     assert repeated.to_dict() == result.to_dict()
 
 
+async def test_intact_lines_from_a_large_read_support_a_verdict_without_rereading():
+    s = state()
+    gateway = Gateway()
+    gateway.invoke = AsyncMock(return_value="".join(f"def operation_{n}(value): return value\n" for n in range(900)))
+
+    def decide(chat):
+        receipt = json.loads(next(m.content for m in chat if isinstance(m, ToolMessage)))
+        return action(
+            "record_verdict",
+            {
+                "outcome": "confirmed",
+                "reason": "The delivered intact declaration establishes the contract.",
+                "citations": [
+                    {"source_id": receipt["source_id"], "start_line": receipt["start"], "end_line": receipt["start"]}
+                ],
+                "missing_evidence": [],
+            },
+        )
+
+    model = Model([action("read_file", {"file_path": "declarations.py"}), decide, gap()])
+    result = await CandidateVerifier(model, gateway, DiscoveryConfig(enabled=True)).verify(candidate(s), s)
+    assert result.status == "confirmed" and len(model.calls) == 2
+    receipt = json.loads(next(m.content for m in model.calls[1] if isinstance(m, ToolMessage)))
+    assert receipt["complete"] and receipt["end"] < 900
+    assert len(receipt["text"].splitlines()) == receipt["end"] - receipt["start"] + 1
+    assert "tool output incomplete" not in receipt["text"]
+    assert receipt["read_scope"]["request_complete"] is False
+    assert receipt["source_id"] in result.assessment["presented_ids"]
+    gateway.invoke.assert_awaited_once()
+
+
 async def test_deferred_evidence_cannot_be_cited_before_delivery():
     s = state()
     finding = candidate(s, "def alpha(): return '" + "a" * 160 + "'")

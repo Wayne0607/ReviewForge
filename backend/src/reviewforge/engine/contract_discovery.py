@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage, messages_from_dict, messages_to_dict
 from langchain_core.tools import StructuredTool
+from pydantic import SkipValidation
 
 from reviewforge.core.config import DiscoveryConfig
 from reviewforge.core.json_output import extract_json_value
@@ -319,7 +320,7 @@ class ContractDiscovery:
             return receipts
 
         async def record_observation(
-            summary: str, hypotheses: list[DiscoveryHypothesis | dict[str, Any]] | None = None
+            summary: str, hypotheses: list[SkipValidation[DiscoveryHypothesis]] | None = None
         ) -> str:
             """Save a brief behavior checkpoint and new questions; continue reading afterwards.
 
@@ -343,8 +344,8 @@ class ContractDiscovery:
 
         async def record_assessment(
             summary: str,
-            candidates: list[DiscoveryProposal | dict[str, Any]],
-            hypotheses: list[DiscoveryHypothesis | dict[str, Any]],
+            candidates: list[SkipValidation[DiscoveryProposal]],
+            hypotheses: list[SkipValidation[DiscoveryHypothesis]],
             unresolved: list[str],
             finished: bool = False,
             resolved_hypotheses: dict[str, str] | None = None,

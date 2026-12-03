@@ -29,7 +29,7 @@ async def test_bad_candidate_does_not_discard_other_candidates_or_hypotheses(db,
         malformed = {"key": "malformed", "candidate": {"file": "app.py", "line": "invalid"}}
         return assessment(
             finished=True,
-            candidates=[bad, malformed, good] if bad_first else [good, malformed, bad],
+            candidates=[bad, malformed, good, None] if bad_first else [good, malformed, bad, None],
             hypotheses=[{"key": "caller", "question": "Check consumer", "next_evidence": "consumer.py"}],
         )
 
@@ -40,7 +40,7 @@ async def test_bad_candidate_does_not_discard_other_candidates_or_hypotheses(db,
     assert len(result.findings) == 1 and not result.completed
     saved = await db.load_discovery_session("run", task.id, "primary")
     assert saved["summary"] and saved["hypotheses"]["caller"]
-    assert set(saved["item_errors"]) == {"candidate:unseen", "candidate:malformed"}
+    assert set(saved["item_errors"]) == {"candidate:unseen", "candidate:malformed", "candidate:item-3"}
     receipt = next(m for m in saved["chat"] if m["type"] == "tool")
     assert sum(r["accepted"] for r in json.loads(receipt["data"]["content"])["candidates"]) == 1
     restored = Model([AssertionError("terminal restart spent tokens")])

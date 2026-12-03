@@ -29,4 +29,4 @@ v4 未提交工作保留在工作区，不混入本次基线；已追踪的历�
 
 v5.1 开发包版本 `5.1.0.dev0`，发现策略 `v5.1-contract-1`，设计与实现见 `v5.1-discovery-design.md`。最终独立 Linux 全量 4570 passed、3 skipped，Windows 新增专项 23 passed，lint、格式、spec-check 和依赖锁校验通过；仅本地 dev 提交。尚未启动真实模型质量校准、10/50 PR 复测或对外评论，不用本地机制通过宣称超过 v5/v3/Qodo。
 
-2026-12-03 后续系统改造引入 `v5.1-contract-5` / `v5.1-evidence-verification-1`，候选、原文与判决跨阶段持久化，启用时跳过旧校准栈。继续独立审计升级为 `v5.1-contract-6` / `v5.1-evidence-verification-2`，区分主机已读与模型实际收到，语义判决拒绝未答事实。各冻结版本分开验收。详见 `v51-evidence-pipeline-20261203.md`；此前四轮成绩不代表本次实现，基线 tag 不移动。
+2026-12-03 后续系统改造引入 `v5.1-contract-5` / `v5.1-evidence-verification-1`，候选、原文与判决跨阶段持久化，启用时跳过旧校准栈。最终为 `v5.1-contract-6` / `v5.1-evidence-verification-3`：区分主机已读与模型实际收到，程序从行区间生成引用，语义判决拒绝未答事实，同一次核验完整承接旧发表标准。各冻结版本分开验收。详见 `v51-evidence-pipeline-20261203.md`；此前四轮成绩不代表本次实现，基线 tag 不移动。

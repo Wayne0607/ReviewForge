@@ -230,7 +230,7 @@ async def test_host_read_in_same_batch_is_not_a_model_received_original():
     assert "Action rejected" in model.calls[1][-1].content
 
 
-@pytest.mark.parametrize("outcome", ["confirmed", "refuted"])
+@pytest.mark.parametrize("outcome", ["confirmed", "refuted", "withheld"])
 async def test_decisive_verdict_cannot_retain_an_unresolved_fact(outcome):
     s = state()
     finding = candidate(s)
@@ -462,7 +462,7 @@ async def test_schema_migrates_old_finding_table_without_changing_legacy_data(tm
         await db.close()
 
 
-@pytest.mark.parametrize("outcome", ["confirmed", "refuted", "needs_evidence"])
+@pytest.mark.parametrize("outcome", ["confirmed", "refuted", "needs_evidence", "withheld"])
 async def test_normal_run_entry_uses_only_grounded_decision_for_delivery(outcome, monkeypatch):
     s = state()
     original = candidate(s)
@@ -505,6 +505,28 @@ async def test_normal_run_entry_uses_only_grounded_decision_for_delivery(outcome
     assert summary["candidate_pipeline"]["outcomes"][outcome] == 1
     assert summary["candidate_pipeline"]["outcomes"]["duplicate"] == 1
     assert summary["duplicates"] == 1
+    assert summary["publication_gate"].get("agentic_withheld", 0) == int(outcome == "withheld")
+
+
+async def test_policy_withholding_can_decide_scope_without_asserting_code_truth():
+    s = state()
+    finding = candidate(s, message="Test names should follow a different naming convention")
+    model = Model(
+        [
+            action(
+                "record_verdict",
+                {
+                    "outcome": "withheld",
+                    "reason": "Style preference alone is outside the publication standard.",
+                    "citations": [],
+                    "missing_evidence": [],
+                },
+            )
+        ]
+    )
+    result = await CandidateVerifier(model, Gateway(), DiscoveryConfig(enabled=True)).verify(finding, s)
+    assert result.status == "withheld" and result.assessment["outcome"] == "withheld"
+    assert not result.assessment["citations"] and len(model.calls) == 1
 
 
 @pytest.mark.parametrize("mutation", ["message", "severity", "evidence", "decision"])

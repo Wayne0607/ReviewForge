@@ -115,13 +115,14 @@ class TriageStats:
     agentic_filtered: int = 0
     agentic_ungrounded: int = 0
     agentic_inconclusive: int = 0
+    agentic_withheld: int = 0
     provider_errors: int = 0
     duration_ms: int = 0
     retryable: bool = False
     errors: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "dedup_input": self.dedup_input,
             "dedup_collapsed": self.dedup_collapsed,
             "dedup_output": self.dedup_output,
@@ -145,6 +146,9 @@ class TriageStats:
             "retryable": self.retryable,
             "errors": list(self.errors),
         }
+        if self.agentic_withheld:
+            result["agentic_withheld"] = self.agentic_withheld
+        return result
 
     def public_summary(self) -> dict[str, int]:
         return {key: value for key, value in self.to_dict().items() if key not in {"retryable", "errors"}}

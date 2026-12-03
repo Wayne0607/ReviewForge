@@ -1768,6 +1768,7 @@ class Orchestrator:
             stats.agentic_confirmed += int(outcome == "confirmed")
             stats.agentic_filtered += int(outcome == "refuted")
             stats.agentic_inconclusive += int(outcome in {"needs_evidence", "error"})
+            stats.agentic_withheld += int(outcome == "withheld")
             stats.provider_errors += int(outcome == "error")
             if outcome == "error":
                 stats.errors.append(f"Independent verification paused for {finding.id}; explicit recovery required.")

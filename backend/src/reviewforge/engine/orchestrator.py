@@ -101,6 +101,7 @@ def _split_oversized_correctness_tasks(
     file_diffs: dict[str, str],
     *,
     max_files: int = _SLICE_MAX_FILES,
+    relation_aware: bool = False,
 ) -> list[ReviewTask]:
     """Split oversized ``correctness_reviewer`` tasks into bounded chunks.
 
@@ -145,7 +146,14 @@ def _split_oversized_correctness_tasks(
             result.append(task)
             continue
 
-        # Sequential greedy packing — preserve original file order.
+        if relation_aware:
+            from reviewforge.engine.discovery_grouping import related_file_groups
+
+            for group in related_file_groups(files, file_diffs, max_files=max_files, max_chars=_SLICE_MAX_DIFF_CHARS):
+                result.append(ReviewTask(reviewer=task.reviewer, files=group, rationale=task.rationale))
+            continue
+
+        # Sequential greedy packing — preserve original file order for the baseline.
         chunks: list[list[str]] = []
         current: list[str] = []
         current_cost = 0
@@ -1186,6 +1194,7 @@ class Orchestrator:
                         proposed,
                         state.file_diffs or {},
                         max_files=4 if self._discovery_config.enabled else _SLICE_MAX_FILES,
+                        relation_aware=self._discovery_config.enabled,
                     )
                     if planner_succeeded:
                         round_id, task_hash = await self._add_planner_round_checkpointed(

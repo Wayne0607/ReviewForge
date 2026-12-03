@@ -24,8 +24,8 @@ class DiscoveryConfig:
     """V5.1 policy; embedders and the v5 stable comparison opt out by default."""
 
     enabled: bool = False
-    max_steps: int = 10
-    max_tokens: int = 40000
+    max_steps: int = 12
+    max_tokens: int = 80000
     context_chars: int = 24000
     max_relations: int = 4
     supplemental: bool = True

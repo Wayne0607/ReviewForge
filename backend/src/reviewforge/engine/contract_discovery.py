@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage, messages_from_dict, messages_to_dict
 from langchain_core.tools import StructuredTool
@@ -28,7 +28,7 @@ from reviewforge.engine.discovery_protocol import (
 )
 from reviewforge.tools.source_excerpt import project_tool_result
 
-STRATEGY = "v5.1-contract-3"
+STRATEGY = "v5.1-contract-4"
 
 
 @dataclass
@@ -133,8 +133,11 @@ class ContractDiscovery:
             "prove absence. Read base and head when comparing behavior. Use tools for unanswered relationships. "
             "Save uncertain suspicions with save_hypothesis; "
             "submit supported candidates immediately with submit_candidate. "
-            "Use record_assessment to record the actual behavior change, supported candidates and specific "
-            "suspicions before further exploration. Empty candidates/hypotheses are allowed; never invent defects. "
+            "Use record_observation for a short changed-behavior checkpoint and specific unanswered questions. "
+            "Do not repeat a long analysis or saved candidates in each checkpoint. "
+            "Use read_for_hypothesis to link a saved question to the exact source/search needed to resolve it. "
+            "Use record_assessment for the final supported candidates and remaining gaps. "
+            "Empty candidates/hypotheses are allowed; never invent defects. "
             "Read only to answer a specific unresolved contract. Reuse already delivered sources. "
             "Do not publish comments. Each candidate needs delivered source IDs, an actual trigger and impact. "
             'Finish with JSON {"findings": [], "unresolved": ["specific remaining question"], '
@@ -183,7 +186,7 @@ class ContractDiscovery:
     def _result(session: dict[str, Any]) -> DiscoveryResult:
         return DiscoveryResult(
             findings=[Finding(**value) for value in session["candidates"].values()],
-            gaps=list(session["gaps"]),
+            gaps=list(dict.fromkeys([*session["gaps"], *ContractDiscovery._item_gaps(session)])),
             requests=session["steps"],
             known_tokens=session["known_tokens"],
             unknown_usage_responses=session["unknown_usage_responses"],
@@ -216,6 +219,7 @@ class ContractDiscovery:
         else:
             session["candidates"][key] = payload
             session["hypotheses"].setdefault(key, []).append({"candidate": candidate, "evidence_ids": refs})
+        session.setdefault("item_errors", {}).pop("candidate:" + key, None)
         if self.reviewer._events:
             self.reviewer._events.emit(
                 "discovery.candidate_saved",
@@ -230,6 +234,30 @@ class ContractDiscovery:
                 },
             )
         return finding.id
+
+    @staticmethod
+    def _item_gaps(session: dict[str, Any]) -> list[str]:
+        return [f"Rejected {key}: {error}" for key, error in session.get("item_errors", {}).items()]
+
+    def _save_candidates(self, session: dict[str, Any], state: Any, candidates: list[Any]) -> list[dict[str, Any]]:
+        receipts = []
+        for index, raw in enumerate(candidates):
+            value = raw.model_dump() if isinstance(raw, DiscoveryProposal) else raw
+            key = str(value.get("key", "")) if isinstance(value, dict) else ""
+            identity = "candidate:" + (key or f"item-{index}")
+            try:
+                proposal = DiscoveryProposal.model_validate(value)
+                finding_id = self._candidate(
+                    session, state, proposal.key, proposal.candidate.model_dump(), proposal.evidence_ids
+                )
+                receipts.append({"index": index, "key": key, "accepted": True, "finding_id": finding_id})
+            except (ValueError, TypeError) as error:
+                reason = str(error)[:700]
+                session.setdefault("item_errors", {})[identity] = reason
+                receipts.append(
+                    {"index": index, "key": key, "accepted": False, "rejection_id": identity, "error": reason}
+                )
+        return receipts
 
     @staticmethod
     def _undelivered_scope(session: dict[str, Any]) -> list[str]:
@@ -250,21 +278,73 @@ class ContractDiscovery:
         if session["terminal"]:
             return
 
-        async def save_hypothesis(key: str, question: str, next_evidence: str = "") -> str:
+        def replace_rejection(identity: str, prefix: str) -> None:
+            if identity and identity.startswith(prefix + ":") and identity in session.get("item_errors", {}):
+                error = session["item_errors"].pop(identity)
+                session.setdefault("corrected_items", []).append({"rejection_id": identity, "error": error})
+
+        async def save_hypothesis(key: str, question: str, next_evidence: str = "", rejection_id: str = "") -> str:
             """Save a private suspicion before its trigger/evidence is complete."""
             if not key.strip() or not question.strip():
                 raise ValueError("hypothesis needs a key and a concrete question")
-            session["hypotheses"].setdefault(key, []).append({"question": question, "next_evidence": next_evidence})
+            revisions = session["hypotheses"].setdefault(key, [])
+            value = {"question": question, "next_evidence": next_evidence}
+            if not revisions or revisions[-1] != value:
+                revisions.append(value)
+            session.setdefault("item_errors", {}).pop("hypothesis:" + key, None)
+            replace_rejection(rejection_id, "hypothesis")
             return "Saved private hypothesis: " + key
 
-        async def submit_candidate(key: str, candidate: DiscoveryCandidate, evidence_ids: list[str]) -> str:
+        async def save_hypotheses(items: list[Any]) -> list[dict[str, Any]]:
+            receipts = []
+            for index, raw in enumerate(items):
+                value = raw.model_dump() if isinstance(raw, DiscoveryHypothesis) else raw
+                key = str(value.get("key", "")) if isinstance(value, dict) else ""
+                try:
+                    item = DiscoveryHypothesis.model_validate(value)
+                    await save_hypothesis(item.key, item.question, item.next_evidence)
+                    receipts.append({"index": index, "key": key, "accepted": True})
+                except (ValueError, TypeError) as error:
+                    reason = str(error)[:700]
+                    session.setdefault("item_errors", {})["hypothesis:" + (key or f"item-{index}")] = reason
+                    receipts.append(
+                        {
+                            "index": index,
+                            "key": key,
+                            "accepted": False,
+                            "rejection_id": "hypothesis:" + (key or f"item-{index}"),
+                            "error": reason,
+                        }
+                    )
+            return receipts
+
+        async def record_observation(
+            summary: str, hypotheses: list[DiscoveryHypothesis | dict[str, Any]] | None = None
+        ) -> str:
+            """Save a brief behavior checkpoint and new questions; continue reading afterwards.
+
+            Keep the summary to a few sentences. Previously saved candidates and
+            questions need not be repeated. This checkpoint never completes review.
+            """
+            receipts = await save_hypotheses(hypotheses or [])
+            if not summary.strip():
+                raise ValueError("observation needs a brief behavior summary")
+            session["observation"] = summary
+            session["assessment_step"] = session["steps"]
+            return json.dumps({"saved": True, "hypotheses": receipts, "next": "Read evidence for open questions"})
+
+        async def submit_candidate(
+            key: str, candidate: DiscoveryCandidate, evidence_ids: list[str], rejection_id: str = ""
+        ) -> str:
             """Save one supported Finding for the existing independent verifier."""
-            return self._candidate(session, state, key, candidate.model_dump(), evidence_ids)
+            identity = self._candidate(session, state, key, candidate.model_dump(), evidence_ids)
+            replace_rejection(rejection_id, "candidate")
+            return identity
 
         async def record_assessment(
             summary: str,
-            candidates: list[DiscoveryProposal],
-            hypotheses: list[DiscoveryHypothesis],
+            candidates: list[DiscoveryProposal | dict[str, Any]],
+            hypotheses: list[DiscoveryHypothesis | dict[str, Any]],
             unresolved: list[str],
             finished: bool = False,
             resolved_hypotheses: dict[str, str] | None = None,
@@ -277,10 +357,8 @@ class ContractDiscovery:
             """
             if not summary.strip() or any(not gap.strip() for gap in unresolved):
                 raise ValueError("assessment needs a behavior summary and concrete unresolved questions")
-            for item in candidates:
-                self._candidate(session, state, item.key, item.candidate.model_dump(), item.evidence_ids)
-            for item in hypotheses:
-                await save_hypothesis(item.key, item.question, item.next_evidence)
+            receipts = self._save_candidates(session, state, candidates)
+            hypothesis_receipts = await save_hypotheses(hypotheses)
             session["assessment_result"] = {
                 "summary": summary,
                 "unresolved": unresolved,
@@ -288,16 +366,68 @@ class ContractDiscovery:
                 "resolved_hypotheses": resolved_hypotheses or {},
             }
             session["assessment_step"] = session["steps"]
-            return "Assessment saved; supported candidates retained for independent verification."
+            return json.dumps(
+                {
+                    "saved": True,
+                    "candidates": receipts,
+                    "hypotheses": hypothesis_receipts,
+                    "next": "Correct rejected items only with submit_candidate/save_hypothesis; "
+                    "use delivered source IDs and a new key for a different proposal. "
+                    "Pass rejection_id when replacing a rejected item with a corrected key. "
+                    "Other saved content is retained. Uncorrected items remain partial.",
+                }
+            )
+
+        async def read_evidence(name: str, args: dict[str, Any], receipt_id: str) -> str:
+            if session.get("closing_requested"):
+                raise ValueError("final assessment required; investigation reads are closed")
+            read_key = json.dumps([name, args], sort_keys=True)
+            previous = session.setdefault("read_receipts", {}).get(read_key)
+            if previous is not None:
+                return "Already delivered earlier in this session: " + previous
+            raw = await tool_map[name].ainvoke(args)
+            result = project_tool_result(name, args, raw, limit=12000)
+            if name == "read_file":
+                side = args.get("side", "head")
+                start = args.get("start_line") or 1
+                end = start + len(str(raw).splitlines()) - 1
+                ref, record = source_record(state, args["file_path"], side, start, end, result)
+                record["complete"] = bool(raw) and str(raw) == result
+                session["sources"][ref] = record
+                session["read_receipts"][read_key] = ref
+                return json.dumps({"source_id": ref, **record}, ensure_ascii=False)
+            session["read_receipts"][read_key] = "tool receipt " + receipt_id
+            return result
+
+        async def read_for_hypothesis(
+            key: str, tool: Literal["read_file", "read_diff", "search_code"], arguments: dict[str, Any]
+        ) -> str:
+            """Read a concrete missing source for a saved hypothesis using the named read tool's arguments.
+
+            read_file: file_path, side (base/head), optional start_line/end_line.
+            read_diff: file_path. search_code: pattern, optional file_glob.
+            The question is not resolved by reading; explain the resulting judgment afterwards.
+            """
+            if key not in session["hypotheses"] or key in session["candidates"]:
+                raise ValueError("read_for_hypothesis requires a saved private hypothesis key")
+            result = await read_evidence(tool, arguments, active_receipt_id)
+            reads = session.setdefault("hypothesis_reads", {}).setdefault(key, [])
+            action = {"tool": tool, "arguments": arguments, "step": session["steps"]}
+            if action not in reads:
+                reads.append(action)
+            return result
 
         tools = [
             *self.reviewer._build_tools(state),
             StructuredTool.from_function(coroutine=save_hypothesis),
             StructuredTool.from_function(coroutine=submit_candidate),
+            StructuredTool.from_function(coroutine=record_observation),
             StructuredTool.from_function(coroutine=record_assessment),
+            StructuredTool.from_function(coroutine=read_for_hypothesis),
         ]
         tool_map = {tool.name: tool for tool in tools}
         chat = messages_from_dict(session["chat"])
+        active_receipt_id = ""
 
         async def checkpoint() -> None:
             session["chat"] = messages_to_dict(chat)
@@ -313,6 +443,7 @@ class ContractDiscovery:
                     if call["id"] in done:
                         continue
                     name, args = call["name"], call["args"]
+                    active_receipt_id = call["id"]
                     try:
                         if session.get("closing_requested") and name not in {
                             "record_assessment",
@@ -321,24 +452,17 @@ class ContractDiscovery:
                         }:
                             raise ValueError("final assessment required; investigation reads are closed")
                         tool = tool_map[name]
-                        read_key = json.dumps([name, args], sort_keys=True)
-                        previous = session.setdefault("read_receipts", {}).get(read_key)
-                        if previous is not None:
-                            result = "Already delivered earlier in this session: " + previous
+                        if name in {"read_file", "read_diff", "search_code", "get_change_context"}:
+                            result = await read_evidence(name, args, call["id"])
                         else:
                             raw = await tool.ainvoke(args)
-                            result = project_tool_result(name, args, raw, limit=12000)
-                            if name == "read_file":
-                                side = args.get("side", "head")
-                                start = args.get("start_line") or 1
-                                end = start + len(str(raw).splitlines()) - 1
-                                ref, record = source_record(state, args["file_path"], side, start, end, result)
-                                record["complete"] = bool(raw) and str(raw) == result
-                                session["sources"][ref] = record
-                                result = json.dumps({"source_id": ref, **record}, ensure_ascii=False)
-                                session["read_receipts"][read_key] = ref
-                            elif name in {"read_diff", "search_code", "get_change_context"}:
-                                session["read_receipts"][read_key] = "tool receipt " + call["id"]
+                            # The linked-read helper already projects its original
+                            # and records provenance. Do not clip its wrapper again.
+                            result = (
+                                str(raw)
+                                if name == "read_for_hypothesis"
+                                else project_tool_result(name, args, raw, limit=12000)
+                            )
                     except Exception as error:
                         result = f"Tool failed ({type(error).__name__}): {error}"
                     chat.append(ToolMessage(content=result, tool_call_id=call["id"]))
@@ -377,10 +501,17 @@ class ContractDiscovery:
                 if (
                     assessment
                     and session.get("assessment_step") == session["steps"]
-                    and ((assessment["finished"] and not assessment["unresolved"]) or session.get("closing_requested"))
+                    and (
+                        (assessment["finished"] and not assessment["unresolved"] and not self._item_gaps(session))
+                        or session.get("closing_requested")
+                    )
                 ):
                     session["summary"] = assessment["summary"]
-                    session["gaps"] = [*assessment["unresolved"], *self._undelivered_scope(session)]
+                    session["gaps"] = [
+                        *assessment["unresolved"],
+                        *self._undelivered_scope(session),
+                        *self._item_gaps(session),
+                    ]
                     for key, revisions in session["hypotheses"].items():
                         reason = assessment["resolved_hypotheses"].get(key)
                         if key not in session["candidates"] and not reason:
@@ -417,15 +548,18 @@ class ContractDiscovery:
                         raise ValueError("final response lacks concrete unresolved scope")
                     if not isinstance(data.get("summary"), str) or not data["summary"].strip():
                         raise ValueError("final response lacks investigation summary")
-                    for index, candidate in enumerate(data["findings"]):
-                        self._candidate(
-                            session,
-                            state,
-                            candidate.get("key", f"final-{index}"),
-                            candidate,
-                            candidate.get("evidence_ids", []),
-                        )
-                    session["gaps"] = [*unresolved, *self._undelivered_scope(session)]
+                    proposals = [
+                        {
+                            "key": candidate.get("key", f"final-{index}"),
+                            "candidate": candidate,
+                            "evidence_ids": candidate.get("evidence_ids", []),
+                        }
+                        if isinstance(candidate, dict)
+                        else candidate
+                        for index, candidate in enumerate(data["findings"])
+                    ]
+                    self._save_candidates(session, state, proposals)
+                    session["gaps"] = [*unresolved, *self._undelivered_scope(session), *self._item_gaps(session)]
                     resolved = data.get("resolved_hypotheses", {})
                     if not isinstance(resolved, dict):
                         raise ValueError("resolved_hypotheses must be a key-to-reason object")
@@ -456,7 +590,7 @@ class ContractDiscovery:
                 if (
                     assessment
                     and session.get("assessment_step") == session["steps"]
-                    and assessment["unresolved"]
+                    and (assessment["unresolved"] or self._item_gaps(session))
                     and session.get("assessment_continued_step") != session["steps"]
                 ):
                     chat.append(
@@ -478,10 +612,11 @@ class ContractDiscovery:
                 )
                 options = {}
                 if phase != "investigation":
-                    options["tool_choice"] = "record_assessment"
+                    options["tool_choice"] = "record_observation" if phase == "assessment" else "record_assessment"
                     instruction = (
-                        "Record the changed behavior, any supported candidates and specific private suspicions now. "
-                        "You may continue investigating afterwards. Do not just restate a reading plan."
+                        "Use record_observation for a brief behavior checkpoint and concrete private questions. "
+                        "Keep it short; save any supported candidate with submit_candidate. "
+                        "Then investigate missing evidence, preferably with read_for_hypothesis."
                         if phase == "assessment"
                         else "The remaining budget is reserved for your final assessment. Use record_assessment now. "
                         "Retain every supported candidate and concrete unresolved question; no further reads. "

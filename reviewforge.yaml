@@ -175,8 +175,8 @@ coverage_gap:
 # Active public runtime always uses the v5 engine; v4 modes are retired.
 discovery:
   enabled: true
-  max_steps: 10
-  max_tokens: 40000
+  max_steps: 12
+  max_tokens: 80000
   context_chars: 24000
   max_relations: 4
   supplemental: true

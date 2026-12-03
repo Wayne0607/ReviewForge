@@ -88,7 +88,7 @@ async def test_closing_assessment_keeps_real_candidate_inside_existing_step_limi
     assert result.completed and len(result.findings) == 1
     assert len(model.requests) == 3
     assert [binding["options"].get("tool_choice") for binding in model.bindings] == [
-        "record_assessment",
+        "record_observation",
         None,
         "record_assessment",
     ]
@@ -282,7 +282,9 @@ async def test_truncation_recovery_uses_closing_budget_instead_of_256_token_resi
         lambda chat, tools, session: 2000 if session["steps"] == 0 else 17000,
     )
     model = BoundModel([truncated, assessment(finished=True)])
-    result = await ContractDiscovery(reviewer(model), DiscoveryConfig(max_steps=3, supplemental=False)).run(task, state)
+    result = await ContractDiscovery(
+        reviewer(model), DiscoveryConfig(max_steps=3, max_tokens=40000, supplemental=False)
+    ).run(task, state)
     assert result.completed and len(model.requests) == 2
     assert model.bindings[1]["options"]["max_tokens"] == 40000 - 16451 - 17000
 
@@ -290,7 +292,7 @@ async def test_truncation_recovery_uses_closing_budget_instead_of_256_token_resi
 def test_native_reasoning_history_counts_toward_next_input_admission():
     from reviewforge.engine.discovery_protocol import forecast_input, request_phase
 
-    config = DiscoveryConfig()
+    config = DiscoveryConfig(max_tokens=40000)
     session = {"steps": 1, "tokens": 16451, "input_tokens_per_char": 0.25}
     visible = [HumanMessage(content="a" * 27000), AIMessage(content="")]
     native = [

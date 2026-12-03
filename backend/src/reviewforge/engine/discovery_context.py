@@ -134,7 +134,7 @@ class DiscoveryContextBuilder:
             "source_paths": {},
             "unavailable_patches": [],
         }
-        remaining = self.max_chars
+        pending_sources: dict[str, dict[str, Any]] = {}
         # These are temporary parsing inputs; only selected, numbered originals
         # go to the model. Never confuse this host cache with delivered evidence.
         files: dict[tuple[str, str], str] = {}
@@ -158,18 +158,13 @@ class DiscoveryContextBuilder:
             return raw
 
         def include(path: str, side: str, raw: str, start: int, end: int) -> None:
-            nonlocal remaining
             key = (path, side, start, end)
             if key in selected:
                 return
             selected.add(key)
             text = "\n".join(f"{i}: {line}" for i, line in enumerate(raw.splitlines(), 1) if start <= i <= end)
-            if len(text) > remaining:
-                bundle.gaps.append(f"{side}:{path}:{start}-{end}: original omitted by context budget; read on demand")
-                return
             identity, record = source_record(state, path, side, start, end, text)
-            bundle.sources[identity] = record
-            remaining -= len(text)
+            pending_sources[identity] = record
 
         for path in task.files or state.files_changed:
             patch = await self.gateway.invoke("read_diff", {"file_path": path}, state, agent_name=task.reviewer) or ""
@@ -217,8 +212,8 @@ class DiscoveryContextBuilder:
                         {"path": path, "side": side, "symbol": symbol.name, "calls": calls, "resolved": False}
                     )
                     if side == "head":
-                        navigation.extend((name, "callee") for name in calls)
                         navigation.append((symbol.name, "caller"))
+                        navigation.extend((name, "callee") for name in calls)
                 windows = set()
                 for first, last in compact_ranges(positions - covered):
                     windows.update(range(max(1, first - 8), min(len(raw.splitlines()), last + 8) + 1))
@@ -230,7 +225,9 @@ class DiscoveryContextBuilder:
 
         # A small, deterministic first hop. Unresolved names remain visible so
         # the agent can choose additional investigations instead of trusting a graph.
-        names = sorted(set(navigation))
+        # Changed API consumers come before alphabetical helper names. Names
+        # remain approximate navigation, never a resolved dependency graph.
+        names = list(dict.fromkeys(sorted(navigation, key=lambda row: row[1] != "caller")))
         if len(names) > self.max_relations:
             bundle.gaps.append(
                 f"{len(names) - self.max_relations} named relationships deferred to on-demand investigation"
@@ -243,7 +240,11 @@ class DiscoveryContextBuilder:
             except Exception as error:
                 bundle.gaps.append(f"{direction}:{name}: navigation unavailable ({type(error).__name__})")
                 continue
-            for path, line in re.findall(r"^- (.+?):(\d+)(?::.*)?$", hits or "", re.MULTILINE)[:2]:
+            matches = re.findall(r"^- (.+?):(\d+)(?::.*)?$", hits or "", re.MULTILINE)
+            # The declaration itself commonly occupies the first hit. Prefer
+            # other files when choosing caller/consumer originals.
+            matches.sort(key=lambda row: row[0] in task.files)
+            for path, line in matches[:2]:
                 raw = await read(path, "head")
                 if raw is None:
                     continue
@@ -257,5 +258,51 @@ class DiscoveryContextBuilder:
                     include(path, "head", raw, symbol.start_line or symbol.line, symbol.end_line)
                 else:
                     bundle.gaps.append(f"{direction}:{name}:{path}:{line}: no complete declaration; read on demand")
+        # Round-robin changed paths and pair their sides before adding first-hop
+        # dependencies. A large first file must not silently starve the tail.
+        queues: dict[str, list[tuple[str, dict[str, Any]]]] = {path: [] for path in task.files or state.files_changed}
+        dependencies = []
+        for identity, record in pending_sources.items():
+            anchor = next(
+                (p for p, sides in bundle.scope["source_paths"].items() if record["path"] in sides.values()), None
+            )
+            (queues[anchor] if anchor is not None else dependencies).append((identity, record))
+        for queue in queues.values():
+            queue.sort(key=lambda row: (row[1]["start"], row[1]["side"] != "base"))
+        ordered = []
+        while any(queues.values()):
+            for queue in queues.values():
+                if queue:
+                    ordered.append(queue.pop(0))
+        ordered.extend(dependencies)
+        fair_limit = self.max_chars // max(1, len(queues))
+        used_by_path: dict[str, int] = {}
+        deferred = []
+
+        def admit(identity: str, record: dict[str, Any]) -> bool:
+            bundle.sources[identity] = record
+            if len(bundle.render()) > self.max_chars:
+                bundle.sources.pop(identity)
+                return False
+            return True
+
+        for identity, record in ordered:
+            anchor = next(
+                (p for p, sides in bundle.scope["source_paths"].items() if record["path"] in sides.values()), None
+            )
+            cost = len(json.dumps(record, ensure_ascii=False))
+            if anchor is None or used_by_path.get(anchor, 0) + cost > fair_limit:
+                deferred.append((identity, record))
+            elif admit(identity, record):
+                used_by_path[anchor] = used_by_path.get(anchor, 0) + cost
+            else:
+                deferred.append((identity, record))
+        # Reuse unspent space after every changed path had a fair opportunity.
+        for identity, record in deferred:
+            if not admit(identity, record):
+                bundle.gaps.append(
+                    f"{record['side']}:{record['path']}:{record['start']}-{record['end']}: "
+                    "original deferred; read as needed"
+                )
         bundle.fit(self.max_chars)
         return bundle

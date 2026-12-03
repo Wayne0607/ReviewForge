@@ -37,6 +37,7 @@ class EvaluationTelemetryV1:
     funnel: dict[str, int]
     validation_funnel: tuple[dict[str, Any], ...]
     pipeline_v4: dict[str, Any] | None = None
+    candidate_pipeline: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -49,6 +50,8 @@ class EvaluationTelemetryV1:
         payload["validation_funnel"] = copy.deepcopy(list(self.validation_funnel))
         if self.pipeline_v4 is not None:
             payload["pipeline_v4"] = copy.deepcopy(self.pipeline_v4)
+        if self.candidate_pipeline is not None:
+            payload["candidate_pipeline"] = copy.deepcopy(self.candidate_pipeline)
         return payload
 
 
@@ -57,7 +60,7 @@ def parse_evaluation_telemetry(payload: Any) -> EvaluationTelemetryV1:
 
     root = _object(payload, "telemetry")
     required = {"schema_version", "resume_mode", "failures", "coverage", "funnel", "validation_funnel"}
-    allowed = required | {"pipeline_v4"}
+    allowed = required | {"pipeline_v4", "candidate_pipeline"}
     _exact_keys(root, allowed, required, "telemetry")
     version = root.get("schema_version")
     if type(version) is not int or version != 1:
@@ -73,7 +76,12 @@ def parse_evaluation_telemetry(payload: Any) -> EvaluationTelemetryV1:
     validation_funnel = _parse_validation_funnel(root.get("validation_funnel"))
     _validate_finding_status_stage(funnel, validation_funnel)
     pipeline_v4 = _parse_pipeline_v4(root.get("pipeline_v4")) if "pipeline_v4" in root else None
-    return EvaluationTelemetryV1(resume_mode, failures, coverage, funnel, validation_funnel, pipeline_v4)
+    candidate_pipeline = None
+    if "candidate_pipeline" in root:
+        candidate_pipeline = _parse_candidate_pipeline(root["candidate_pipeline"], funnel["findings_detected"])
+    return EvaluationTelemetryV1(
+        resume_mode, failures, coverage, funnel, validation_funnel, pipeline_v4, candidate_pipeline
+    )
 
 
 def build_evaluation_telemetry(
@@ -84,6 +92,7 @@ def build_evaluation_telemetry(
     funnel: Mapping[str, Any],
     validation_funnel: list[Mapping[str, Any]],
     pipeline_v4: Mapping[str, Any] | None = None,
+    candidate_pipeline: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build telemetry through the same strict parser used by offline evaluation."""
 
@@ -97,7 +106,22 @@ def build_evaluation_telemetry(
     payload["validation_funnel"] = copy.deepcopy(validation_funnel)
     if pipeline_v4 is not None:
         payload["pipeline_v4"] = copy.deepcopy(dict(pipeline_v4))
+    if candidate_pipeline is not None:
+        payload["candidate_pipeline"] = copy.deepcopy(dict(candidate_pipeline))
     return parse_evaluation_telemetry(payload).to_dict()
+
+
+def _parse_candidate_pipeline(raw: Any, detected: int) -> dict[str, Any]:
+    block = _object(raw, "telemetry.candidate_pipeline")
+    _exact_keys(block, {"policy", "outcomes"}, {"policy", "outcomes"}, "telemetry.candidate_pipeline")
+    policy = _string(block["policy"], "telemetry.candidate_pipeline.policy")
+    outcomes = _object(block["outcomes"], "telemetry.candidate_pipeline.outcomes")
+    keys = {"confirmed", "refuted", "needs_evidence", "error", "duplicate", "withheld"}
+    _exact_keys(outcomes, keys, keys, "telemetry.candidate_pipeline.outcomes")
+    counts = {key: _non_negative_int(outcomes[key], f"telemetry.candidate_pipeline.outcomes.{key}") for key in keys}
+    if sum(counts.values()) > detected:
+        raise EvaluationTelemetryError("candidate dispositions cannot exceed detected findings")
+    return {"policy": policy, "outcomes": counts}
 
 
 def _parse_failures(raw: Any) -> dict[str, int | bool]:

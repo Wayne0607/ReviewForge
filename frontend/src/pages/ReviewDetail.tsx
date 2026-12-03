@@ -12,6 +12,11 @@ import FindingBadge from '../components/FindingBadge'
 import TokenUsageCard from '../components/TokenUsageCard'
 import type { ReviewRun, Finding, ReviewerMetric } from '../types'
 
+const FILTER_LABELS = {
+  all: '全部', confirmed: '已确认', false_positive: '误报', candidate: '待验证',
+  duplicate: '已合并', withheld: '暂不发布',
+} as const
+
 function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
@@ -26,7 +31,7 @@ export default function ReviewDetail() {
   const [tokenData, setTokenData] = useState<{ agents: { agent_name: string; total_tokens: number }[]; total_tokens: number } | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [filter, setFilter] = useState<string>('all')
+  const [filter, setFilter] = useState<keyof typeof FILTER_LABELS>('all')
 
   useEffect(() => {
     if (!runId) return
@@ -90,6 +95,8 @@ export default function ReviewDetail() {
     confirmed: findings.filter((f) => f.status === 'confirmed').length,
     false_positive: findings.filter((f) => f.status === 'false_positive').length,
     candidate: findings.filter((f) => f.status === 'candidate').length,
+    duplicate: findings.filter((f) => f.status === 'duplicate').length,
+    withheld: findings.filter((f) => f.status === 'withheld').length,
   }
 
   return (
@@ -186,7 +193,7 @@ export default function ReviewDetail() {
         <div className="card-header flex items-center justify-between">
           <span>发现列表</span>
           <div className="flex gap-2">
-            {(['all', 'confirmed', 'false_positive', 'candidate'] as const).map((s) => (
+            {(Object.keys(FILTER_LABELS) as (keyof typeof FILTER_LABELS)[]).map((s) => (
               <button
                 key={s}
                 onClick={() => setFilter(s)}
@@ -196,7 +203,7 @@ export default function ReviewDetail() {
                     : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
                 }`}
               >
-                {s === 'all' ? '全部' : s === 'confirmed' ? '已确认' : s === 'false_positive' ? '误报' : '待验证'}
+                {FILTER_LABELS[s]}
                 <span className="ml-1">({statusCounts[s]})</span>
               </button>
             ))}
@@ -207,7 +214,7 @@ export default function ReviewDetail() {
             filtered.map((f) => <FindingBadge key={f.id} finding={f} />)
           ) : (
             <div className="text-center py-8 text-gray-400">
-              {filter === 'all' ? '暂无发现' : `暂无${filter === 'confirmed' ? '已确认' : filter === 'false_positive' ? '误报' : '待验证'}的发现`}
+              {filter === 'all' ? '暂无发现' : `暂无${FILTER_LABELS[filter]}的发现`}
             </div>
           )}
         </div>

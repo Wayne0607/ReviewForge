@@ -7,7 +7,7 @@
 | v3 稳定版 | `v3-final-50pr-baseline-20260730` | 历史对照，保留不移动 |
 | v4 全系列 | 历史提交与报告 | 已淘汰，不继续作为产品路线 |
 | v5 稳定起点 | `v5.0.0` | 当前优化 legacy，含五项确定性修复 |
-| v5.1 | 后续开发提交 | 关系上下文、定向调查、独立补查 |
+| v5.1 | 后续开发提交 | 关系上下文、定向调查、候选证据链与一次独立核验 |
 
 ## v5.0.0 内容
 
@@ -28,3 +28,5 @@ v4 未提交工作保留在工作区，不混入本次基线；已追踪的历�
 `v5.0.0` 指向 `9980719f`，已推 main 并自动部署。Windows 基线 4549 passed、1 skipped；Linux 云端 4547 passed、3 skipped；lint、前端构建、spec-check 和部署回滚回归通过。服务器 live OpenAPI 版本为 5.0.0，健康检查通过。线上现有控制台配置为 DeepSeek `deepseek-v4.1-flash-free`，各角色一致；历史 Go 对照使用 `deepseek-v4.1-flash`，两种配置分别记录。
 
 v5.1 开发包版本 `5.1.0.dev0`，发现策略 `v5.1-contract-1`，设计与实现见 `v5.1-discovery-design.md`。最终独立 Linux 全量 4570 passed、3 skipped，Windows 新增专项 23 passed，lint、格式、spec-check 和依赖锁校验通过；仅本地 dev 提交。尚未启动真实模型质量校准、10/50 PR 复测或对外评论，不用本地机制通过宣称超过 v5/v3/Qodo。
+
+2026-12-03 后续系统改造为 `v5.1-contract-5` / `v5.1-evidence-verification-1`，候选、原文与判决跨阶段持久化，启用时跳过旧校准栈。详见 `v51-evidence-pipeline-20261203.md`；此前四轮成绩不代表本次实现，基线 tag 不移动。

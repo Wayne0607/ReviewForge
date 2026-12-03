@@ -15,6 +15,7 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage, me
 from langchain_core.tools import StructuredTool
 from pydantic import SkipValidation
 
+from reviewforge.core.candidate_evidence import packet_for
 from reviewforge.core.config import DiscoveryConfig
 from reviewforge.core.json_output import extract_json_value
 from reviewforge.core.state import Finding, FindingSchema
@@ -29,7 +30,7 @@ from reviewforge.engine.discovery_protocol import (
 )
 from reviewforge.tools.source_excerpt import project_tool_result
 
-STRATEGY = "v5.1-contract-4"
+STRATEGY = "v5.1-contract-5"
 
 
 @dataclass
@@ -63,6 +64,7 @@ class ContractDiscovery:
         # sampling setting must not silently reuse another experiment's history.
         return {
             "strategy": STRATEGY,
+            "run_id": self.run_id,
             "repo": state.repo,
             "head_repo": state.head_repo or state.repo,
             "base_sha": state.base_sha,
@@ -137,6 +139,8 @@ class ContractDiscovery:
             "Use record_observation for a short changed-behavior checkpoint and specific unanswered questions. "
             "Do not repeat a long analysis or saved candidates in each checkpoint. "
             "Use read_for_hypothesis to link a saved question to the exact source/search needed to resolve it. "
+            "Reuse stable question keys. Close each answered question immediately with resolve_hypothesis, "
+            "citing the originals and your judgment; reading alone does not resolve it. "
             "Use record_assessment for the final supported candidates and remaining gaps. "
             "Empty candidates/hypotheses are allowed; never invent defects. "
             "Read only to answer a specific unresolved contract. Reuse already delivered sources. "
@@ -187,7 +191,18 @@ class ContractDiscovery:
     def _result(session: dict[str, Any]) -> DiscoveryResult:
         return DiscoveryResult(
             findings=[Finding(**value) for value in session["candidates"].values()],
-            gaps=list(dict.fromkeys([*session["gaps"], *ContractDiscovery._item_gaps(session)])),
+            gaps=list(
+                dict.fromkeys(
+                    [
+                        *session["gaps"],
+                        *ContractDiscovery._item_gaps(session),
+                        *(
+                            f"Open question {item['key']}: {item['question']}; next evidence: {item['next_evidence']}"
+                            for item in ContractDiscovery._open_hypotheses(session)
+                        ),
+                    ]
+                )
+            ),
             requests=session["steps"],
             known_tokens=session["known_tokens"],
             unknown_usage_responses=session["unknown_usage_responses"],
@@ -212,6 +227,12 @@ class ContractDiscovery:
         ).hexdigest()[:24]
         finding.id = "discovery_" + identity
         finding.reviewer = self.reviewer.name
+        finding.evidence = packet_for(
+            finding,
+            state,
+            {ref: session["sources"][ref] for ref in refs},
+            origin=f"{self.run_id}/{session['binding']['task_id']}/{session['pass']}/{key}",
+        )
         payload = FindingSchema(**finding.to_dict()).model_dump()
         existing = session["candidates"].get(key)
         if existing is not None:
@@ -239,6 +260,18 @@ class ContractDiscovery:
     @staticmethod
     def _item_gaps(session: dict[str, Any]) -> list[str]:
         return [f"Rejected {key}: {error}" for key, error in session.get("item_errors", {}).items()]
+
+    @staticmethod
+    def _open_hypotheses(session: dict[str, Any]) -> list[dict[str, str]]:
+        return [
+            {
+                "key": key,
+                "question": revisions[-1].get("question", ""),
+                "next_evidence": revisions[-1].get("next_evidence", ""),
+            }
+            for key, revisions in session["hypotheses"].items()
+            if key not in session["candidates"] and not revisions[-1].get("resolution")
+        ]
 
     def _save_candidates(self, session: dict[str, Any], state: Any, candidates: list[Any]) -> list[dict[str, Any]]:
         receipts = []
@@ -319,6 +352,26 @@ class ContractDiscovery:
                     )
             return receipts
 
+        async def resolve_hypothesis(key: str, judgment: str, evidence_ids: list[str]) -> str:
+            """Close one saved question with a concrete judgment and delivered original IDs.
+
+            Use the same key as save_hypothesis. A tool read or a missing source
+            does not by itself resolve the question. Save a candidate separately
+            when the judgment identifies a supported introduced defect.
+            """
+            if key not in session["hypotheses"] or not judgment.strip():
+                raise ValueError("resolution needs an existing question key and concrete judgment")
+            if not evidence_ids or any(
+                identity not in session["sources"] or not session["sources"][identity]["complete"]
+                for identity in evidence_ids
+            ):
+                raise ValueError("resolution needs intact originals delivered to this session")
+            value = {"resolution": judgment, "evidence_ids": evidence_ids}
+            revisions = session["hypotheses"][key]
+            if revisions[-1] != value:
+                revisions.append(value)
+            return json.dumps({"resolved": key, "open_questions": self._open_hypotheses(session)})
+
         async def record_observation(
             summary: str, hypotheses: list[SkipValidation[DiscoveryHypothesis]] | None = None
         ) -> str:
@@ -332,7 +385,14 @@ class ContractDiscovery:
                 raise ValueError("observation needs a brief behavior summary")
             session["observation"] = summary
             session["assessment_step"] = session["steps"]
-            return json.dumps({"saved": True, "hypotheses": receipts, "next": "Read evidence for open questions"})
+            return json.dumps(
+                {
+                    "saved": True,
+                    "hypotheses": receipts,
+                    "open_questions": self._open_hypotheses(session),
+                    "next": "Answer the concrete open questions; resolve or submit each before starting another scope",
+                }
+            )
 
         async def submit_candidate(
             key: str, candidate: DiscoveryCandidate, evidence_ids: list[str], rejection_id: str = ""
@@ -360,10 +420,14 @@ class ContractDiscovery:
                 raise ValueError("assessment needs a behavior summary and concrete unresolved questions")
             receipts = self._save_candidates(session, state, candidates)
             hypothesis_receipts = await save_hypotheses(hypotheses)
+            for key, reason in (resolved_hypotheses or {}).items():
+                if key in session["hypotheses"] and isinstance(reason, str) and reason.strip():
+                    session["hypotheses"][key].append({"resolution": reason})
+            open_questions = self._open_hypotheses(session)
             session["assessment_result"] = {
                 "summary": summary,
                 "unresolved": unresolved,
-                "finished": finished,
+                "finished": finished and not open_questions,
                 "resolved_hypotheses": resolved_hypotheses or {},
             }
             session["assessment_step"] = session["steps"]
@@ -372,6 +436,8 @@ class ContractDiscovery:
                     "saved": True,
                     "candidates": receipts,
                     "hypotheses": hypothesis_receipts,
+                    "open_questions": open_questions,
+                    "finished": finished and not open_questions,
                     "next": "Correct rejected items only with submit_candidate/save_hypothesis; "
                     "use delivered source IDs and a new key for a different proposal. "
                     "Pass rejection_id when replacing a rejected item with a corrected key. "
@@ -425,6 +491,7 @@ class ContractDiscovery:
             StructuredTool.from_function(coroutine=record_observation),
             StructuredTool.from_function(coroutine=record_assessment),
             StructuredTool.from_function(coroutine=read_for_hypothesis),
+            StructuredTool.from_function(coroutine=resolve_hypothesis),
         ]
         tool_map = {tool.name: tool for tool in tools}
         chat = messages_from_dict(session["chat"])
@@ -450,6 +517,7 @@ class ContractDiscovery:
                             "record_assessment",
                             "submit_candidate",
                             "save_hypothesis",
+                            "resolve_hypothesis",
                         }:
                             raise ValueError("final assessment required; investigation reads are closed")
                         tool = tool_map[name]
@@ -515,7 +583,7 @@ class ContractDiscovery:
                     ]
                     for key, revisions in session["hypotheses"].items():
                         reason = assessment["resolved_hypotheses"].get(key)
-                        if key not in session["candidates"] and not reason:
+                        if key not in session["candidates"] and not reason and not revisions[-1].get("resolution"):
                             session["gaps"].append(f"Unresolved hypothesis {key}: {revisions[-1].get('question', '')}")
                     if not assessment["finished"]:
                         session["gaps"].append(
@@ -565,7 +633,7 @@ class ContractDiscovery:
                     if not isinstance(resolved, dict):
                         raise ValueError("resolved_hypotheses must be a key-to-reason object")
                     for key, revisions in session["hypotheses"].items():
-                        if key in session["candidates"]:
+                        if key in session["candidates"] or revisions[-1].get("resolution"):
                             continue
                         reason = resolved.get(key)
                         if isinstance(reason, str) and reason.strip():

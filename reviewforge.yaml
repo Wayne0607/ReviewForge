@@ -180,6 +180,9 @@ discovery:
   context_chars: 24000
   max_relations: 4
   supplemental: true
+  verification_max_steps: 6
+  verification_max_tokens: 40000
+  verification_context_chars: 16000
 
 # V3 coverage-driven pipeline. Evidence remains shadow-only until benchmarked.
 v3:

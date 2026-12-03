@@ -32,7 +32,7 @@ export interface Finding {
   suggestion: string
   confidence: number
   reviewer: string
-  status: 'candidate' | 'confirmed' | 'false_positive' | 'reported'
+  status: 'candidate' | 'confirmed' | 'false_positive' | 'reported' | 'duplicate' | 'withheld'
   verified_by: string
 }
 

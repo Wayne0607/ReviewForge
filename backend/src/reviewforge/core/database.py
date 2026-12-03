@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS review_findings (
     reviewer     TEXT NOT NULL DEFAULT '',
     status       TEXT NOT NULL DEFAULT 'candidate',
     verified_by  TEXT NOT NULL DEFAULT '',
+    verify_reason TEXT NOT NULL DEFAULT '',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    assessment_json TEXT NOT NULL DEFAULT '{}',
     FOREIGN KEY (run_id) REFERENCES review_runs(run_id)
 );
 
@@ -107,6 +110,14 @@ CREATE TABLE IF NOT EXISTS discovery_sessions (
     pass_name TEXT NOT NULL,
     session_json TEXT NOT NULL,
     PRIMARY KEY (run_id, task_id, pass_name),
+    FOREIGN KEY (run_id) REFERENCES review_runs(run_id)
+);
+
+CREATE TABLE IF NOT EXISTS candidate_verification_sessions (
+    run_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL,
+    session_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, finding_id),
     FOREIGN KEY (run_id) REFERENCES review_runs(run_id)
 );
 
@@ -306,8 +317,32 @@ class Database:
         )
         await self._db.commit()
 
+    async def load_candidate_verification(self, run_id: str, finding_id: str) -> dict[str, Any] | None:
+        cursor = await self._db.execute(
+            "SELECT session_json FROM candidate_verification_sessions WHERE run_id=? AND finding_id=?",
+            (run_id, finding_id),
+        )
+        row = await cursor.fetchone()
+        return json.loads(row["session_json"]) if row else None
+
+    async def save_candidate_verification(self, run_id: str, finding_id: str, session: dict[str, Any]) -> None:
+        await self._db.execute(
+            "INSERT INTO candidate_verification_sessions (run_id,finding_id,session_json) VALUES (?,?,?) "
+            "ON CONFLICT (run_id,finding_id) DO UPDATE SET session_json=excluded.session_json",
+            (run_id, finding_id, json.dumps(session, ensure_ascii=False, allow_nan=False)),
+        )
+        await self._db.commit()
+
     async def _migrate_schema(self) -> None:
         """Apply additive schema migrations for existing SQLite databases."""
+
+        cursor = await self._db.execute("PRAGMA table_info(review_findings)")
+        finding_columns = {row["name"] for row in await cursor.fetchall()}
+        for name, default in (("verify_reason", ""), ("evidence_json", "{}"), ("assessment_json", "{}")):
+            if name not in finding_columns:
+                await self._db.execute(
+                    f"ALTER TABLE review_findings ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'"
+                )
 
         cursor = await self._db.execute("PRAGMA table_info(review_runs)")
         run_columns = {row["name"] for row in await cursor.fetchall()}
@@ -525,8 +560,9 @@ class Database:
     async def insert_finding(self, run_id: str, finding: dict[str, Any]) -> None:
         await self._db.execute(
             "INSERT OR REPLACE INTO review_findings "
-            "(id, run_id, file, line, severity, category, message, suggestion, confidence, reviewer, status, verified_by) "  # noqa: E501
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(id, run_id, file, line, severity, category, message, suggestion, confidence, reviewer, status, "
+            "verified_by, verify_reason, evidence_json, assessment_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 finding["id"],
                 run_id,
@@ -540,6 +576,9 @@ class Database:
                 finding.get("reviewer", ""),
                 finding.get("status", "candidate"),
                 finding.get("verified_by", ""),
+                finding.get("verify_reason", ""),
+                json.dumps(finding.get("evidence", {}), ensure_ascii=False, allow_nan=False),
+                json.dumps(finding.get("assessment", {}), ensure_ascii=False, allow_nan=False),
             ),
         )
         await self._db.commit()
@@ -549,10 +588,21 @@ class Database:
         finding_id: str,
         status: str,
         verified_by: str = "",
+        *,
+        verify_reason: str | None = None,
+        assessment: dict[str, Any] | None = None,
     ) -> None:
+        fields = ["status=?", "verified_by=?"]
+        values: list[Any] = [status, verified_by]
+        if verify_reason is not None:
+            fields.append("verify_reason=?")
+            values.append(verify_reason)
+        if assessment is not None:
+            fields.append("assessment_json=?")
+            values.append(json.dumps(assessment, ensure_ascii=False, allow_nan=False))
         await self._db.execute(
-            "UPDATE review_findings SET status=?, verified_by=? WHERE id=?",
-            (status, verified_by, finding_id),
+            "UPDATE review_findings SET " + ", ".join(fields) + " WHERE id=?",
+            (*values, finding_id),
         )
         await self._db.commit()
 
@@ -575,7 +625,13 @@ class Database:
             (*params, limit),
         )
         rows = await cursor.fetchall()
-        return [self._row_to_dict(r) for r in rows]
+        result = []
+        for row in rows:
+            value = self._row_to_dict(row)
+            value["evidence"] = json.loads(value.pop("evidence_json", "{}"))
+            value["assessment"] = json.loads(value.pop("assessment_json", "{}"))
+            result.append(value)
+        return result
 
     async def get_findings_counts(self, run_ids: list[str]) -> dict[str, dict[str, int]]:
         """Finding totals per run in a single query (avoids N+1 when listing runs)."""

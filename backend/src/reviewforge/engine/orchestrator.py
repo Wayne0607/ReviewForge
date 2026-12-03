@@ -16,6 +16,7 @@ from typing import Any
 
 from langchain_openai import ChatOpenAI
 
+from reviewforge.core.candidate_evidence import check_approval, check_packet, claim_digest, decision_for, packet_for
 from reviewforge.core.config import DiscoveryConfig, PipelineV4Config
 from reviewforge.core.database import Database
 from reviewforge.core.evaluation_telemetry import build_evaluation_telemetry
@@ -26,6 +27,8 @@ from reviewforge.core.scheduler import Scheduler
 from reviewforge.core.specs import SpecRegistry
 from reviewforge.core.state import Finding, Note, ReviewTask, StateStore
 from reviewforge.engine.calibrator import DynamicCalibrator, apply_actionability_gate, apply_code_evidence_gate
+from reviewforge.engine.candidate_verification import POLICY as CANDIDATE_POLICY
+from reviewforge.engine.candidate_verification import CandidateVerifier, consolidate_candidates
 from reviewforge.engine.context_engine import ContextEngine, render_impact_manifest
 from reviewforge.engine.contract_discovery import STRATEGY as DISCOVERY_STRATEGY
 from reviewforge.engine.coverage_gap import build_evidence_cards, filter_gap_findings
@@ -686,7 +689,9 @@ class Orchestrator:
     ) -> dict[str, int]:
         """Capture only counters that are authoritative at finalization."""
         findings = state.list_findings()
-        status_counts = {status: 0 for status in ("candidate", "confirmed", "false_positive", "reported")}
+        status_counts = {
+            status: 0 for status in ("candidate", "confirmed", "false_positive", "reported", "duplicate", "withheld")
+        }
         for finding in findings:
             if finding.status not in status_counts:
                 raise ValueError(f"unsupported final finding status for telemetry: {finding.status!r}")
@@ -707,7 +712,9 @@ class Orchestrator:
     @staticmethod
     def _evaluation_validation_funnel(state: StateStore) -> list[dict[str, int | str]]:
         """Partition every final finding status exactly once, failing closed on drift."""
-        counts = {status: 0 for status in ("candidate", "confirmed", "false_positive", "reported")}
+        counts = {
+            status: 0 for status in ("candidate", "confirmed", "false_positive", "reported", "duplicate", "withheld")
+        }
         for finding in state.list_findings():
             if finding.status not in counts:
                 raise ValueError(f"unsupported final finding status for telemetry: {finding.status!r}")
@@ -721,7 +728,9 @@ class Orchestrator:
                 "kept": counts["confirmed"] + counts["reported"],
                 "filtered": counts["false_positive"],
                 "merged": 0,
-                "inconclusive": counts["candidate"],
+                # v1's residual bucket is retained for old consumers. Precise
+                # dispositions live in the independent candidate_pipeline block.
+                "inconclusive": counts["candidate"] + counts["duplicate"] + counts["withheld"],
                 "failed": 0,
             }
         ]
@@ -752,6 +761,7 @@ class Orchestrator:
             coverage=self._evaluation_coverage(available=coverage_available),
             funnel=self._evaluation_funnel(state, summary, publication, delivery),
             validation_funnel=self._evaluation_validation_funnel(state),
+            candidate_pipeline=summary.get("candidate_pipeline"),
         )
 
         if self._db:
@@ -1107,7 +1117,13 @@ class Orchestrator:
                     findings = await reviewer.execute(task, state)
                     accepted_task_findings: list[Finding] = []
                     for f in findings:
-                        if finding_identity(f) in phase0_keys:
+                        if not self._discovery_config.enabled and finding_identity(f) in phase0_keys:
+                            continue
+                        if self._discovery_config.enabled and f.id in state.findings:
+                            prior = state.get_finding(f.id)
+                            if claim_digest(prior) != claim_digest(f):
+                                raise ValueError("resumed discovery changed an existing candidate's claim")
+                            accepted_task_findings.append(prior)
                             continue
                         state.add_finding(f)
                         accepted_task_findings.append(f)
@@ -1275,248 +1291,253 @@ class Orchestrator:
                 if not self._discovery_config.enabled:
                     await self._v3_run_targeted_closure(state, run_id, phase0_keys)
 
-            # Phase 3: Verifier (#5, pure-logic de-dupe/merge) → Dynamic Calibration.
-            raw_candidates = state.list_findings(status="candidate")
-            unsupported_redirects = unsupported_python_open_redirect_findings(raw_candidates, state.diff_summary)
-            unsupported_redirect_ids = {finding.id for finding in unsupported_redirects}
-            for finding in unsupported_redirects:
-                state.update_finding(
-                    finding.id,
-                    status="false_positive",
-                    verified_by="diff-evidence",
-                    verify_reason="The enclosing Python function contains no redirect response API.",
-                )
-            raw_candidates = [finding for finding in raw_candidates if finding.id not in unsupported_redirect_ids]
-            reanchored = [
-                *reanchor_accessibility_findings(raw_candidates, state.diff_summary),
-                *reanchor_security_detector_duplicates(raw_candidates, state.diff_summary),
-                *reanchor_quality_detector_duplicates(raw_candidates, state.diff_summary),
-            ]
-            for finding in reanchored:
-                state.update_finding(finding.id, line=finding.line, category=finding.category)
-            if reanchored:
-                self._events.emit("anchors.repaired", {"count": len(reanchored)})
-            if unsupported_redirects:
-                self._events.emit("anchors.rejected", {"count": len(unsupported_redirects)})
-            candidates, dropped_ids = self._verifier.verify(raw_candidates)
-            for fid in dropped_ids:
-                state.update_finding(
-                    fid, status="false_positive", verified_by="verifier", verify_reason="重复/低置信，已合并"
-                )
-            if dropped_ids:
-                self._events.emit("verifier.completed", {"kept": len(candidates), "merged": len(dropped_ids)})
-            self._audit_finding_stage(state, "verifier")
-
-            # Remove generic "missing tests/docs" advice before the escalation
-            # split.  This deterministic evidence gate avoids spending an
-            # agentic tool loop on findings that cannot become actionable.
-            candidates, actionability_rejected = apply_actionability_gate(candidates, state.diff_summary)
-            for finding in actionability_rejected:
-                state.update_finding(
-                    finding.id,
-                    status="false_positive",
-                    verified_by=finding.verified_by,
-                    verify_reason=finding.verify_reason,
-                )
-            if actionability_rejected:
-                self._events.emit(
-                    "actionability.completed",
-                    {"kept": len(candidates), "filtered": len(actionability_rejected)},
-                )
-
-            # Apply zero-token static proofs before fuzzy findings reach escalation.
-            # Escalation and calibration are exclusive paths, so leaving this gate
-            # inside the calibrator lets provably-safe findings bypass it.
-            candidates, code_evidence_rejected = apply_code_evidence_gate(
-                candidates,
-                state.diff_summary,
-            )
-            for finding in code_evidence_rejected:
-                state.update_finding(
-                    finding.id,
-                    status="false_positive",
-                    verified_by=finding.verified_by,
-                    verify_reason=finding.verify_reason,
-                )
-            if code_evidence_rejected:
-                self._events.emit(
-                    "code_evidence.completed",
-                    {"kept": len(candidates), "filtered": len(code_evidence_rejected)},
-                )
-
-            # Phase 2.6: collapse duplicate descriptions before any expensive
-            # evidence or calibration calls.
-            candidates = self._apply_root_cause_clustering(candidates, state)
-
-            # V3: Evidence verification (after deterministic gates, before escalation/calibration)
-            if self._v3_enabled and self._v3_evidence_mode != "off":
-                candidates = await self._run_v3_evidence_verification(candidates, state, run_id)
-
-            # Phase 3.5/4: split candidates — trace/uncertain findings → Escalation
-            # (agentic verify, verdict is FINAL); the rest → Dynamic Calibration. Mutually
-            # exclusive, so a finding is judged once and escalation verdicts are never
-            # overwritten by the calibrator's security auto-confirm.
-            esc_set: list[Finding] = []
-            calib_set: list[Finding] = []
-            if candidates and self._escalation_enabled:
-                if self._escalation_reviewer is None:
-                    esc_llm = self._escalation_llm_raw
-                    if self._db:
-                        esc_llm = TrackedChatLLM(inner=esc_llm, ctx=self._token_ctx, agent_name="escalation")
-                    self._escalation_reviewer = EscalationReviewer(
-                        llm=esc_llm,
-                        gateway=self._gateway,
-                        max_steps=self._escalation_max_steps,
-                        max_tokens=self._escalation_max_tokens,
-                        confidence_min=self._escalation_confidence_min,
-                        confidence_max=self._escalation_confidence_max,
-                        event_bus=self._events,
-                    )
-                for f in candidates:
-                    bucket = (
-                        esc_set
-                        if _should_escalate_finding(f, self._escalation_confidence_min, self._escalation_confidence_max)
-                        else calib_set
-                    )
-                    bucket.append(f)
+            if self._discovery_config.enabled:
+                publication_gate_stats, publication_dedup_stats = await self._run_v51_evidence_pipeline(state, run_id)
             else:
-                calib_set = list(candidates)
-
-            if esc_set:
-                self._events.emit("escalation.started", {"candidate_count": len(esc_set)})
-                escalated = await self._escalation_reviewer.escalate_batch(esc_set, state)
-                for f in escalated:
-                    if f.status in ("confirmed", "false_positive"):
-                        state.update_finding(
-                            f.id, status=f.status, verified_by=f.verified_by, verify_reason=f.verify_reason
-                        )
-                self._events.emit(
-                    "escalation.completed",
-                    {
-                        "confirmed": len([f for f in escalated if f.status == "confirmed"]),
-                        "filtered": len([f for f in escalated if f.status == "false_positive"]),
-                    },
-                )
-
-            if calib_set:
-                self._events.emit("calibration.started", {"candidate_count": len(calib_set)})
-                wiki_pages = state.impact_manifest.get("wiki_pages", [])
-                calibration_context = (
-                    render_impact_manifest(
-                        {
-                            "version": state.impact_manifest.get("version", 1),
-                            "files": [],
-                            "references": [],
-                            "historical_graph": [],
-                            "risk_signals": [],
-                            "wiki_pages": wiki_pages,
-                            "coverage_gap": state.impact_manifest.get("coverage_gap", {}),
-                        },
-                        max_chars=3_000,
+                # Phase 3: Verifier (#5, pure-logic de-dupe/merge) → Dynamic Calibration.
+                raw_candidates = state.list_findings(status="candidate")
+                unsupported_redirects = unsupported_python_open_redirect_findings(raw_candidates, state.diff_summary)
+                unsupported_redirect_ids = {finding.id for finding in unsupported_redirects}
+                for finding in unsupported_redirects:
+                    state.update_finding(
+                        finding.id,
+                        status="false_positive",
+                        verified_by="diff-evidence",
+                        verify_reason="The enclosing Python function contains no redirect response API.",
                     )
-                    if wiki_pages
-                    else ""
-                )
-                calibrated = await self._calibrator.calibrate(
-                    calib_set,
-                    state.diff_summary,
-                    context_evidence=calibration_context,
-                )
-                for f in calibrated:
-                    if f.status == "confirmed":
-                        state.update_finding(
-                            f.id, status="confirmed", verified_by=f.verified_by, verify_reason=f.verify_reason
-                        )
-                    elif f.status == "false_positive":
-                        state.update_finding(
-                            f.id, status="false_positive", verified_by=f.verified_by, verify_reason=f.verify_reason
-                        )
-                confirmed_count = len([f for f in calibrated if f.status == "confirmed"])
-                filtered_count = len([f for f in calibrated if f.status == "false_positive"])
-                self._events.emit(
-                    "calibration.completed",
-                    {"confirmed": confirmed_count, "filtered": filtered_count},
-                )
-
-            # Phase 3.5: Cross-PR Analysis
-            if self._cross_pr:
-                # A retry rehydrates already-delivered Phase-0 findings as
-                # ``reported``. They still need to seed graph provenance under
-                # the run that is about to complete, but must not be commented
-                # a second time.
-                confirmed_findings = [
-                    *state.list_findings(status="confirmed"),
-                    *state.list_findings(status="reported"),
+                raw_candidates = [finding for finding in raw_candidates if finding.id not in unsupported_redirect_ids]
+                reanchored = [
+                    *reanchor_accessibility_findings(raw_candidates, state.diff_summary),
+                    *reanchor_security_detector_duplicates(raw_candidates, state.diff_summary),
+                    *reanchor_quality_detector_duplicates(raw_candidates, state.diff_summary),
                 ]
-                self._events.emit("cross_pr.started")
-                try:
-                    cross_findings = await self._cross_pr.analyze(
-                        run_id=run_id,
-                        state=state,
-                        existing_findings=confirmed_findings,
+                for finding in reanchored:
+                    state.update_finding(finding.id, line=finding.line, category=finding.category)
+                if reanchored:
+                    self._events.emit("anchors.repaired", {"count": len(reanchored)})
+                if unsupported_redirects:
+                    self._events.emit("anchors.rejected", {"count": len(unsupported_redirects)})
+                candidates, dropped_ids = self._verifier.verify(raw_candidates)
+                for fid in dropped_ids:
+                    state.update_finding(
+                        fid, status="false_positive", verified_by="verifier", verify_reason="重复/低置信，已合并"
                     )
-                    existing_cross_keys = {finding_identity(finding) for finding in state.list_findings()}
-                    accepted_cross_findings = []
-                    for f in cross_findings:
-                        key = finding_identity(f)
-                        if key in existing_cross_keys:
-                            continue
-                        state.add_finding(f)
-                        existing_cross_keys.add(key)
-                        accepted_cross_findings.append(f)
-                    if accepted_cross_findings:
-                        self._events.emit(
-                            "cross_pr.completed",
-                            {
-                                "cross_pr_findings": len(accepted_cross_findings),
-                            },
-                        )
-                        logger.info(f"Cross-PR: found {len(accepted_cross_findings)} cross-PR issues")
-                    else:
-                        self._events.emit("cross_pr.completed", {"cross_pr_findings": 0})
-                except Exception as e:
-                    logger.error(f"Cross-PR analysis failed: {e}")
-                    self._events.emit("cross_pr.failed", {"error": str(e)})
+                if dropped_ids:
+                    self._events.emit("verifier.completed", {"kept": len(candidates), "merged": len(dropped_ids)})
+                self._audit_finding_stage(state, "verifier")
 
-            # Run the same zero-token root-cause pass over the much smaller
-            # confirmed set.  Some model variants only converge onto a common
-            # causal description during calibration; removing those duplicates
-            # here also avoids repeated Publication Gate calls.
-            confirmed_for_publication = state.list_findings(status="confirmed")
-            self._audit_finding_stage(state, "calibration-and-escalation")
-            if confirmed_for_publication:
-                self._apply_root_cause_clustering(
-                    confirmed_for_publication,
-                    state,
-                    phase="pre-publication",
+                # Remove generic "missing tests/docs" advice before the escalation
+                # split.  This deterministic evidence gate avoids spending an
+                # agentic tool loop on findings that cannot become actionable.
+                candidates, actionability_rejected = apply_actionability_gate(candidates, state.diff_summary)
+                for finding in actionability_rejected:
+                    state.update_finding(
+                        finding.id,
+                        status="false_positive",
+                        verified_by=finding.verified_by,
+                        verify_reason=finding.verify_reason,
+                    )
+                if actionability_rejected:
+                    self._events.emit(
+                        "actionability.completed",
+                        {"kept": len(candidates), "filtered": len(actionability_rejected)},
+                    )
+
+                # Apply zero-token static proofs before fuzzy findings reach escalation.
+                # Escalation and calibration are exclusive paths, so leaving this gate
+                # inside the calibrator lets provably-safe findings bypass it.
+                candidates, code_evidence_rejected = apply_code_evidence_gate(
+                    candidates,
+                    state.diff_summary,
                 )
+                for finding in code_evidence_rejected:
+                    state.update_finding(
+                        finding.id,
+                        status="false_positive",
+                        verified_by=finding.verified_by,
+                        verify_reason=finding.verify_reason,
+                    )
+                if code_evidence_rejected:
+                    self._events.emit(
+                        "code_evidence.completed",
+                        {"kept": len(candidates), "filtered": len(code_evidence_rejected)},
+                    )
 
-            # Publication Policy is independent of the Publication Gate.
-            # Pre-filter (invalid coordinates, generic advice, root-cause
-            # dedup) and post-budget (top-N sort + overflow) run whenever
-            # the policy itself is enabled, regardless of whether the
-            # expensive LLM gate runs.  This lets operators deploy the
-            # policy alone for shadow replay validation.
-            if self._publication_policy.enabled:
-                # Stage 1 — model-agnostic pre-filter.  Trims invalid
-                # coordinates, generic advice and cross-reviewer duplicates
-                # from the confirmed set so the expensive Publication Gate
-                # runs over fewer, higher-quality candidates.
-                self._run_publication_policy_pre(state)
-            publication_gate_stats: TriageStats | None = None
-            if self._publication_gate_enabled:
-                publication_gate_stats = await self._run_publication_gate(state)
-            if self._publication_policy.enabled:
-                # Stage 2 — final sort + budget.  Applies a deterministic
-                # ranking + ``max_comments`` cap plus a bounded
-                # ``high_risk_overflow`` for detector-backed error findings.
-                self._run_publication_policy_post(state)
+                # Phase 2.6: collapse duplicate descriptions before any expensive
+                # evidence or calibration calls.
+                candidates = self._apply_root_cause_clustering(candidates, state)
 
-            publication_dedup_stats = self._apply_publication_global_dedup(
-                state,
-                phase="normal-publication",
-            )
-            self._audit_finding_stage(state, "publication")
+                # V3: Evidence verification (after deterministic gates, before escalation/calibration)
+                if self._v3_enabled and self._v3_evidence_mode != "off":
+                    candidates = await self._run_v3_evidence_verification(candidates, state, run_id)
+
+                # Phase 3.5/4: split candidates — trace/uncertain findings → Escalation
+                # (agentic verify, verdict is FINAL); the rest → Dynamic Calibration. Mutually
+                # exclusive, so a finding is judged once and escalation verdicts are never
+                # overwritten by the calibrator's security auto-confirm.
+                esc_set: list[Finding] = []
+                calib_set: list[Finding] = []
+                if candidates and self._escalation_enabled:
+                    if self._escalation_reviewer is None:
+                        esc_llm = self._escalation_llm_raw
+                        if self._db:
+                            esc_llm = TrackedChatLLM(inner=esc_llm, ctx=self._token_ctx, agent_name="escalation")
+                        self._escalation_reviewer = EscalationReviewer(
+                            llm=esc_llm,
+                            gateway=self._gateway,
+                            max_steps=self._escalation_max_steps,
+                            max_tokens=self._escalation_max_tokens,
+                            confidence_min=self._escalation_confidence_min,
+                            confidence_max=self._escalation_confidence_max,
+                            event_bus=self._events,
+                        )
+                    for f in candidates:
+                        bucket = (
+                            esc_set
+                            if _should_escalate_finding(
+                                f, self._escalation_confidence_min, self._escalation_confidence_max
+                            )
+                            else calib_set
+                        )
+                        bucket.append(f)
+                else:
+                    calib_set = list(candidates)
+
+                if esc_set:
+                    self._events.emit("escalation.started", {"candidate_count": len(esc_set)})
+                    escalated = await self._escalation_reviewer.escalate_batch(esc_set, state)
+                    for f in escalated:
+                        if f.status in ("confirmed", "false_positive"):
+                            state.update_finding(
+                                f.id, status=f.status, verified_by=f.verified_by, verify_reason=f.verify_reason
+                            )
+                    self._events.emit(
+                        "escalation.completed",
+                        {
+                            "confirmed": len([f for f in escalated if f.status == "confirmed"]),
+                            "filtered": len([f for f in escalated if f.status == "false_positive"]),
+                        },
+                    )
+
+                if calib_set:
+                    self._events.emit("calibration.started", {"candidate_count": len(calib_set)})
+                    wiki_pages = state.impact_manifest.get("wiki_pages", [])
+                    calibration_context = (
+                        render_impact_manifest(
+                            {
+                                "version": state.impact_manifest.get("version", 1),
+                                "files": [],
+                                "references": [],
+                                "historical_graph": [],
+                                "risk_signals": [],
+                                "wiki_pages": wiki_pages,
+                                "coverage_gap": state.impact_manifest.get("coverage_gap", {}),
+                            },
+                            max_chars=3_000,
+                        )
+                        if wiki_pages
+                        else ""
+                    )
+                    calibrated = await self._calibrator.calibrate(
+                        calib_set,
+                        state.diff_summary,
+                        context_evidence=calibration_context,
+                    )
+                    for f in calibrated:
+                        if f.status == "confirmed":
+                            state.update_finding(
+                                f.id, status="confirmed", verified_by=f.verified_by, verify_reason=f.verify_reason
+                            )
+                        elif f.status == "false_positive":
+                            state.update_finding(
+                                f.id, status="false_positive", verified_by=f.verified_by, verify_reason=f.verify_reason
+                            )
+                    confirmed_count = len([f for f in calibrated if f.status == "confirmed"])
+                    filtered_count = len([f for f in calibrated if f.status == "false_positive"])
+                    self._events.emit(
+                        "calibration.completed",
+                        {"confirmed": confirmed_count, "filtered": filtered_count},
+                    )
+
+                # Phase 3.5: Cross-PR Analysis
+                if self._cross_pr:
+                    # A retry rehydrates already-delivered Phase-0 findings as
+                    # ``reported``. They still need to seed graph provenance under
+                    # the run that is about to complete, but must not be commented
+                    # a second time.
+                    confirmed_findings = [
+                        *state.list_findings(status="confirmed"),
+                        *state.list_findings(status="reported"),
+                    ]
+                    self._events.emit("cross_pr.started")
+                    try:
+                        cross_findings = await self._cross_pr.analyze(
+                            run_id=run_id,
+                            state=state,
+                            existing_findings=confirmed_findings,
+                        )
+                        existing_cross_keys = {finding_identity(finding) for finding in state.list_findings()}
+                        accepted_cross_findings = []
+                        for f in cross_findings:
+                            key = finding_identity(f)
+                            if key in existing_cross_keys:
+                                continue
+                            state.add_finding(f)
+                            existing_cross_keys.add(key)
+                            accepted_cross_findings.append(f)
+                        if accepted_cross_findings:
+                            self._events.emit(
+                                "cross_pr.completed",
+                                {
+                                    "cross_pr_findings": len(accepted_cross_findings),
+                                },
+                            )
+                            logger.info(f"Cross-PR: found {len(accepted_cross_findings)} cross-PR issues")
+                        else:
+                            self._events.emit("cross_pr.completed", {"cross_pr_findings": 0})
+                    except Exception as e:
+                        logger.error(f"Cross-PR analysis failed: {e}")
+                        self._events.emit("cross_pr.failed", {"error": str(e)})
+
+                # Run the same zero-token root-cause pass over the much smaller
+                # confirmed set.  Some model variants only converge onto a common
+                # causal description during calibration; removing those duplicates
+                # here also avoids repeated Publication Gate calls.
+                confirmed_for_publication = state.list_findings(status="confirmed")
+                self._audit_finding_stage(state, "calibration-and-escalation")
+                if confirmed_for_publication:
+                    self._apply_root_cause_clustering(
+                        confirmed_for_publication,
+                        state,
+                        phase="pre-publication",
+                    )
+
+                # Publication Policy is independent of the Publication Gate.
+                # Pre-filter (invalid coordinates, generic advice, root-cause
+                # dedup) and post-budget (top-N sort + overflow) run whenever
+                # the policy itself is enabled, regardless of whether the
+                # expensive LLM gate runs.  This lets operators deploy the
+                # policy alone for shadow replay validation.
+                if self._publication_policy.enabled:
+                    # Stage 1 — model-agnostic pre-filter.  Trims invalid
+                    # coordinates, generic advice and cross-reviewer duplicates
+                    # from the confirmed set so the expensive Publication Gate
+                    # runs over fewer, higher-quality candidates.
+                    self._run_publication_policy_pre(state)
+                publication_gate_stats: TriageStats | None = None
+                if self._publication_gate_enabled:
+                    publication_gate_stats = await self._run_publication_gate(state)
+                if self._publication_policy.enabled:
+                    # Stage 2 — final sort + budget.  Applies a deterministic
+                    # ranking + ``max_comments`` cap plus a bounded
+                    # ``high_risk_overflow`` for detector-backed error findings.
+                    self._run_publication_policy_post(state)
+
+                publication_dedup_stats = self._apply_publication_global_dedup(
+                    state,
+                    phase="normal-publication",
+                )
+                self._audit_finding_stage(state, "publication")
 
             # Persist all findings to DB
             if self._db:
@@ -1566,6 +1587,15 @@ class Orchestrator:
                 "publication_global_dedup": publication_dedup_stats,
             }
             if self._discovery_config.enabled:
+                summary["duplicates"] = len(state.list_findings(status="duplicate"))
+                summary["withheld"] = len(state.list_findings(status="withheld"))
+                summary["candidate_pipeline"] = {
+                    "policy": CANDIDATE_POLICY,
+                    "outcomes": {
+                        outcome: sum(f.assessment.get("outcome") == outcome for f in state.findings.values())
+                        for outcome in ("confirmed", "refuted", "needs_evidence", "error", "duplicate", "withheld")
+                    },
+                }
                 summary["discovery"] = {
                     "strategy": DISCOVERY_STRATEGY,
                     "tasks": len(discovery_outcomes),
@@ -1616,6 +1646,12 @@ class Orchestrator:
                 delivery_failures=comment_result.transient_failures,
                 delivery_errors=delivery_errors,
                 delivery_retryable=comment_result.retryable,
+                protocol_version=2 if self._discovery_config.enabled else 1,
+                investigation_failures=(
+                    sum(f.assessment.get("outcome") in {"needs_evidence", "error"} for f in state.findings.values())
+                    if self._discovery_config.enabled
+                    else 0
+                ),
             )
 
             # Failed tasks, Planner/provider outages, and transient delivery
@@ -1662,6 +1698,92 @@ class Orchestrator:
                 ],
             },
         )
+
+    async def _run_v51_evidence_pipeline(self, state: StateStore, run_id: str) -> tuple[TriageStats, dict]:
+        """One evidence-bearing independent decision, then publication policy.
+
+        The legacy verifier/calibrator/escalation/triage stack remains frozen
+        for baseline comparison. It cannot silently replace this contract.
+        """
+        stats = TriageStats()
+        started = time.monotonic()
+        eligible = []
+        for finding in state.list_findings():
+            if finding.status not in {"candidate", "confirmed", "reported"}:
+                continue
+            if not finding.evidence:
+                finding.evidence = packet_for(finding, state, origin="detector-or-legacy-reviewer")
+            try:
+                check_packet(finding, state)
+            except ValueError as error:
+                if finding.status == "reported":
+                    raise ValueError("reported candidate evidence is no longer valid") from error
+                finding.status = "candidate"
+                finding.verified_by = CANDIDATE_POLICY
+                finding.verify_reason = str(error)
+                finding.assessment = decision_for(finding, "error", "handoff", str(error))
+                state.update_finding(finding.id, **{k: v for k, v in finding.to_dict().items() if k != "id"})
+                continue
+            eligible.append(finding)
+        kept, duplicates = consolidate_candidates(eligible, state)
+        for finding in [*kept, *duplicates]:
+            if finding.status != "reported":
+                state.update_finding(finding.id, **{k: v for k, v in finding.to_dict().items() if k != "id"})
+        candidates = [f for f in kept if f.status != "reported"]
+        stats.dedup_input = len(eligible)
+        stats.dedup_collapsed = len(duplicates)
+        stats.dedup_output = len(candidates)
+        # Actionability is a publication policy, not a disproof of the claim.
+        candidates, withheld = apply_actionability_gate(candidates, state.diff_summary)
+        for finding in withheld:
+            finding.status = "withheld"
+            finding.assessment = decision_for(finding, "withheld", "actionability", finding.verify_reason)
+        candidates, refuted = apply_code_evidence_gate(candidates, state.diff_summary)
+        for finding in refuted:
+            finding.assessment = decision_for(finding, "refuted", "deterministic-code-proof", finding.verify_reason)
+        for finding in [*withheld, *refuted]:
+            state.update_finding(finding.id, **{k: v for k, v in finding.to_dict().items() if k != "id"})
+        # Make the handoff durable before the first independent model request.
+        if self._db:
+            for finding in state.findings.values():
+                await self._db.insert_finding(run_id, finding.to_dict())
+        gate_llm = self._publication_gate_llm_raw
+        if self._db:
+            gate_llm = TrackedChatLLM(inner=gate_llm, ctx=self._token_ctx, agent_name="publication_gate")
+        verifier = CandidateVerifier(
+            gate_llm,
+            self._gateway,
+            self._discovery_config,
+            db=self._db,
+            run_id=run_id,
+            events=self._events,
+        )
+        self._events.emit("candidate_pipeline.started", {"policy": CANDIDATE_POLICY, "candidates": len(candidates)})
+        results = await verifier.verify_batch(candidates, state, concurrency=min(3, self._publication_gate_concurrency))
+        stats.agentic_attempted = len(results)
+        for finding in results:
+            outcome = finding.assessment["outcome"]
+            stats.agentic_confirmed += int(outcome == "confirmed")
+            stats.agentic_filtered += int(outcome == "refuted")
+            stats.agentic_inconclusive += int(outcome in {"needs_evidence", "error"})
+            stats.provider_errors += int(outcome == "error")
+            if outcome == "error":
+                stats.errors.append(f"Independent verification paused for {finding.id}; explicit recovery required.")
+            state.update_finding(finding.id, **{k: v for k, v in finding.to_dict().items() if k != "id"})
+            if self._db:
+                await self._db.insert_finding(run_id, finding.to_dict())
+        if self._publication_policy.enabled:
+            self._run_publication_policy_post(state)
+        self._audit_finding_stage(state, "v51-evidence-verification")
+        stats.duration_ms = int((time.monotonic() - started) * 1000)
+        dedup = {
+            "reported_input": sum(f.status == "reported" for f in eligible),
+            "pending_input": len(eligible),
+            "collapsed": len(duplicates),
+            "pending_output": len(state.list_findings(status="confirmed")),
+        }
+        self._events.emit("candidate_pipeline.completed", {"policy": CANDIDATE_POLICY, **stats.to_dict()})
+        return stats, dedup
 
     def _apply_root_cause_clustering(
         self,
@@ -1918,11 +2040,21 @@ class Orchestrator:
             if finding.status == "reported":
                 continue
             try:
+                reason = format_verify_reason(decision, finding)
+                if self._discovery_config.enabled:
+                    state.update_finding(
+                        finding.id,
+                        status="withheld",
+                        verified_by="publication-policy",
+                        verify_reason=reason,
+                        assessment=decision_for(finding, "withheld", "publication-policy", reason),
+                    )
+                    continue
                 state.update_finding(
                     finding.id,
                     status="false_positive",
                     verified_by="publication-policy",
-                    verify_reason=format_verify_reason(decision, finding),
+                    verify_reason=reason,
                 )
             except Exception as exc:  # pragma: no cover - defensive
                 logger.warning(
@@ -3306,6 +3438,8 @@ class Orchestrator:
                         status=fd.get("status", "candidate"),
                         verified_by=fd.get("verified_by", ""),
                         verify_reason=fd.get("verify_reason", ""),
+                        evidence=fd.get("evidence", {}),
+                        assessment=fd.get("assessment", {}),
                     )
                 )
             except Exception as e:
@@ -3408,15 +3542,23 @@ class Orchestrator:
                         )
 
             for finding_id, (verified_by, reason) in permanent.items():
-                state.update_finding(
-                    finding_id,
-                    status="false_positive",
-                    verified_by=verified_by,
-                    verify_reason=reason,
-                )
+                status = "withheld" if self._discovery_config.enabled else "false_positive"
+                updates = {"status": status, "verified_by": verified_by, "verify_reason": reason}
+                if self._discovery_config.enabled:
+                    updates["assessment"] = decision_for(findings_by_id[finding_id], "withheld", "delivery", reason)
+                state.update_finding(finding_id, **updates)
                 if self._db:
                     try:
-                        await self._db.update_finding_status(finding_id, "false_positive", verified_by)
+                        if self._discovery_config.enabled:
+                            await self._db.update_finding_status(
+                                finding_id,
+                                status,
+                                verified_by,
+                                verify_reason=reason,
+                                assessment=state.get_finding(finding_id).assessment,
+                            )
+                        else:
+                            await self._db.update_finding_status(finding_id, status, verified_by)
                     except Exception as exc:
                         logger.error(
                             "Permanent comment rejection recorded in memory but DB update failed for %s: %s",
@@ -3430,6 +3572,16 @@ class Orchestrator:
                 transient_failures=len(transient_ids),
                 errors=tuple(errors),
             )
+
+        if self._discovery_config.enabled:
+            for finding in findings:
+                try:
+                    check_approval(finding, state)
+                except ValueError as error:
+                    mark_permanent(finding, str(error), "publication-binding")
+            findings = [f for f in findings if f.id not in permanent]
+            if not findings:
+                return await finalize()
 
         try:
             await self._gateway.ensure_file_diffs(state)

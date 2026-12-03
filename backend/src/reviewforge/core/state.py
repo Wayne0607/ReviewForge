@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, field_validator
 
+from reviewforge.core.candidate_evidence import CandidateDecision, EvidencePacket
 from reviewforge.core.change_manifest import FileChange
 
 if TYPE_CHECKING:
@@ -39,9 +40,23 @@ class FindingSchema(BaseModel):
     suggestion: str = Field(default="")
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     reviewer: str = Field(default="")
-    status: str = Field(default="candidate", pattern="^(candidate|confirmed|false_positive|reported)$")
+    status: str = Field(
+        default="candidate", pattern="^(candidate|confirmed|false_positive|reported|duplicate|withheld)$"
+    )
     verified_by: str = Field(default="")
     verify_reason: str = Field(default="", max_length=FINDING_VERIFY_REASON_MAX_LENGTH)
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    assessment: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("evidence")
+    @classmethod
+    def validate_evidence(cls, value: dict) -> dict:
+        return EvidencePacket.model_validate(value).model_dump() if value else {}
+
+    @field_validator("assessment")
+    @classmethod
+    def validate_assessment(cls, value: dict) -> dict:
+        return CandidateDecision.model_validate(value).model_dump() if value else {}
 
     @field_validator("verify_reason", mode="before")
     @classmethod
@@ -88,6 +103,8 @@ class Finding:
     status: str = "candidate"
     verified_by: str = ""
     verify_reason: str = ""
+    evidence: dict[str, Any] = field(default_factory=dict)
+    assessment: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         validated = FindingSchema(
@@ -103,6 +120,8 @@ class Finding:
             status=self.status,
             verified_by=self.verified_by,
             verify_reason=self.verify_reason,
+            evidence=self.evidence,
+            assessment=self.assessment,
         )
         # Pydantic may legitimately coerce provider output (for example,
         # ``"123"`` to line 123). Persist those normalized values instead of
@@ -124,6 +143,8 @@ class Finding:
             "status": self.status,
             "verified_by": self.verified_by,
             "verify_reason": self.verify_reason,
+            "evidence": copy.deepcopy(self.evidence),
+            "assessment": copy.deepcopy(self.assessment),
         }
 
 

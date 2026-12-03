@@ -29,9 +29,20 @@ class DiscoveryConfig:
     context_chars: int = 24000
     max_relations: int = 4
     supplemental: bool = True
+    verification_max_steps: int = 6
+    verification_max_tokens: int = 40000
+    verification_context_chars: int = 16000
 
     def __post_init__(self) -> None:
-        for name in ("max_steps", "max_tokens", "context_chars", "max_relations"):
+        for name in (
+            "max_steps",
+            "max_tokens",
+            "context_chars",
+            "max_relations",
+            "verification_max_steps",
+            "verification_max_tokens",
+            "verification_context_chars",
+        ):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"discovery.{name} must be a positive integer")
         if type(self.enabled) is not bool or type(self.supplemental) is not bool:

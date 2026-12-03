@@ -11,6 +11,8 @@ const STATUS_MAP = {
   false_positive: { label: '误报', cls: 'badge-gray' },
   candidate: { label: '待验证', cls: 'badge-warning' },
   reported: { label: '已评论', cls: 'badge-info' },
+  duplicate: { label: '已合并', cls: 'badge-gray' },
+  withheld: { label: '暂不发布', cls: 'badge-warning' },
 }
 
 export default function FindingBadge({ finding }: { finding: Finding }) {

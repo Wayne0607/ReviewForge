@@ -3488,9 +3488,10 @@ class Orchestrator:
         Coordinates are checked against the visible RIGHT side of the PR patch
         before making a write request. GitHub validation failures are then
         isolated by splitting the affected batch, so one rejected coordinate
-        cannot discard otherwise valid comments. Permanent coordinate failures
-        are retired as false positives; operational failures remain confirmed
-        and make the containing run retryable.
+        cannot discard otherwise valid comments. v5.1 requires an approval for
+        the exact candidate revision and withholds permanent delivery failures;
+        legacy retires them as false positives. Operational failures remain
+        confirmed and make the containing run retryable.
         """
 
         if not findings:
@@ -3576,14 +3577,18 @@ class Orchestrator:
                 errors=tuple(errors),
             )
 
+        # Keep the identity map for final dispositions. Every operation that can
+        # produce an external payload uses the same deduplicated eligible set;
+        # neither the original input nor that map can restore a rejected item.
+        eligible_findings = list(findings_by_id.values())
         if self._discovery_config.enabled:
-            for finding in findings:
+            for finding in eligible_findings:
                 try:
                     check_approval(finding, state)
                 except ValueError as error:
                     mark_permanent(finding, str(error), "publication-binding")
-            findings = [f for f in findings if f.id not in permanent]
-            if not findings:
+            eligible_findings = [f for f in eligible_findings if f.id not in permanent]
+            if not eligible_findings:
                 return await finalize()
 
         try:
@@ -3592,14 +3597,14 @@ class Orchestrator:
             message = f"Unable to load PR patches for comment prevalidation: {exc}"
             logger.error(message)
             mark_transient(
-                [(finding, {}) for finding in findings_by_id.values()],
+                [(finding, {}) for finding in eligible_findings],
                 message,
             )
             return await finalize()
 
         right_lines_by_file: dict[str, set[int]] = {}
         patch_errors: dict[str, str] = {}
-        unique_files = {finding.file for finding in findings if finding.line > 0}
+        unique_files = {finding.file for finding in eligible_findings if finding.line > 0}
         for file_path in unique_files:
             patch = (state.file_diffs or {}).get(file_path)
             if patch is None:
@@ -3628,7 +3633,7 @@ class Orchestrator:
             right_lines_by_file[file_path] = {line for line, _content in mapped_right_lines}
 
         pending: list[tuple[Finding, dict[str, Any]]] = []
-        for finding in findings_by_id.values():
+        for finding in eligible_findings:
             if finding.line <= 0:
                 logger.warning(
                     "Comment prevalidation rejected %s: invalid RIGHT line %d",

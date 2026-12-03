@@ -561,6 +561,63 @@ async def test_external_comment_boundary_rejects_changed_approved_revision(mutat
     assert s.get_finding(result.id).assessment["outcome"] == "withheld"
 
 
+@pytest.mark.parametrize("delivery_error", [None, "patch", "write"])
+@pytest.mark.parametrize("include_reported", [False, True])
+async def test_mixed_approval_batch_preserves_eligibility_and_dispositions(delivery_error, include_reported, db):
+    s = state()
+    approved = await CandidateVerifier(Model([verdict()]), Gateway(), DiscoveryConfig(enabled=True)).verify(
+        candidate(s), s
+    )
+    changed = copy.deepcopy(approved)
+    changed.id = "changed-after-approval"
+    changed.message += " and a broader unsupported claim"
+    reported = copy.deepcopy(changed)
+    reported.id, reported.status = "already-reported", "reported"
+    for finding in (approved, changed, reported):
+        s.add_finding(finding)
+        await db.insert_finding("run", finding.to_dict())
+    s.file_diffs = {"caller.py": "@@ -0,0 +1,3 @@\n+first\n+second\n+third"}
+    gateway, model = Gateway(), Model([])
+    gateway.ensure_file_diffs = AsyncMock(
+        side_effect=RuntimeError("patch unavailable") if delivery_error == "patch" else None
+    )
+    gateway.invoke = AsyncMock(
+        return_value={"delivered_indexes": [0], "failures": []},
+        side_effect=RuntimeError("network unavailable") if delivery_error == "write" else None,
+    )
+    orch = Orchestrator(
+        registry=build_registry(),
+        gateway=gateway,
+        event_bus=EventBus(),
+        planner_llm=model,
+        reviewer_llm=model,
+        calibrator_llm=model,
+        discovery_config=DiscoveryConfig(enabled=True),
+        db=db,
+    )
+    inputs = [changed, *([reported] if include_reported else []), approved, changed]
+    result = await orch._post_comments(inputs, s)
+    assert result.reported == int(delivery_error is None)
+    assert result.permanent_rejections == 1
+    assert result.transient_failures == int(delivery_error is not None)
+    if delivery_error == "patch":
+        gateway.invoke.assert_not_awaited()
+    else:
+        gateway.invoke.assert_awaited_once()
+        args = gateway.invoke.await_args.args
+        assert args[0] == "post_review"
+        assert args[1]["comments"] == [
+            {"file_path": approved.file, "line": approved.line, "body": orch._format_comment(approved)}
+        ]
+    rows = {row["id"]: row for row in await db.get_findings(run_id="run")}
+    for read in (lambda identity: s.get_finding(identity).to_dict(), rows.__getitem__):
+        assert read(approved.id)["status"] == ("reported" if delivery_error is None else "confirmed")
+        assert read(changed.id)["status"] == "withheld"
+        assert read(changed.id)["verified_by"] == "publication-binding"
+        assert read(reported.id)["status"] == "reported"
+    assert not model.calls
+
+
 async def test_deterministic_ingestion_also_preserves_distinct_claims_at_one_coordinate(monkeypatch):
     first = Finding(file="caller.py", line=3, category="correctness", message="incorrect argument binding")
     second = replace(first, message="resource lifetime ends before consumption")

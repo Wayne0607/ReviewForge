@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from reviewforge.core.candidate_evidence import digest
 from reviewforge.core.change_manifest import valid_path
-from reviewforge.engine.discovery_context import _definitions, source_record
+from reviewforge.engine.discovery_context import source_record
 
 
 class GitSnapshot:
@@ -170,22 +170,47 @@ class GitSnapshot:
             size += len(row)
         return {"navigation_only": True, "diff": "".join(selected), "omitted_lines": len(rows) - len(selected), **extra}
 
-    def search(self, pattern: str, file_glob: str = "*", side: str = "head") -> dict:
-        if not pattern or len(pattern) > 160 or side not in {"base", "head"}:
+    def search(
+        self, pattern: str, file_glob: str = "*", side: str = "head", mode: str = "literal", offset: int = 0
+    ) -> dict:
+        if (
+            not pattern
+            or len(pattern) > 160
+            or side not in {"base", "head"}
+            or mode not in {"literal", "regex"}
+            or type(offset) is not int
+            or not 0 <= offset <= 10000
+        ):
             raise ValueError("search needs a nonempty bounded literal pattern and fixed side")
         commit = self.base if side == "base" else self.head
         # Git scans immutable objects once. Do not spawn git-show for every
         # repository path or cache entire repositories merely to locate a name.
         try:
-            raw = self.git("grep", "--no-textconv", "-I", "-n", "-z", "-F", "-m", "40", "-e", pattern, commit, "--")
+            raw = self.git(
+                "grep",
+                "--no-textconv",
+                "-I",
+                "-n",
+                "-z",
+                "-F" if mode == "literal" else "-E",
+                "-m",
+                "40",
+                "-e",
+                pattern,
+                commit,
+                "--",
+            )
         except subprocess.CalledProcessError as error:
             if error.returncode != 1:
-                raise
+                raise ValueError("search failed; regex mode uses Git extended regular expressions") from error
             raw = b""
-        matches, omitted = [], 0
+        matches, omitted, skipped = [], 0, 0
         for hit in re.finditer(rb"([^\x00]+)\x00(\d+)\x00([^\n]*)\n?", raw):
             path = hit[1].decode("utf-8").removeprefix(commit + ":")
             if not fnmatch.fnmatchcase(path, file_glob):
+                continue
+            if skipped < offset:
+                skipped += 1
                 continue
             if len(matches) >= 40:
                 omitted += 1
@@ -198,6 +223,9 @@ class GitSnapshot:
             "side": side,
             "sha": commit,
             "pattern": pattern,
+            "mode": mode,
+            "offset": offset,
+            "next_offset": offset + len(matches) if omitted else None,
             "glob": file_glob,
             "matches": matches,
             "omitted_returned_matches": omitted,
@@ -207,36 +235,19 @@ class GitSnapshot:
             "Narrow the glob when ambiguous.",
         }
 
-    def related(self, symbol: str, question: str, file_glob: str = "*") -> dict:
-        if not question.strip():
-            raise ValueError("related lookup needs the concrete fact to investigate")
-        search = self.search(symbol, file_glob)
-        sources, omitted, scopes, failures = {}, [], [], []
-        for hit in search["matches"]:
-            if len(sources) >= 3:
-                omitted.append(hit)
-                continue
-            try:
-                raw = self.text(hit["path"])
-                owners = [
-                    s for s in _definitions(raw, hit["path"]) if s.end_line and s.line <= hit["line"] <= s.end_line
-                ]
-                owner = min(owners, key=lambda s: s.end_line - (s.start_line or s.line)) if owners else None
-                start = (owner.start_line or owner.line) if owner else max(1, hit["line"] - 5)
-                end = owner.end_line if owner else hit["line"] + 15
-                source = self.read(hit["path"], "head", start, min(end, len(raw.splitlines())))
-                sources.update(source["sources"])
-                scopes.append({"path": hit["path"], **source["read_scope"]})
-            except (ValueError, UnicodeError, subprocess.SubprocessError) as error:
-                failures.append({"path": hit["path"], "error": str(error)[:300]})
-        return {
-            "question": question,
-            "navigation": search,
-            "sources": sources,
-            "read_scopes": scopes,
-            "failures": failures,
-            "omitted": len(omitted),
-        }
+    def related(
+        self,
+        symbol: str,
+        question: str,
+        file_glob: str = "*",
+        side: str = "head",
+        relation: str = "references",
+        anchor_path: str = "",
+        offset: int = 0,
+    ) -> dict:
+        from reviewforge.pi_host.relationships import related
+
+        return related(self, symbol, question, file_glob, side, relation, anchor_path, offset)
 
     def manifest(self) -> dict:
         return {

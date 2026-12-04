@@ -14,7 +14,7 @@ const root = fileURLToPath(new URL("../../", import.meta.url));
 const python = process.env.REVIEWFORGE_TEST_PYTHON ?? "python";
 const policy = { model: MODEL, endpoint: ENDPOINT, max_requests: 48, max_tokens: 320000, max_output_tokens: 2048, sdk: "1.7.0-test" };
 
-async function fixture() {
+async function fixture(extraPolicy: Record<string, unknown> = {}) {
   const directory = await mkdtemp(join(tmpdir(), "reviewforge-pi-"));
   const git = (...args: string[]) => execFileSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd: directory, encoding: "utf8" }).trim();
   git("init", "-q");
@@ -29,14 +29,14 @@ async function fixture() {
   const stateDir = join(directory, "state");
   const createHost = async () => {
     const host = new HostClient(python, resolve(root, "backend/src"));
-    await host.call("initialize", { repo: directory, base, head, repo_name: "fixture/repo", state_dir: stateDir, policy });
+    await host.call("initialize", { repo: directory, base, head, repo_name: "fixture/repo", state_dir: stateDir, policy: { ...policy, ...extraPolicy } });
     return host;
   };
   return { directory, stateDir, createHost, base, head };
 }
 
 const call = (id: string, name: string, args: Record<string, any>) => ({ type: "toolCall" as const, id, name, arguments: args });
-function scripted(answers: Array<(context: any) => any[]>, requests: any[]): ProviderStream {
+function scripted(answers: Array<(context: any) => any[]>, requests: any[], inputTokens = 900): ProviderStream {
   return ((model, context, options) => {
     requests.push(structuredClone(context));
     const next = answers.shift();
@@ -45,7 +45,7 @@ function scripted(answers: Array<(context: any) => any[]>, requests: any[]): Pro
     const message: AssistantMessage = {
       role: "assistant", api: model.api, provider: model.provider, model: model.id,
       content, stopReason: content.some((c) => c.type === "toolCall") ? "toolUse" : "stop", timestamp: Date.now(),
-      usage: { input: 900, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 1000,
+      usage: { input: inputTokens, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: inputTokens + 100,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
     };
     const stream = createAssistantMessageEventStream();
@@ -94,15 +94,19 @@ test("full Coding Agent performs discovery, independent verification and zero-re
           evidence_ids: Object.keys(originals),
         })];
       },
-      () => [call("finish", "finish_review", { summary: "已比较变更与调用契约。", gaps: [] })],
       (context) => {
         assert(!JSON.stringify(context).includes("已比较变更与调用契约"), "verifier inherited discovery reasoning");
         assert(!context.messages.flatMap((m: any) => m.role === "system" ? m.toolsAdded ?? [] : []).some((t: any) => t.name === "submit_candidate"));
         const originals = records(context);
         return [call("verdict", "record_verdict", {
           outcome: "confirmed", reason: "双侧原文证实原加法被改成减法，导致调用结果错误。",
+          approved_comment: "正数输入现在得到错误的减法结果。",
           citations: Object.keys(originals).map((source_id) => ({ source_id, start_line: 2, end_line: 2 })), missing_evidence: [],
         })];
+      },
+      (context) => {
+        assert(JSON.stringify(context).includes("Independent verdict navigation"));
+        return [call("finish", "finish_review", { summary: "已比较变更与调用契约。", gaps: [] })];
       },
     ], requests),
   };
@@ -128,6 +132,66 @@ test("full Coding Agent performs discovery, independent verification and zero-re
   } finally { await host.close(); }
   assert.deepEqual(await readFile(join(f.stateDir, "review.sqlite")), before);
   assert.equal((await stat(join(f.stateDir, "result.json"))).mtimeMs, reportBefore.mtimeMs);
+});
+
+test("independent revision feedback corrects the same candidate before discovery finishes", async () => {
+  const f = await fixture();
+  const host = await f.createHost();
+  const requests: any[] = [];
+  let candidateId = "";
+  const corrected = "输入1现在返回0，原先返回2。";
+  try {
+    const result = await runReview(host, {
+      stateDir: f.stateDir, apiKey: "offline", maxOutputTokens: 2048, thinkingLevel: "off",
+      providerStream: scripted([
+        () => [call("read", "read_source", { path: "app.py" })],
+        (context) => [call("candidate", "submit_candidate", { candidate: { file: "app.py", line: 2, severity: "warning", category: "correctness", message: "所有正数都得到负数。" }, evidence_ids: Object.keys(records(context)) })],
+        (context) => {
+          const initial = JSON.parse(context.messages.find((m: any) => m.role === "user").content[0].text);
+          candidateId = initial.claim.id;
+          assert(!JSON.stringify(context).includes("verification_feedback"));
+          return [call("correct", "record_verdict", { outcome: "revise", reason: "输入1返回0；原稿不能声称所有正数均变负数。", citations: Object.keys(records(context)).map((source_id) => ({ source_id, start_line: 2, end_line: 2 })), missing_evidence: [] })];
+        },
+        (context) => {
+          assert(JSON.stringify(context).includes("原稿不能声称所有正数"));
+          return [call("revise", "revise_candidate", { candidate_id: candidateId, revision: 1, reason: "修正算例", candidate: { file: "app.py", line: 2, severity: "warning", category: "correctness", message: corrected }, evidence_ids: Object.keys(records(context)) })];
+        },
+        (context) => [call("approve", "record_verdict", { outcome: "confirmed", approved_comment: corrected, reason: "原文支持修正后的具体算例。", citations: Object.keys(records(context)).map((source_id) => ({ source_id, start_line: 2, end_line: 2 })), missing_evidence: [] })],
+        () => [call("finish", "finish_review", { summary: "改稿经独立批准", gaps: [] })],
+      ], requests),
+    });
+    assert.equal(result.status, "completed", JSON.stringify(result));
+    assert.equal(result.review_comments[0].id, candidateId);
+    assert.equal(result.review_comments[0].body, corrected);
+    assert.equal(result.sessions.length, 3);
+    assert.equal(requests.length, 6);
+  } finally { await host.close(); }
+});
+
+test("native compaction is receipted and creates a durable source-exposure epoch", async () => {
+  const f = await fixture({ max_tokens: 10000000 });
+  const host = await f.createHost();
+  const requests: any[] = [];
+  const main = scripted([
+    () => [{ type: "text", text: "investigation context ".repeat(7000) }, call("read", "read_source", { path: "app.py" })],
+    () => [call("finish", "finish_review", { summary: "压缩后结束", gaps: [] })],
+  ], requests, 30000);
+  const provider: ProviderStream = ((model, context, options) => {
+    if (JSON.stringify(context).includes("You are a context summarization assistant")) {
+      return scripted([() => [{ type: "text", text: "Changed arithmetic was inspected. No unresolved question. Original IDs must be reread before citation." }]], requests)(model, context, options);
+    }
+    return main(model, context, options);
+  }) as ProviderStream;
+  try {
+    const result = await runReview(host, { stateDir: f.stateDir, apiKey: "offline", maxOutputTokens: 2048, thinkingLevel: "off", contextTargetTokens: 24000, providerStream: provider });
+    assert.equal(result.status, "completed", JSON.stringify(result));
+    const entries = (await readFile(result.sessions[0].file, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    assert(entries.some((entry) => entry.type === "compaction"), "SDK never compacted");
+    assert(requests.some((context) => JSON.stringify(context).includes("You are a context summarization assistant")));
+    assert.equal(result.usage.requests, requests.length, "summary bypassed accounting");
+    const epoch = execFileSync(python, ["-c", "import sqlite3,sys; d=sqlite3.connect(sys.argv[1]); print(d.execute('select max(epoch) from epochs').fetchone()[0])", join(f.stateDir, "review.sqlite")], { encoding: "utf8" }).trim();
+    assert.equal(epoch, "1");
+  } finally { await host.close(); }
 });
 
 test("SDK uses one continuous discovery session and preserves explicit unresolved questions", async () => {
@@ -241,7 +305,7 @@ test("interrupting a review retains saved candidates and starts no later verific
     assert.equal(result.status, "partial");
     assert.equal(result.findings.length, 1);
     assert.equal(result.review_comments.length, 0);
-    assert.equal(result.sessions.length, 1);
+    assert.equal(result.sessions.length, 2);
     assert.equal(requests.length, 3);
   } finally { await host.close(); }
 });

@@ -54,9 +54,9 @@ Windows 使用相应的绝对路径和 `.venv/Scripts/python.exe`。`--preflight
 真实 Git objects，范围文件及 patch 改变也会拒绝接续旧运行。不传清单时仍是普通
 两提交整树比较。
 
-默认整个变更集共享 320,000 tokens、48 次请求，每次最多输出 8,192 tokens；
+默认整个变更集共享 15,000,000 tokens、200 次请求，每次最多输出 32,768 tokens；
 可分别通过 `--max-tokens`、`--max-requests`、`--max-output-tokens` 设置。
-较长推理可用 `--request-timeout-seconds` 调整单次请求超时（默认180秒）；该值
+较长推理可用 `--request-timeout-seconds` 调整单次请求超时（默认900秒）；该值
 也绑定运行。SDK识别的输出上限与实际请求一致，截断原文保留并明确记为partial，
 不自动把缺失判决当成通过。
 额度是含输入历史的累计用量，不是上下文窗口。下一次请求先预估占额；实际超过
@@ -67,7 +67,12 @@ Windows 使用相应的绝对路径和 `.venv/Scripts/python.exe`。`--preflight
 
 ## 核心边界
 
-- Pi 维护一个连续发现会话，每个候选使用一个独立核验会话；不继承主审推理历史。
+- Pi 维护一个连续发现会话，候选在发现工具批次之间及时独立核验；核验不继承主审推理。
+- `save_question` 在切换调查目标时保存问题、进度和下一判别动作，读取自动关联。
+  `read_work` 可分页回查旧查询及原文导航；blocked 保留必要缺口，不冒充已解决。
+- `read_related` 显式指定关系、双侧及起点；名字引用与动态关系仍是近似导航。
+- `revise_candidate` 修订同一候选并使旧批准失效；新稿由新独立会话核验。
+  `record_verdict confirmed` 必须逐字回显批准的正文，较窄结论用 `revise` 退稿。
 - Python 只读固定 Git objects，工作区修改不会改变审查原文。重命名及删除保留双侧路径。
 - Python 提供一份 JSON 工具协议，Pi 装载和后端校验共用，不开放 shell、编辑或发表工具。
 - diff 和搜索是导航。只有原文实际进入本会话的成功请求后才能支持候选或引用；
@@ -76,6 +81,21 @@ Windows 使用相应的绝对路径和 `.venv/Scripts/python.exe`。`--preflight
   未答问题、未核验候选、未知请求和预算停止不能因范围说明而变为 completed。
 - SDK 自动重试及适配器重试关闭。每个物理请求，包括压缩请求，都经过同一计量入口。
   无法确认是否完成的请求保留预占，不自动补发。供应商内部重试不在客户端可见范围内。
+
+`--context-target-tokens` 默认96000，通过 Pi 原生机制提前压缩工作历史；完整原文及
+请求仍保留。摘要只能导航，新压缩周期须重新送达原文后才能引用，不因摘要保留了
+source_id 就自动继承证据资格。压缩也计入共享预算。
+
+`read_dependency` 支持 PyPI、npm、RubyGems 和 Go。精确版本须由固定快照的锁文件
+建立，嵌套项目可指定 `lock_path`。来源按公开校验和验证，Go 对照固定 go.sum；
+归档、完整性元数据和原文摘录独立保存，使用 Pi 专有证据包，不放宽 legacy 的单仓约束。
+
+`run_probe` 只运行具体判别程序，固定输入挂载在 `/work/repo`。无网络、无宿主凭据、
+无 Docker socket、目标只读，设有资源与输出上限。默认探测本地已有的官方 Python、
+Node、Ruby、Go 镜像并冻结其实际 sha256 ID，不自动拉取或使用宿主 shell。
+也可传 `--probe-images /absolute/images.json`，内容为语言到不可变 Docker image ID
+的映射，例如 `{"python":"sha256:..."}`。镜像或版本不适用时须记录缺口；失败与超时
+不自动确认或推翻缺陷。精确程序、输入哈希、运行时和结果回执保存在运行目录。
 
 `state-dir` 包含 `review.sqlite`（权威证据/候选/请求账本）、`sessions/*.jsonl`
 （Pi 原生会话）和 `result.json`（本地结果）。这些文件含仓库原文，应留在私有运行目录。

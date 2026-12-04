@@ -57,7 +57,7 @@
     },
     {
       "name": "search_code",
-      "description": "Search a literal symbol/pattern at a fixed snapshot, returning navigation and explicit omissions.",
+      "description": "Search fixed originals as literal text or Git extended regex. Choose mode explicitly for alternation. Paged navigation, not absence proof.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -73,6 +73,18 @@
               "base",
               "head"
             ]
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "literal",
+              "regex"
+            ]
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
           }
         },
         "required": [
@@ -87,7 +99,7 @@
     },
     {
       "name": "read_related",
-      "description": "Find a named definition/consumer and return selected original declarations to answer a concrete question. Approximate navigation is not a proven call graph.",
+      "description": "Read a named relationship in a fixed side: definition, callers, callees, implementations, registration, tests or imports. Supply an anchor for aliases. Approximate references are labeled and never prove a complete call graph. Page omitted relationships.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -99,6 +111,34 @@
           },
           "file_glob": {
             "type": "string"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "base",
+              "head"
+            ]
+          },
+          "relation": {
+            "type": "string",
+            "enum": [
+              "definition",
+              "callers",
+              "callees",
+              "implementations",
+              "registration",
+              "tests",
+              "imports",
+              "references"
+            ]
+          },
+          "anchor_path": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
           }
         },
         "required": [
@@ -114,7 +154,7 @@
     },
     {
       "name": "save_question",
-      "description": "Save a concrete unresolved behavior question and the next fact needed; reading is not a resolution.",
+      "description": "Open or checkpoint one substantive falsifiable question before changing focus. Record its next discriminating fact/action. Reads attach automatically. A private hypothesis need not already be publishable. Existing unresolved questions remain durable.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -126,6 +166,21 @@
           },
           "next_evidence": {
             "type": "string"
+          },
+          "progress": {
+            "type": "string",
+            "maxLength": 1200
+          },
+          "next_action": {
+            "type": "string",
+            "maxLength": 600
+          },
+          "evidence_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 60
           }
         },
         "required": [
@@ -141,7 +196,7 @@
     },
     {
       "name": "resolve_question",
-      "description": "Close one question with a specific reason supported by originals delivered on an earlier model request.",
+      "description": "Decide a question using delivered originals, or mark it blocked with the exact unavailable fact. Blocked remains unresolved; successful reads alone never resolve a question.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -156,6 +211,17 @@
             "items": {
               "type": "string"
             }
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "explained",
+              "refuted",
+              "blocked"
+            ]
+          },
+          "next_evidence": {
+            "type": "string"
           }
         },
         "required": [
@@ -268,7 +334,7 @@
     },
     {
       "name": "record_verdict",
-      "description": "Judge this exact claim independently: confirmed/refuted need delivered source citations; needs_evidence must name the missing fact. Withheld means outside the actionable-defect standard, not missing facts.",
+      "description": "Independently judge this exact claim and public wording. confirmed must echo approved_comment exactly. If only a corrected/narrower comment is supported, choose revise and name the correction. refuted requires counterevidence; needs_evidence names missing facts. All semantic judgments cite delivered originals.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -278,7 +344,8 @@
               "confirmed",
               "refuted",
               "needs_evidence",
-              "withheld"
+              "withheld",
+              "revise"
             ]
           },
           "reason": {
@@ -314,6 +381,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "approved_comment": {
+            "type": "string",
+            "maxLength": 16000
           }
         },
         "required": [
@@ -326,6 +397,217 @@
       },
       "roles": [
         "verification"
+      ]
+    },
+    {
+      "name": "read_work",
+      "description": "Read persisted question progress, attached actions and candidate revisions. Navigation only; source IDs must be read before use. Paginate the full ledger.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "question_key": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "roles": [
+        "discovery"
+      ]
+    },
+    {
+      "name": "read_dependency",
+      "description": "Read exact dependency source from a public registry. Version must be established by the fixed snapshot lock. Omit path to list archived paths, then read an exact path/range. Dependency originals are artifacts, not target Git files.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "ecosystem": {
+            "type": "string",
+            "enum": [
+              "pypi",
+              "npm",
+              "rubygems",
+              "go"
+            ]
+          },
+          "package": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "base",
+              "head"
+            ]
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "lock_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ecosystem",
+          "package",
+          "version"
+        ],
+        "additionalProperties": false
+      },
+      "roles": [
+        "discovery",
+        "verification"
+      ]
+    },
+    {
+      "name": "run_probe",
+      "description": "Run a small discriminating program in an immutable configured offline container. Only listed fixed paths are mounted at /work/repo; the program is /work/probe.ext. No dependency installation/network. Runtime and receipt are evidence; failures/timeouts need interpretation, never automatically confirm a bug.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "language": {
+            "type": "string",
+            "enum": [
+              "python",
+              "javascript",
+              "ruby",
+              "go"
+            ]
+          },
+          "program": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16000
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 60
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "base",
+              "head"
+            ]
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          }
+        },
+        "required": [
+          "language",
+          "program"
+        ],
+        "additionalProperties": false
+      },
+      "roles": [
+        "discovery",
+        "verification"
+      ]
+    },
+    {
+      "name": "revise_candidate",
+      "description": "Correct the same candidate or supply materially new delivered evidence after feedback. Keep candidate_id, provide current revision and specific reason. The old approval is invalidated and the new revision is independently verified. Unchanged claim/evidence cannot reissue a judgment.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "candidate": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "severity": {
+                "type": "string",
+                "enum": [
+                  "info",
+                  "warning",
+                  "error"
+                ]
+              },
+              "category": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "suggestion": {
+                "type": "string"
+              },
+              "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "required": [
+              "file",
+              "line",
+              "severity",
+              "category",
+              "message"
+            ],
+            "additionalProperties": false
+          },
+          "evidence_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "candidate_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "revision",
+          "reason",
+          "candidate",
+          "evidence_ids"
+        ],
+        "additionalProperties": false
+      },
+      "roles": [
+        "discovery"
       ]
     }
   ]

@@ -85,6 +85,8 @@ def main() -> None:
                 result = {"saved": True}
             elif method == "result":
                 result = host.result()
+            elif method == "feedback":
+                result = host.feedback()
             elif method == "finish":
                 result = host.result()
                 if not result["terminal"]:

@@ -41,7 +41,10 @@ def download(url):
 
     check(url)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), Redirect())
-    with opener.open(urllib.request.Request(url, headers={"User-Agent": "ReviewForge-Pi/0.2"}), timeout=30) as response:
+    with opener.open(
+        urllib.request.Request(url, headers={"User-Agent": "ReviewForge-Pi/0.2"}),
+        timeout=30,
+    ) as response:
         check(response.geturl())
         raw = response.read(MAX_ARCHIVE + 1)
     if len(raw) > MAX_ARCHIVE:
@@ -83,7 +86,11 @@ def unpack(raw, kind, strip_root=True):
                 if not item.is_dir():
                     if (item.external_attr >> 16) & 0o170000 == 0o120000:
                         raise ValueError("dependency archive symlinks are not source files")
-                    add(item.filename, item.file_size, lambda item=item: archive.read(item))
+                    add(
+                        item.filename,
+                        item.file_size,
+                        lambda item=item: archive.read(item),
+                    )
     else:
         with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
             for item in archive:
@@ -91,7 +98,11 @@ def unpack(raw, kind, strip_root=True):
                     continue
                 if not item.isfile():
                     raise ValueError("dependency archive links/devices are not source files")
-                add(item.name, item.size, lambda item=item: archive.extractfile(item).read())
+                add(
+                    item.name,
+                    item.size,
+                    lambda item=item: archive.extractfile(item).read(),
+                )
     if not files:
         raise ValueError("dependency archive contains no source files")
     if strip_root:
@@ -123,9 +134,28 @@ class DependencySources:
         if ecosystem not in candidates:
             raise ValueError("supported dependency ecosystems: rubygems, npm, pypi, go")
         if lock_path:
-            if not _regular(lock_path) or PurePosixPath(lock_path).name not in candidates[ecosystem]:
+            parts = PurePosixPath(lock_path).parts
+            pip_file = (
+                ecosystem == "pypi"
+                and lock_path.endswith(".txt")
+                and (parts[-1].startswith("requirements") or "requirements" in parts[:-1])
+            )
+            if not _regular(lock_path) or (PurePosixPath(lock_path).name not in candidates[ecosystem] and not pip_file):
                 raise ValueError("lock_path must name a supported fixed lock file")
             candidates[ecosystem] = [lock_path]
+        elif ecosystem == "pypi":
+            commit = self.snap.base if side == "base" else self.snap.head
+            names = self.snap.git("ls-tree", "-r", "--name-only", commit).decode().splitlines()
+            pins = [
+                name
+                for name in names
+                if name.endswith(".txt")
+                and (
+                    PurePosixPath(name).name.startswith("requirements")
+                    or "requirements" in PurePosixPath(name).parts[:-1]
+                )
+            ]
+            candidates[ecosystem] = list(dict.fromkeys([*candidates[ecosystem], *pins[:100]]))
         for path in candidates[ecosystem]:
             try:
                 raw = self.snap.text(path, side)
@@ -134,7 +164,11 @@ class DependencySources:
             matched, position = False, 0
             filename = PurePosixPath(path).name
             if filename == "Gemfile.lock":
-                match = re.search(r"^    " + re.escape(package) + r" \(" + re.escape(version) + r"\)\s*$", raw, re.M)
+                match = re.search(
+                    r"^    " + re.escape(package) + r" \(" + re.escape(version) + r"\)\s*$",
+                    raw,
+                    re.M,
+                )
                 matched, position = bool(match), match.start() if match else 0
             elif filename == "package-lock.json":
                 lock = json.loads(raw)
@@ -169,7 +203,9 @@ class DependencySources:
                 for match in re.finditer(r"(?m)^\S[^\n]*\n(?:[ \t]+[^\n]*\n|\n)*", raw):
                     block = match[0]
                     if re.search(r"(?:^|[\s\",])" + re.escape(package) + r"@", block) and re.search(
-                        r"^\s+version\s+[\"\']" + re.escape(version) + r"[\"\']\s*$", block, re.M
+                        r"^\s+version\s+[\"\']" + re.escape(version) + r"[\"\']\s*$",
+                        block,
+                        re.M,
                     ):
                         matched, position = True, match.start()
                         break
@@ -182,14 +218,23 @@ class DependencySources:
                     ):
                         matched, position = True, match.start()
                         break
-            elif filename == "requirements.txt":
-                match = re.search(
-                    r"^" + re.escape(package) + r"==" + re.escape(version) + r"\s*(?:#.*)?$", raw, re.M | re.I
-                )
-                matched, position = bool(match), match.start() if match else 0
+            elif ecosystem == "pypi" and filename.endswith(".txt"):
+                for match in re.finditer(
+                    r"(?m)^[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\[[^\]\r\n]+\])?"
+                    r"[ \t]*={2,3}[ \t]*([A-Za-z0-9_.+!-]+)(?=[ \t]*(?:[;\\#]|$))",
+                    raw,
+                ):
+                    if (
+                        re.sub(r"[-_.]+", "-", match[1]).lower() == re.sub(r"[-_.]+", "-", package).lower()
+                        and match[2] == version
+                    ):
+                        matched, position = True, match.start()
+                        break
             elif filename == "go.mod":
                 match = re.search(
-                    r"^\s*(?:require\s+)?" + re.escape(package) + r"\s+" + re.escape(version) + r"(?:\s|$)", raw, re.M
+                    r"^\s*(?:require\s+)?" + re.escape(package) + r"\s+" + re.escape(version) + r"(?:\s|$)",
+                    raw,
+                    re.M,
                 )
                 matched, position = bool(match), match.start() if match else 0
             if matched:
@@ -200,7 +245,10 @@ class DependencySources:
         raise ValueError("exact dependency version is not established by the fixed snapshot lock files")
 
     def fetch(self, ecosystem, package, version):
-        quoted, quoted_version = urllib.parse.quote(package, safe=""), urllib.parse.quote(version, safe="")
+        quoted, quoted_version = (
+            urllib.parse.quote(package, safe=""),
+            urllib.parse.quote(version, safe=""),
+        )
         if ecosystem == "rubygems":
             meta_url = f"https://rubygems.org/api/v2/rubygems/{quoted}/versions/{quoted_version}.json"
             meta = json.loads(download(meta_url))
@@ -208,6 +256,7 @@ class DependencySources:
             raw, checksum, kind = download(url), meta["sha"], "gem"
             if hashlib.sha256(raw).hexdigest() != checksum:
                 raise ValueError("gem checksum mismatch")
+            published_checksum = "sha256:" + checksum
         elif ecosystem == "pypi":
             meta_url = f"https://pypi.org/pypi/{quoted}/{quoted_version}/json"
             meta = json.loads(download(meta_url))
@@ -219,6 +268,7 @@ class DependencySources:
             kind = "zip" if url.endswith(".zip") else "tar"
             if hashlib.sha256(raw).hexdigest() != checksum:
                 raise ValueError("PyPI source checksum mismatch")
+            published_checksum = "sha256:" + checksum
         elif ecosystem == "npm":
             meta_url = f"https://registry.npmjs.org/{quoted}/{quoted_version}"
             meta = json.loads(download(meta_url))
@@ -230,8 +280,11 @@ class DependencySources:
             if integrity.startswith("sha512-"):
                 if base64.b64encode(hashlib.sha512(raw).digest()).decode() != integrity[7:]:
                     raise ValueError("npm integrity mismatch")
+                published_checksum = integrity
             elif hashlib.sha1(raw).hexdigest() != meta["dist"].get("shasum"):
                 raise ValueError("npm checksum mismatch")
+            else:
+                published_checksum = "sha1:" + meta["dist"]["shasum"]
         elif ecosystem == "go":
             escaped = "".join("!" + char.lower() if char.isupper() else char for char in package)
             escaped_version = "".join("!" + char.lower() if char.isupper() else char for char in version)
@@ -276,10 +329,22 @@ class DependencySources:
                 "metadata_url": meta_url,
                 "archive_sha256": hashlib.sha256(raw).hexdigest(),
                 "published_checksum_verified": True,
+                "published_checksum": published_checksum,
             },
         )
 
-    def read(self, ecosystem, package, version, path="", side="head", start=1, end=None, offset=0, lock_path=""):
+    def read(
+        self,
+        ecosystem,
+        package,
+        version,
+        path="",
+        side="head",
+        start=1,
+        end=None,
+        offset=0,
+        lock_path="",
+    ):
         lock = self.locked(ecosystem, package, version, side, lock_path)
         identity = digest({"ecosystem": ecosystem, "package": package, "version": version})
         folder = self.directory / identity
@@ -303,7 +368,11 @@ class DependencySources:
             expected = package + " " + version + " " + meta["go_h1"]
             if expected not in sums.splitlines():
                 raise ValueError("Go module content does not match the fixed go.sum")
-            meta = {**meta, "published_checksum_verified": True, "checksum_origin": "fixed-go.sum"}
+            meta = {
+                **meta,
+                "published_checksum_verified": True,
+                "checksum_origin": "fixed-go.sum",
+            }
             number = sums.splitlines().index(expected) + 1
             lock["sources"].update(self.snap.read(sum_path, side, number, number)["sources"])
         if not path:
@@ -334,7 +403,10 @@ class DependencySources:
             size += len(row)
         if not chosen or not "".join(chosen).strip():
             raise ValueError("no intact dependency source at the requested range")
-        repo, sha = f"artifact:dependency:{ecosystem}:{package}@{version}", meta["archive_sha256"]
+        repo, sha = (
+            f"artifact:dependency:{ecosystem}:{package}@{version}",
+            meta["archive_sha256"],
+        )
         state = SimpleNamespace(repo=repo, head_repo=repo, base_sha=sha, head_sha=sha)
         source_id, source = source_record(state, path, side, start, start + len(chosen) - 1, "".join(chosen))
         provenance = {

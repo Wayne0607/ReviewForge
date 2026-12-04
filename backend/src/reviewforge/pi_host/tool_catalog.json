@@ -237,7 +237,7 @@
     },
     {
       "name": "submit_candidate",
-      "description": "Persist an exact introduced defect as soon as supported. This is private; independent verification precedes any delivery.",
+      "description": "Persist a PRIVATE testable suspected defect now, once changed originals and a specific plausible trigger/wrong behavior/impact are available. This is NOT publication or certification. Do not wait for exhaustive proof, a complete PR scan, or all counterexamples: the independent verifier investigates those and can return missing facts. Original citations ground the suspicion; uncertainty belongs in conditional wording/confidence.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -401,7 +401,7 @@
     },
     {
       "name": "read_work",
-      "description": "Read persisted question progress, attached actions and candidate revisions. Navigation only; source IDs must be read before use. Paginate the full ledger.",
+      "description": "Recover durable questions, all prior actions (including unfocused and failed queries), or the complete paged original-source navigation catalog. Navigation never grants evidence exposure: use read_source on IDs before citation. Independent verification sees only its own actions/originals, never discovery questions.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -412,13 +412,22 @@
           },
           "question_key": {
             "type": "string"
+          },
+          "view": {
+            "type": "string",
+            "enum": [
+              "questions",
+              "actions",
+              "sources"
+            ]
           }
         },
         "required": [],
         "additionalProperties": false
       },
       "roles": [
-        "discovery"
+        "discovery",
+        "verification"
       ]
     },
     {

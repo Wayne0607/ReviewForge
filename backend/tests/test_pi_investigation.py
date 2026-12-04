@@ -172,8 +172,7 @@ def test_verifier_cannot_read_discovery_work_notes(store):
     opened = store.open_session(name, "verification", candidate)
     assert "Private speculative reasoning" not in json.dumps(opened)
     assert "Private speculative reasoning" not in json.dumps(store.work_view(name))
-    with pytest.raises(ValueError, match="unavailable"):
-        store.tool(name, "peek", "read_work", {})
+    assert "Private speculative reasoning" not in json.dumps(store.tool(name, "peek", "read_work", {}))
 
 
 def test_corrected_comment_needs_new_revision_and_independent_approval(store):

@@ -70,6 +70,9 @@ Windows 使用相应的绝对路径和 `.venv/Scripts/python.exe`。`--preflight
 - Pi 维护一个连续发现会话，候选在发现工具批次之间及时独立核验；核验不继承主审推理。
 - `save_question` 在切换调查目标时保存问题、进度和下一判别动作，读取自动关联。
   `read_work` 可分页回查旧查询及原文导航；blocked 保留必要缺口，不冒充已解决。
+  `read_work(view="actions"|"sources")` 包含未绑定问题及失败的查询；独立核验只能
+  查看自己的索引和提案证据，不继承主审问题。私有候选允许先提出有原文依据、具体
+  触发和潜在影响的可检验疑点，独立核验再查反证，避免等全PR调查结束才保存。
 - `read_related` 显式指定关系、双侧及起点；名字引用与动态关系仍是近似导航。
 - `revise_candidate` 修订同一候选并使旧批准失效；新稿由新独立会话核验。
   `record_verdict confirmed` 必须逐字回显批准的正文，较窄结论用 `revise` 退稿。
@@ -88,6 +91,7 @@ source_id 就自动继承证据资格。压缩也计入共享预算。
 
 `read_dependency` 支持 PyPI、npm、RubyGems 和 Go。精确版本须由固定快照的锁文件
 建立，嵌套项目可指定 `lock_path`。来源按公开校验和验证，Go 对照固定 go.sum；
+Python也识别分拆requirements文件、规范化包名、extras、环境标记及hash续行。
 归档、完整性元数据和原文摘录独立保存，使用 Pi 专有证据包，不放宽 legacy 的单仓约束。
 
 `run_probe` 只运行具体判别程序，固定输入挂载在 `/work/repo`。无网络、无宿主凭据、

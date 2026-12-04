@@ -61,6 +61,7 @@ export interface RuntimeConfig {
   stateDir: string;
   apiKey: string;
   maxOutputTokens: number;
+  requestTimeoutMs?: number;
   signal?: AbortSignal;
   thinkingLevel?: "off" | "low" | "high";
   /** A test seam: production always uses the pinned Pi OpenAI-completions adapter. */
@@ -98,7 +99,7 @@ export function receiptedStream(host: HostClient, identity: string, config: Runt
         let rawUsage: Record<string, any> = {};
         const source = (config.providerStream ?? streamSimple)(model, context, {
           ...options, apiKey: config.apiKey, maxTokens: config.maxOutputTokens,
-          maxRetries: 0, timeoutMs: 180000,
+          maxRetries: 0, timeoutMs: config.requestTimeoutMs ?? 180000,
           headers: { ...options?.headers, "x-opencode-session": `reviewforge-pi-${sessionKey(config.stateDir, identity)}`, "User-Agent": "ReviewForge-Pi/0.1" },
           onProviderStreamEvent: async (value: any, actualModel) => {
             if (value?.usage) rawUsage = value.usage;
@@ -148,7 +149,13 @@ export async function runSession(
     modelsPath: null, allowModelNetwork: false, refreshOnCreate: false,
   });
   await modelRuntime.setRuntimeApiKey("opencode-go", config.apiKey);
-  const model = getBuiltinModel("opencode-go", MODEL);
+  const catalogModel = getBuiltinModel("opencode-go", MODEL);
+  if (!Number.isInteger(config.maxOutputTokens) || config.maxOutputTokens < 256 || config.maxOutputTokens > catalogModel.maxTokens) {
+    throw new Error("Output limit must be within the pinned model's supported range");
+  }
+  // Pi must classify a length stop against the ceiling actually sent to Go.
+  // Otherwise it can omit the response as recoverable below the catalog maximum.
+  const model = { ...catalogModel, maxTokens: config.maxOutputTokens };
   if (model.baseUrl !== ENDPOINT) throw new Error("Pinned Go provider endpoint changed");
   const tools = reviewTools(host, identity, opened.tools);
   const settingsManager = SettingsManager.inMemory({
@@ -197,6 +204,8 @@ export async function runSession(
     const last = session.messages.at(-1);
     if (last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted")) {
       error = last.errorMessage ?? last.stopReason;
+    } else if (last?.role === "assistant" && last.stopReason === "length") {
+      error = `Pi reached the output limit (${config.maxOutputTokens} tokens) before a persisted decision; incomplete response retained`;
     }
   } catch (cause) {
     error = cause instanceof Error ? cause.message : "Pi session interrupted";

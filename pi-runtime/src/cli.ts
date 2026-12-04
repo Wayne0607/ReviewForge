@@ -14,6 +14,7 @@ const { values } = parseArgs({ options: {
   "max-tokens": { type: "string", default: "320000" },
   "max-requests": { type: "string", default: "48" },
   "max-output-tokens": { type: "string", default: "8192" },
+  "request-timeout-seconds": { type: "string", default: "180" },
   preflight: { type: "boolean", default: false }, help: { type: "boolean", default: false },
 } });
 
@@ -44,7 +45,11 @@ if (values.help) {
   const config = {
     stateDir, apiKey: process.env.REVIEWFORGE_PI_API_KEY ?? "",
     maxOutputTokens: Number(values["max-output-tokens"]),
+    requestTimeoutMs: Number(values["request-timeout-seconds"]) * 1000,
   };
+  if (!Number.isInteger(config.requestTimeoutMs) || config.requestTimeoutMs < 1000) {
+    throw new Error("--request-timeout-seconds must be a positive duration of at least one second");
+  }
   const host = new HostClient(values.python!, join(root, "backend/src"));
   try {
     const initial = await host.call("initialize", {
@@ -54,7 +59,8 @@ if (values.help) {
         ? JSON.parse(await readFile(resolve(values["change-manifest"]), "utf8")) : undefined,
       policy: { model: MODEL, endpoint: ENDPOINT, sdk: SDK_VERSION, kernel: kernel.digest("hex"),
         max_tokens: Number(values["max-tokens"]), max_requests: Number(values["max-requests"]),
-        max_output_tokens: config.maxOutputTokens, thinking_level: "high", temperature: "provider-default" },
+        max_output_tokens: config.maxOutputTokens, request_timeout_ms: config.requestTimeoutMs,
+        thinking_level: "high", temperature: "provider-default" },
     });
     if (values.preflight) {
       console.log(JSON.stringify({ snapshot: initial.snapshot, status: "preflight_passed", model_requests: 0 }));

@@ -56,6 +56,9 @@ Windows 使用相应的绝对路径和 `.venv/Scripts/python.exe`。`--preflight
 
 默认整个变更集共享 320,000 tokens、48 次请求，每次最多输出 8,192 tokens；
 可分别通过 `--max-tokens`、`--max-requests`、`--max-output-tokens` 设置。
+较长推理可用 `--request-timeout-seconds` 调整单次请求超时（默认180秒）；该值
+也绑定运行。SDK识别的输出上限与实际请求一致，截断原文保留并明确记为partial，
+不自动把缺失判决当成通过。
 额度是含输入历史的累计用量，不是上下文窗口。下一次请求先预估占额；实际超过
 预估会如实保留并阻止后续超额请求，不能保证供应商绝对不会超过预估。
 

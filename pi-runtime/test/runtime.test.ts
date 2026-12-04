@@ -264,3 +264,42 @@ test("CLI freezes a declared PR file list separately from commit-tree comparison
   assert.deepEqual(Object.keys(binding.snapshot.changes), ["app.py"]);
   assert.deepEqual(binding.snapshot.initial_change_navigation.unavailable_patches, ["app.py"]);
 });
+
+test("the SDK uses the effective output ceiling and retains an explained truncated response", async () => {
+  const f = await fixture();
+  const host = await f.createHost();
+  let requests = 0;
+  let sdkCeiling = 0;
+  try {
+    const result = await runReview(host, {
+      stateDir: f.stateDir, apiKey: "offline", maxOutputTokens: 2048, thinkingLevel: "off",
+      providerStream: ((model, _context, options) => {
+        requests++;
+        sdkCeiling = model.maxTokens;
+        assert.equal(options?.maxTokens, 2048);
+        const message: AssistantMessage = {
+          role: "assistant", api: model.api, provider: model.provider, model: model.id,
+          content: [{ type: "thinking", thinking: "Analysis stopped at the configured output ceiling." }],
+          stopReason: "length", timestamp: Date.now(),
+          usage: { input: 900, output: 2048, cacheRead: 0, cacheWrite: 0, totalTokens: 2948,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        };
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          stream.push({ type: "start", partial: message });
+          stream.push({ type: "done", reason: "length", message });
+          stream.end();
+        });
+        return stream;
+      }) as ProviderStream,
+    });
+    assert.equal(sdkCeiling, 2048);
+    assert.equal(requests, 1);
+    assert.equal(result.status, "partial");
+    assert.match(result.sessions[0].result.gaps[0], /output limit.*2048/);
+    const entries = (await readFile(result.sessions[0].file, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    assert(entries.some((entry: any) => entry.message?.stopReason === "length"));
+    assert(!entries.some((entry: any) => entry.type === "context_edit"));
+    assert.equal(result.usage.known_tokens, 2948);
+  } finally { await host.close(); }
+});

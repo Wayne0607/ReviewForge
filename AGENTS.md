@@ -1,5 +1,9 @@
 # ReviewForge Agent 开发指南
 
+## Pi 独立开发分支（2026-12-04 Owner 决策）
+
+当前分支 `Pi-ver` 专门开发 Pi 版本，分支基点为 `0ac6fa73aaea33525922847dd1bc302d3b6a4039`。手写 v5 系列保留在原 `dev` 工作区及原有 tag，本分支工作不回写、合并或发布到手写版本。Pi Coding Agent 将负责持续调查与会话循环，复用 Python 的固定版本工具、证据候选库和独立核验；模型固定当前 Go `deepseek-v4.1-flash`。分支建立不等于 Pi 运行入口或质量验收已完成。当前阶段与边界见 [Pi 版本说明](docs/pi-version.md)。下方 v5/v4 记录作为历史背景，不作为本分支继续维护手写发现循环的指令。
+
 ## 版本决策（2026-12-02）
 
 Owner 已淘汰全部 v4 系列；历史实现和记录仅供回归与追溯。当前优化后的 legacy 冻结为 `v5.0.0`，后续发现流程改造为 v5.1。模型固定当前 DeepSeek Flash，接受其能力上限。历史评测使用 Go 的 `deepseek-v4.1-flash`；线上控制台现有配置是 `deepseek-v4.1-flash-free`。不同端点/别名必须分别冻结和报告，不当作相同条件。v3 稳定版保留原 tag。版本谱系、基线范围及验收见 [版本说明](docs/versions.md)。

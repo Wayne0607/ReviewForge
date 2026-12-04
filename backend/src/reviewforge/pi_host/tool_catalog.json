@@ -1,0 +1,332 @@
+{
+  "version": 1,
+  "tools": [
+    {
+      "name": "read_source",
+      "description": "Read an intact fixed base/head original; omitted rows are explicit. A prior source_id can be reread without repeating the original operation.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "base",
+              "head"
+            ]
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "source_id": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "roles": [
+        "discovery",
+        "verification"
+      ]
+    },
+    {
+      "name": "read_diff",
+      "description": "Read fixed change navigation. Diffs navigate; source originals support claims.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "roles": [
+        "discovery",
+        "verification"
+      ]
+    },
+    {
+      "name": "search_code",
+      "description": "Search a literal symbol/pattern at a fixed snapshot, returning navigation and explicit omissions.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "file_glob": {
+            "type": "string"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "base",
+              "head"
+            ]
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "additionalProperties": false
+      },
+      "roles": [
+        "discovery",
+        "verification"
+      ]
+    },
+    {
+      "name": "read_related",
+      "description": "Find a named definition/consumer and return selected original declarations to answer a concrete question. Approximate navigation is not a proven call graph.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "symbol": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "file_glob": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol",
+          "question"
+        ],
+        "additionalProperties": false
+      },
+      "roles": [
+        "discovery",
+        "verification"
+      ]
+    },
+    {
+      "name": "save_question",
+      "description": "Save a concrete unresolved behavior question and the next fact needed; reading is not a resolution.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "next_evidence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "question",
+          "next_evidence"
+        ],
+        "additionalProperties": false
+      },
+      "roles": [
+        "discovery"
+      ]
+    },
+    {
+      "name": "resolve_question",
+      "description": "Close one question with a specific reason supported by originals delivered on an earlier model request.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "evidence_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "key",
+          "reason",
+          "evidence_ids"
+        ],
+        "additionalProperties": false
+      },
+      "roles": [
+        "discovery"
+      ]
+    },
+    {
+      "name": "submit_candidate",
+      "description": "Persist an exact introduced defect as soon as supported. This is private; independent verification precedes any delivery.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "candidate": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "severity": {
+                "type": "string",
+                "enum": [
+                  "info",
+                  "warning",
+                  "error"
+                ]
+              },
+              "category": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "suggestion": {
+                "type": "string"
+              },
+              "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "required": [
+              "file",
+              "line",
+              "severity",
+              "category",
+              "message"
+            ],
+            "additionalProperties": false
+          },
+          "evidence_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "candidate",
+          "evidence_ids"
+        ],
+        "additionalProperties": false
+      },
+      "roles": [
+        "discovery"
+      ]
+    },
+    {
+      "name": "finish_review",
+      "description": "Finish reviewing the fixed changes. gaps contains necessary unresolved behavioral questions or failed work, each with its next required fact. limitations contains optional scope observations (e.g. unrelated files not read) that do not prevent a decision. Never move a necessary missing fact into limitations. Saved candidates survive partial work.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "summary": {
+            "type": "string"
+          },
+          "gaps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "limitations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "summary",
+          "gaps"
+        ],
+        "additionalProperties": false
+      },
+      "roles": [
+        "discovery"
+      ]
+    },
+    {
+      "name": "record_verdict",
+      "description": "Judge this exact claim independently: confirmed/refuted need delivered source citations; needs_evidence must name the missing fact. Withheld means outside the actionable-defect standard, not missing facts.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "refuted",
+              "needs_evidence",
+              "withheld"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source_id": {
+                  "type": "string"
+                },
+                "start_line": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "end_line": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "source_id",
+                "start_line",
+                "end_line"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "missing_evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "outcome",
+          "reason",
+          "citations",
+          "missing_evidence"
+        ],
+        "additionalProperties": false
+      },
+      "roles": [
+        "verification"
+      ]
+    }
+  ]
+}

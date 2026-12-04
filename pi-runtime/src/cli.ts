@@ -1,0 +1,65 @@
+import { createHash } from "node:crypto";
+import { readFile, readdir } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { HostClient } from "./rpc.js";
+import { ENDPOINT, MODEL, runReview, SDK_VERSION } from "./runtime.js";
+
+const { values } = parseArgs({ options: {
+  repo: { type: "string" }, base: { type: "string" }, head: { type: "string" },
+  "repo-name": { type: "string" }, "state-dir": { type: "string" },
+  python: { type: "string", default: process.env.REVIEWFORGE_PYTHON ?? "python" },
+  "max-tokens": { type: "string", default: "320000" },
+  "max-requests": { type: "string", default: "48" },
+  "max-output-tokens": { type: "string", default: "8192" },
+  preflight: { type: "boolean", default: false }, help: { type: "boolean", default: false },
+} });
+
+if (values.help) {
+  console.log("npm run review -- --repo PATH --base FULL_SHA --head FULL_SHA --state-dir PATH [--python PATH] [--preflight]");
+} else {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+  for (const field of ["repo", "base", "head", "state-dir"] as const) {
+    if (!values[field]) throw new Error(`Missing --${field}; use --help`);
+  }
+  const stateDir = resolve(values["state-dir"]!);
+  const kernel = createHash("sha256");
+  async function hashSources(relative: string): Promise<void> {
+    const entries = await readdir(join(root, relative), { withFileTypes: true });
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const path = join(relative, entry.name);
+      if (entry.isDirectory() && entry.name !== "__pycache__") await hashSources(path);
+      else if (entry.isFile() && /\.(ts|py|json)$/.test(entry.name)) {
+        kernel.update(path.replaceAll("\\", "/")).update("\0").update(await readFile(join(root, path))).update("\0");
+      }
+    }
+  }
+  await hashSources("pi-runtime/src");
+  await hashSources("backend/src/reviewforge");
+  for (const relative of ["pi-runtime/package-lock.json", "backend/uv.lock", "backend/pyproject.toml"]) {
+    kernel.update(relative).update("\0").update(await readFile(join(root, relative))).update("\0");
+  }
+  const config = {
+    stateDir, apiKey: process.env.REVIEWFORGE_PI_API_KEY ?? "",
+    maxOutputTokens: Number(values["max-output-tokens"]),
+  };
+  const host = new HostClient(values.python!, join(root, "backend/src"));
+  try {
+    const initial = await host.call("initialize", {
+      repo: resolve(values.repo!), base: values.base, head: values.head, state_dir: stateDir,
+      repo_name: values["repo-name"] ?? "",
+      policy: { model: MODEL, endpoint: ENDPOINT, sdk: SDK_VERSION, kernel: kernel.digest("hex"),
+        max_tokens: Number(values["max-tokens"]), max_requests: Number(values["max-requests"]),
+        max_output_tokens: config.maxOutputTokens, thinking_level: "high", temperature: "provider-default" },
+    });
+    if (values.preflight) {
+      console.log(JSON.stringify({ snapshot: initial.snapshot, status: "preflight_passed", model_requests: 0 }));
+    } else {
+      if (!initial.terminal && !config.apiKey) throw new Error("Set REVIEWFORGE_PI_API_KEY for the fixed Go endpoint");
+      const result = await runReview(host, config);
+      console.log(JSON.stringify(result, null, 2));
+      process.exitCode = result.status === "completed" ? 0 : 2;
+    }
+  } finally { await host.close(); }
+}

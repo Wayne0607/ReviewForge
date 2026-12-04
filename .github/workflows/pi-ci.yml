@@ -1,0 +1,53 @@
+name: Pi CI
+
+on:
+  push:
+    branches: [Pi-ver]
+  pull_request:
+    branches: [Pi-ver]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reviewforge-pi-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: pi-runtime/package-lock.json
+      - name: Install locked Python and Pi dependencies
+        run: |
+          cd backend
+          uv sync --frozen --python 3.12
+          cd ../pi-runtime
+          npm ci --registry=https://registry.npmjs.org
+      - name: Python lint and format
+        working-directory: backend
+        run: uv run --no-sync ruff check . ../scripts/benchmarks && uv run --no-sync ruff format --check . ../scripts/benchmarks
+      - name: Validate local spec
+        working-directory: backend
+        env:
+          GITHUB_TOKEN: spec-check-placeholder
+          LLM_API_KEY: spec-check-placeholder
+        run: uv run --no-sync reviewforge spec-check
+      - name: Backend regression
+        working-directory: backend
+        run: uv run --no-sync pytest -q
+      - name: Pi type check and SDK integration
+        working-directory: pi-runtime
+        env:
+          REVIEWFORGE_TEST_PYTHON: ../backend/.venv/bin/python
+        run: npm run check && npm test
+      - name: Strict benchmark scoring regression
+        working-directory: backend
+        run: uv run --no-sync python -m unittest discover -s ../scripts/benchmarks -p test_martian_judge_strict.py

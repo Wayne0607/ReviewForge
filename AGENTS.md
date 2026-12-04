@@ -204,3 +204,8 @@ SKILL.md 格式：
 - YAML frontmatter：name, description, category, reviewer_type
 - Body：审查规则、判断标准、示例（好/坏对比）
 - 写法：方法论 > 具体代码，告诉 agent 怎么判断而不是给模板
+
+
+### Pi investigation-2 本轮封存（2026-12-04）
+
+完整PR成绩属于d87220f：同六项2/20、8未匹配评论、F1 13.33%，未优于历史优化legacy，Qodo同六项35.90%/extended47.37%。最新dcdae53只补修整稿回抄的协议负担，Linux4701 passed/3 skipped、SDK9项通过；保存候选校准7响应/181807tokens/1确认/1评论、12原文/10引用及实际零调用重启通过，无最新完整PR成绩。两版各六项及裁判/校准合计69093357已知tokens、1次用量未知、0在途、2.49326965 USD已知Go额度（非账单）。质量仍未验收，不扩50、合main或部署。手写v5的65份WIP与Git指针保持原状。详见 [验证报告](docs/pi-investigation-2-validation-20261204.md)。

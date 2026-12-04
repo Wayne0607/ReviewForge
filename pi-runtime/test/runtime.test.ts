@@ -100,7 +100,7 @@ test("full Coding Agent performs discovery, independent verification and zero-re
         const originals = records(context);
         return [call("verdict", "record_verdict", {
           outcome: "confirmed", reason: "双侧原文证实原加法被改成减法，导致调用结果错误。",
-          approved_comment: "正数输入现在得到错误的减法结果。",
+          approval: JSON.parse(context.messages.find((m: any) => m.role === "user").content[0].text).approval,
           citations: Object.keys(originals).map((source_id) => ({ source_id, start_line: 2, end_line: 2 })), missing_evidence: [],
         })];
       },
@@ -156,7 +156,7 @@ test("independent revision feedback corrects the same candidate before discovery
           assert(JSON.stringify(context).includes("原稿不能声称所有正数"));
           return [call("revise", "revise_candidate", { candidate_id: candidateId, revision: 1, reason: "修正算例", candidate: { file: "app.py", line: 2, severity: "warning", category: "correctness", message: corrected }, evidence_ids: Object.keys(records(context)) })];
         },
-        (context) => [call("approve", "record_verdict", { outcome: "confirmed", approved_comment: corrected, reason: "原文支持修正后的具体算例。", citations: Object.keys(records(context)).map((source_id) => ({ source_id, start_line: 2, end_line: 2 })), missing_evidence: [] })],
+        (context) => [call("approve", "record_verdict", { outcome: "confirmed", approval: JSON.parse(context.messages.find((m: any) => m.role === "user").content[0].text).approval, reason: "原文支持修正后的具体算例。", citations: Object.keys(records(context)).map((source_id) => ({ source_id, start_line: 2, end_line: 2 })), missing_evidence: [] })],
         () => [call("finish", "finish_review", { summary: "改稿经独立批准", gaps: [] })],
       ], requests),
     });

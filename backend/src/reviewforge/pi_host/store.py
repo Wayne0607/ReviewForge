@@ -132,6 +132,7 @@ class PiStore:
                 "evidence": finding.evidence,
                 "task": "Independently test this exact claim and seek counterevidence.",
                 "revision": self.revision(candidate),
+                "approval": self.approval_reference(candidate),
             }
         initial["capabilities"] = {
             "dependency_ecosystems": ["pypi", "npm", "rubygems", "go"],
@@ -176,6 +177,9 @@ class PiStore:
         revision = self.revision(identity)
         return "verify-" + identity + (f"-r{revision}" if revision > 1 else "")
 
+    def approval_reference(self, identity):
+        return {"revision": self.revision(identity), "claim_sha256": claim_digest(self.finding(identity))}
+
     def artifact_metadata(self, sources):
         return {
             ref: json.loads(row[0])
@@ -186,6 +190,21 @@ class PiStore:
     def work_view(self, session="discovery", offset=0, question_key="", view="questions"):
         current = self.db.execute("SELECT role FROM sessions WHERE id=?", (session,)).fetchone()
         independent = bool(current and current[0] == "verification")
+        if view == "approval":
+            if not independent:
+                raise ValueError("approval reference is only available to the bound independent verifier")
+            candidate = self.session(session)["candidate"]
+            if session != self.verification_identity(candidate):
+                raise ValueError("verifier belongs to a superseded candidate revision")
+            finding = self.finding(candidate)
+            return {
+                "candidate_id": candidate,
+                "approval": self.approval_reference(candidate),
+                "message": finding.message,
+                "suggestion": finding.suggestion,
+                "severity": finding.severity,
+                "navigation_only": True,
+            }
         if independent and view == "questions":
             return {
                 "note": "Independent verification has no access to discovery notes; "
@@ -844,8 +863,11 @@ class PiStore:
                 raise ValueError("semantic verdict needs citations and cannot carry missing facts")
             if outcome == "needs_evidence" and not missing:
                 raise ValueError("needs_evidence must name the missing fact")
-            if outcome == "confirmed" and args.get("approved_comment") != finding.message:
-                raise ValueError("approval must echo the exact stored public comment; use revise for any correction")
+            if outcome == "confirmed" and args.get("approval") != self.approval_reference(finding.id):
+                raise ValueError(
+                    "approval must reference the exact current claim digest and revision; "
+                    "read_work(view=approval) recovers it"
+                )
             sources = self._require_sources(identity, [c.source_id for c in citations]) if citations else {}
             resolved = [
                 resolve_citation(

@@ -163,7 +163,7 @@ def test_independent_verifier_needs_its_own_originals_and_approval_is_version_bo
     opened = store.open_session(session, "verification", identity)
     verdict = {
         "outcome": "confirmed",
-        "approved_comment": store.finding(identity).message,
+        "approval": opened["initial"]["approval"],
         "reason": "The changed expression reverses the required adjustment.",
         "citations": [{"source_id": refs[0], "start_line": 2, "end_line": 2}],
         "missing_evidence": [],

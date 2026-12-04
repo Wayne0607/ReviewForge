@@ -75,8 +75,10 @@ Names, searches, diffs and incomplete ranges cannot prove absence. Evidence must
 in a successful request to this independent session before you can cite it.
 record_verdict confirmed/refuted needs original source IDs and line ranges, a specific reason,
 and no missing facts. Confirm the exact claim including severity, not a narrower replacement.
-For confirmed, approved_comment must echo the exact proposed public comment. Examine all factual
-explanations and examples in that text. If the core defect holds but wording needs correction,
+For confirmed, copy the small approval reference (revision and claim_sha256) from the initial
+input or read_work(view=approval). It binds the exact full draft, severity and suggestion; it is
+not permission to approve a narrower meaning. Examine every factual explanation and example in
+the draft. If the core defect holds but wording needs correction,
 return revise with citations and the precise correction; do not approve the old draft anyway.
 Use version-bound dependency originals or a configured offline probe for a specific missing fact.
 needs_evidence names the exact missing fact. withheld explains the actionable-defect policy.

@@ -181,7 +181,7 @@ def test_corrected_comment_needs_new_revision_and_independent_approval(store):
     opened = store.open_session(old_session, "verification", candidate)
     deliver(store, old_session, opened["initial"])
     citation = {"source_id": refs[0], "start_line": 2, "end_line": 2}
-    with pytest.raises(ValueError, match="exact stored public comment"):
+    with pytest.raises(ValueError, match="current claim digest"):
         store.tool(
             old_session,
             "narrow-approval",
@@ -189,7 +189,7 @@ def test_corrected_comment_needs_new_revision_and_independent_approval(store):
             {
                 "outcome": "confirmed",
                 "reason": "Only input 1 is established",
-                "approved_comment": "Input one returns zero",
+                "approval": {**opened["initial"]["approval"], "claim_sha256": "0" * 64},
                 "citations": [citation],
                 "missing_evidence": [],
             },
@@ -233,6 +233,19 @@ def test_corrected_comment_needs_new_revision_and_independent_approval(store):
     assert new_session != old_session
     opened = store.open_session(new_session, "verification", candidate)
     deliver(store, new_session, opened["initial"])
+    with pytest.raises(ValueError, match="current claim digest"):
+        store.tool(
+            new_session,
+            "stale-approval",
+            "record_verdict",
+            {
+                "outcome": "confirmed",
+                "approval": {**opened["initial"]["approval"], "revision": 1},
+                "reason": "The previous draft was approved",
+                "citations": [citation],
+                "missing_evidence": [],
+            },
+        )
     store.tool(
         new_session,
         "approve",
@@ -240,7 +253,7 @@ def test_corrected_comment_needs_new_revision_and_independent_approval(store):
         {
             "outcome": "confirmed",
             "reason": "Exact input and result follow from the original",
-            "approved_comment": raw["message"],
+            "approval": opened["initial"]["approval"],
             "citations": [citation],
             "missing_evidence": [],
         },
@@ -249,6 +262,42 @@ def test_corrected_comment_needs_new_revision_and_independent_approval(store):
     assert store.result()["status"] == "completed"
     assert store.result()["review_comments"][0]["body"] == raw["message"]
     assert store.db.execute("SELECT count(*) FROM revision_history").fetchone()[0] == 1
+
+
+def test_approval_reference_binds_public_wording_severity_and_suggestion(store):
+    identity, refs = propose(store)
+    session = store.verification_identity(identity)
+    opened = store.open_session(session, "verification", identity)
+    deliver(store, session, opened["initial"])
+    reference = opened["initial"]["approval"]
+    view = store.tool(session, "approval-index", "read_work", {"view": "approval"})
+    assert view["approval"] == reference
+    assert view["message"] == store.finding(identity).message
+    assert "text" not in view and not store.sources_in(view)
+    before = store.finding(identity)
+    original = before.to_dict()
+    for field, changed in [
+        ("message", "Narrower replacement"),
+        ("severity", "error"),
+        ("suggestion", "Different proposed fix"),
+    ]:
+        altered = dict(original)
+        altered[field] = changed
+        store._store_finding(type(before)(**altered))
+        with pytest.raises(ValueError, match="current claim digest"):
+            store.tool(
+                session,
+                "changed-" + field,
+                "record_verdict",
+                {
+                    "outcome": "confirmed",
+                    "approval": reference,
+                    "reason": "Approving the previous draft",
+                    "citations": [{"source_id": refs[0], "start_line": 2, "end_line": 2}],
+                    "missing_evidence": [],
+                },
+            )
+        store._store_finding(type(before)(**original))
 
 
 def source_archive(files):

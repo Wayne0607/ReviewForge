@@ -334,7 +334,7 @@
     },
     {
       "name": "record_verdict",
-      "description": "Independently judge this exact claim and public wording. confirmed must echo approved_comment exactly. If only a corrected/narrower comment is supported, choose revise and name the correction. refuted requires counterevidence; needs_evidence names missing facts. All semantic judgments cite delivered originals.",
+      "description": "Independently judge this exact claim and public wording. confirmed must reference the exact approval {revision,claim_sha256} from the initial input or read_work(view=approval). This approves the entire stored text, severity and suggestion. If only a corrected/narrower comment is supported, choose revise and name the correction. refuted requires counterevidence; needs_evidence names missing facts. All semantic judgments cite delivered originals.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -382,9 +382,23 @@
               "type": "string"
             }
           },
-          "approved_comment": {
-            "type": "string",
-            "maxLength": 16000
+          "approval": {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "claim_sha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            },
+            "required": [
+              "revision",
+              "claim_sha256"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
@@ -401,7 +415,7 @@
     },
     {
       "name": "read_work",
-      "description": "Recover durable questions, all prior actions (including unfocused and failed queries), or the complete paged original-source navigation catalog. Navigation never grants evidence exposure: use read_source on IDs before citation. Independent verification sees only its own actions/originals, never discovery questions.",
+      "description": "Recover durable questions, all prior actions (including unfocused and failed queries), or the complete paged original-source navigation catalog. Navigation never grants evidence exposure: use read_source on IDs before citation. Independent verification sees only its own actions/originals, never discovery questions. view=approval returns the frozen claim and small approval reference for this verifier; no need to retype the draft.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -418,7 +432,8 @@
             "enum": [
               "questions",
               "actions",
-              "sources"
+              "sources",
+              "approval"
             ]
           }
         },

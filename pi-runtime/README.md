@@ -75,7 +75,9 @@ Windows 使用相应的绝对路径和 `.venv/Scripts/python.exe`。`--preflight
   触发和潜在影响的可检验疑点，独立核验再查反证，避免等全PR调查结束才保存。
 - `read_related` 显式指定关系、双侧及起点；名字引用与动态关系仍是近似导航。
 - `revise_candidate` 修订同一候选并使旧批准失效；新稿由新独立会话核验。
-  `record_verdict confirmed` 必须逐字回显批准的正文，较窄结论用 `revise` 退稿。
+  `record_verdict confirmed` 引用输入中的 `approval={revision,claim_sha256}`，绑定整稿、
+  严重程度和建议，无需重抄正文；较窄结论用 `revise` 退稿。核验可用
+  `read_work(view="approval")` 回查准确版本与正文。
 - Python 只读固定 Git objects，工作区修改不会改变审查原文。重命名及删除保留双侧路径。
 - Python 提供一份 JSON 工具协议，Pi 装载和后端校验共用，不开放 shell、编辑或发表工具。
 - diff 和搜索是导航。只有原文实际进入本会话的成功请求后才能支持候选或引用；

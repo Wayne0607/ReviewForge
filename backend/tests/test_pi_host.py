@@ -289,6 +289,24 @@ def test_necessary_missing_facts_remain_partial(store):
     assert store.result()["status"] == "partial"
 
 
+def test_identical_claim_reuses_identity_when_confidence_or_omitted_defaults_differ(store):
+    identity, refs = propose(store)
+    first = store.finding(identity)
+    candidate = {key: first.to_dict()[key] for key in ("file", "line", "severity", "category", "message", "suggestion")}
+    candidate["confidence"] = 0.01
+    result = store.tool(
+        "discovery",
+        "same-claim",
+        "submit_candidate",
+        {
+            "candidate": candidate,
+            "evidence_ids": refs,
+        },
+    )
+    assert result["candidate_id"] == identity
+    assert len(store.result()["findings"]) == 1
+
+
 def test_one_process_owns_a_run_directory(tmp_path):
     lock = RunLock(str(tmp_path))
     try:

@@ -11,6 +11,7 @@ from reviewforge.core.candidate_evidence import (
     Citation,
     EvidencePacket,
     check_approval,
+    claim_digest,
     decision_for,
     digest,
     packet_for,
@@ -300,7 +301,7 @@ class PiStore:
             if raw.get("file") not in self.snapshot.changes:
                 raise ValueError("candidate must anchor a changed file")
             finding = Finding(**raw, reviewer="pi-discovery")
-            finding.id = "pi_" + digest([self.snapshot.manifest()["snapshot"], raw])[:24]
+            finding.id = "pi_" + digest([self.snapshot.manifest()["snapshot"], claim_digest(finding)])[:24]
             finding.evidence = packet_for(finding, self.snapshot.state, sources, origin="pi-review-1")
             if not self.db.execute("SELECT 1 FROM candidates WHERE id=?", (finding.id,)).fetchone():
                 self._store_finding(finding)

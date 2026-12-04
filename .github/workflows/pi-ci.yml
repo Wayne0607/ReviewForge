@@ -40,6 +40,10 @@ jobs:
           GITHUB_TOKEN: spec-check-placeholder
           LLM_API_KEY: spec-check-placeholder
         run: uv run --no-sync reviewforge spec-check
+      - name: Prepare isolated probe runtime
+        run: |
+          docker pull python:3.12-slim
+          echo "REVIEWFORGE_TEST_PROBE_IMAGE=$(docker image inspect --format '{{.Id}}' python:3.12-slim)" >> "$GITHUB_ENV"
       - name: Backend regression
         working-directory: backend
         run: uv run --no-sync pytest -q

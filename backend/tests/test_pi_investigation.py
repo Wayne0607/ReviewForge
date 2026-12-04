@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import subprocess
 import tarfile
 
@@ -12,6 +13,7 @@ import test_pi_host as fixtures
 from reviewforge.core.candidate_evidence import EvidencePacket
 from reviewforge.pi_host import dependencies
 from reviewforge.pi_host.evidence import validate_packet
+from reviewforge.pi_host.probes import ProbeRunner
 from reviewforge.pi_host.snapshot import GitSnapshot
 from reviewforge.pi_host.store import PiStore
 
@@ -424,3 +426,61 @@ def test_lock_excerpt_selects_the_actual_package_block_in_a_nested_project(froze
     assert 'name = "wanted"' in text and 'version = "2.3.4"' in text
     with pytest.raises(ValueError, match="exact dependency version"):
         dependencies.DependencySources(tmp_path, snap).locked("pypi", "wanted", "0.1", "head", "sub/uv.lock")
+
+
+def test_interrupted_probe_keeps_unknown_intent_and_never_reexecutes(frozen, tmp_path, monkeypatch):
+    runner = ProbeRunner(tmp_path, frozen, {"python": "sha256:" + "a" * 64})
+    frozen.text("app.py")  # Only interrupt container dispatch, after fixed Git inputs have been read.
+    calls = []
+
+    def interrupted(*args, **kwargs):
+        calls.append(args)
+        raise RuntimeError("simulated host process loss after durable intent")
+
+    monkeypatch.setattr(subprocess, "Popen", interrupted)
+    with pytest.raises(RuntimeError, match="process loss"):
+        runner.run("python", "print('observation')", ["app.py"])
+    result = runner.run("python", "print('observation')", ["app.py"])
+    assert len(calls) == 1 and result["available"] is False
+    assert "unknown" in result["missing_fact"]
+
+
+@pytest.mark.skipif(
+    not os.environ.get("REVIEWFORGE_TEST_PROBE_IMAGE"), reason="immutable isolated runtime not configured"
+)
+def test_real_probe_is_offline_readonly_and_has_stable_receipts_across_both_sides(frozen, tmp_path, monkeypatch):
+    runner = ProbeRunner(tmp_path, frozen, {"python": os.environ["REVIEWFORGE_TEST_PROBE_IMAGE"]})
+    monkeypatch.setenv("REVIEWFORGE_PROBE_SENTINEL", "host-only-fixture")
+    program = """import json, os, socket
+from app import total
+try:
+    open('/work/repo/app.py', 'w').write('mutated')
+    readonly = False
+except OSError:
+    readonly = True
+s = socket.socket()
+s.settimeout(0.25)
+offline = s.connect_ex(('1.1.1.1', 80)) != 0
+s.close()
+print(json.dumps({'value': total(1), 'readonly': readonly, 'offline': offline,
+ 'no_host_env': 'REVIEWFORGE_PROBE_SENTINEL' not in os.environ,
+ 'no_docker_socket': not os.path.exists('/var/run/docker.sock')}))
+"""
+    for side, expected in [("base", 2), ("head", 0)]:
+        result = runner.run("python", program, ["app.py"], side)
+        receipt = json.loads(next(iter(result["sources"].values()))["text"])
+        assert receipt["status"] == "exited" and receipt["exit_code"] == 0, receipt
+        assert json.loads(receipt["output"]) == {
+            "value": expected,
+            "readonly": True,
+            "offline": True,
+            "no_host_env": True,
+            "no_docker_socket": True,
+        }
+        path = tmp_path / "probe-artifacts" / result["probe_id"] / "result.json"
+        before = path.stat().st_mtime_ns
+        assert runner.run("python", program, ["app.py"], side) == result
+        assert path.stat().st_mtime_ns == before
+    limited = runner.run("python", "print('x' * 100000)")
+    receipt = json.loads(next(iter(limited["sources"].values()))["text"])
+    assert limited["status"] == "output_limit" and receipt["output_truncated"]

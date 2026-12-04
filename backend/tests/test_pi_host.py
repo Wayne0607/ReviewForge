@@ -81,6 +81,64 @@ def test_snapshot_ignores_dirty_worktree_and_uses_fixed_objects(frozen):
         frozen.read("app.py", "working-tree")
 
 
+def test_declared_pr_scope_excludes_base_branch_advances_but_retains_originals(frozen, tmp_path):
+    repo = frozen.root
+    subprocess.check_call(["git", "checkout", "--detach", frozen.base], cwd=repo)
+    (repo / "unrelated.py").write_text("BASE_BRANCH_ONLY = True\n", encoding="utf-8")
+    subprocess.check_call(["git", "add", "."], cwd=repo)
+    subprocess.check_call(["git", "-c", "commit.gpgsign=false", "commit", "-qm", "advance base"], cwd=repo)
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo).decode().strip()
+    raw = GitSnapshot(str(repo), base, frozen.head, "fixture/repo")
+    assert set(raw.changes) == {"app.py", "unrelated.py"}
+    manifest = {
+        "version": 1,
+        "repo": "fixture/repo",
+        "base_sha": base,
+        "head_sha": frozen.head,
+        "file_list_complete": True,
+        "files": [
+            {
+                "filename": "app.py",
+                "status": "modified",
+                "patch": "@@ -2 +2 @@\n-    return value + 1\n+    return value - 1",
+            }
+        ],
+    }
+    scoped = GitSnapshot(str(repo), base, frozen.head, "fixture/repo", change_manifest=manifest)
+    assert set(scoped.changes) == {"app.py"}
+    assert "unrelated.py" not in scoped.diff()["diff"]
+    assert "BASE_BRANCH_ONLY" in scoped.text("unrelated.py", "base")
+    assert scoped.text("app.py", "head") == frozen.text("app.py", "head")
+    assert scoped.manifest()["change_scope"]["kind"] == "declared-pr"
+    original = PiStore(str(tmp_path / "bound"), scoped, {})
+    original.close()
+    modified = {**manifest, "files": [{**manifest["files"][0], "patch": "different navigation"}]}
+    with pytest.raises(ValueError, match="changed"):
+        PiStore(str(tmp_path / "bound"), GitSnapshot(str(repo), base, frozen.head, "fixture/repo", modified), {})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"base_sha": "f" * 40},
+        {"file_list_complete": False},
+        {"files": [{"filename": "../outside.py", "status": "modified"}]},
+        {"files": [{"filename": "app.py", "status": "modified"}, {"filename": "app.py", "status": "modified"}]},
+    ],
+)
+def test_declared_pr_scope_rejects_changed_identity_incomplete_or_invalid_paths(frozen, change):
+    manifest = {
+        "version": 1,
+        "repo": "fixture/repo",
+        "base_sha": frozen.base,
+        "head_sha": frozen.head,
+        "file_list_complete": True,
+        "files": [{"filename": "app.py", "status": "modified"}],
+    }
+    with pytest.raises(ValueError):
+        GitSnapshot(str(frozen.root), frozen.base, frozen.head, "fixture/repo", {**manifest, **change})
+
+
 def test_same_batch_original_cannot_support_a_candidate(store):
     source = store.tool("discovery", "read", "read_source", {"path": "app.py"})
     args = {

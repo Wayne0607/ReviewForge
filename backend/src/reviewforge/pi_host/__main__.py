@@ -60,7 +60,9 @@ def main() -> None:
                 lock = RunLock(args["state_dir"])
                 host = PiStore(
                     args["state_dir"],
-                    GitSnapshot(args["repo"], args["base"], args["head"], args.get("repo_name", "")),
+                    GitSnapshot(
+                        args["repo"], args["base"], args["head"], args.get("repo_name", ""), args.get("change_manifest")
+                    ),
                     policy,
                 )
                 result = host.result()

@@ -9,17 +9,24 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
+from reviewforge.core.candidate_evidence import digest
 from reviewforge.core.change_manifest import valid_path
 from reviewforge.engine.discovery_context import _definitions, source_record
 
 
 class GitSnapshot:
-    def __init__(self, repo: str, base: str, head: str, name: str = "") -> None:
+    def __init__(self, repo: str, base: str, head: str, name: str = "", change_manifest: dict | None = None) -> None:
         self.root = Path(repo).resolve(strict=True)
         self.base = self._commit(base)
         self.head = self._commit(head)
         self.name = name or self.root.name
         self.state = SimpleNamespace(repo=self.name, head_repo=self.name, base_sha=self.base, head_sha=self.head)
+        self._declared = None
+        self._scope = {"kind": "tree-comparison"}
+        if change_manifest is not None:
+            self._set_declared_scope(change_manifest)
+            self._cache: dict[tuple[str, str], str] = {}
+            return
         changes = self.git("diff", "--name-status", "--no-ext-diff", "--find-renames", "-z", self.base, self.head)
         fields = iter(changes.decode("utf-8").split("\0"))
         self.changes = {}
@@ -30,6 +37,44 @@ class GitSnapshot:
             old, new = (first, next(fields)) if status.startswith(("R", "C")) else (first, first)
             self.changes[new] = {"status": status, "base_path": old, "head_path": new}
         self._cache: dict[tuple[str, str], str] = {}
+
+    def _set_declared_scope(self, manifest: dict) -> None:
+        # A PR file list is separate from its two source trees: base branches
+        # can advance after divergence. Never infer PR scope from that tree delta.
+        keys = {"version", "repo", "base_sha", "head_sha", "file_list_complete", "files"}
+        if (
+            not isinstance(manifest, dict)
+            or set(manifest) != keys
+            or type(manifest["version"]) is not int
+            or manifest["version"] != 1
+            or manifest["repo"] != self.name
+            or manifest["base_sha"] != self.base
+            or manifest["head_sha"] != self.head
+            or manifest["file_list_complete"] is not True
+            or not isinstance(manifest["files"], list)
+        ):
+            raise ValueError("PR scope needs a complete file list bound to the exact repository/base/head")
+        statuses = {"added": "A", "removed": "D", "modified": "M", "changed": "M", "renamed": "R", "copied": "C"}
+        self.changes = {}
+        for file in manifest["files"]:
+            if not isinstance(file, dict) or set(file) - {"filename", "status", "previous_filename", "patch"}:
+                raise ValueError("invalid declared PR file record")
+            path, status = file.get("filename"), file.get("status")
+            old = file.get("previous_filename") or path
+            if (
+                not isinstance(path, str)
+                or not valid_path(path)
+                or not isinstance(old, str)
+                or not valid_path(old)
+                or status not in statuses
+                or path in self.changes
+                or (status in {"renamed", "copied"} and not file.get("previous_filename"))
+                or (file.get("patch") is not None and not isinstance(file["patch"], str))
+            ):
+                raise ValueError("declared PR files need unique valid paths, status and optional patch navigation")
+            self.changes[path] = {"status": statuses[status], "base_path": old, "head_path": path}
+        self._declared = json.loads(json.dumps(manifest))
+        self._scope = {"kind": "declared-pr", "sha256": digest(manifest), "file_list_complete": True}
 
     def git(self, *args: str) -> bytes:
         return subprocess.check_output(
@@ -91,18 +136,39 @@ class GitSnapshot:
     def diff(self, path: str | None = None, limit: int = 24000) -> dict:
         if path is not None and path not in self.changes:
             raise ValueError("diff path must belong to the fixed change set")
-        args = ["diff", "--no-ext-diff", "--no-textconv", "--find-renames", "--unified=3", self.base, self.head]
-        if path:
-            change = self.changes[path]
-            args += ["--", change["base_path"], change["head_path"]]
-        rows = self.git(*args).decode("utf-8", errors="replace").splitlines(keepends=True)
+        extra = {}
+        if self._declared is not None:
+            chunks, unavailable = [], []
+            for file in self._declared["files"]:
+                name = file["filename"]
+                if path is not None and name != path:
+                    continue
+                old = self.changes[name]["base_path"]
+                chunks.append(f"diff --git a/{old} b/{name}\n")
+                if file.get("patch"):
+                    chunks.append(file["patch"] + "\n")
+                else:
+                    unavailable.append(name)
+                    chunks.append("[Upstream patch unavailable; inspect fixed source originals.]\n")
+            rows = "".join(chunks).splitlines(keepends=True)
+            extra = {
+                "origin": "frozen-pr-file-list",
+                "upstream_patch_completeness": "not-guaranteed",
+                "unavailable_patches": unavailable,
+            }
+        else:
+            args = ["diff", "--no-ext-diff", "--no-textconv", "--find-renames", "--unified=3", self.base, self.head]
+            if path:
+                change = self.changes[path]
+                args += ["--", change["base_path"], change["head_path"]]
+            rows = self.git(*args).decode("utf-8", errors="replace").splitlines(keepends=True)
         selected, size = [], 0
         for row in rows:
             if size + len(row) > limit:
                 break
             selected.append(row)
             size += len(row)
-        return {"navigation_only": True, "diff": "".join(selected), "omitted_lines": len(rows) - len(selected)}
+        return {"navigation_only": True, "diff": "".join(selected), "omitted_lines": len(rows) - len(selected), **extra}
 
     def search(self, pattern: str, file_glob: str = "*", side: str = "head") -> dict:
         if not pattern or len(pattern) > 160 or side not in {"base", "head"}:
@@ -176,6 +242,7 @@ class GitSnapshot:
         return {
             "snapshot": {"repo": self.name, "head_repo": self.name, "base_sha": self.base, "head_sha": self.head},
             "changes": self.changes,
+            "change_scope": self._scope,
             "initial_change_navigation": self.diff(limit=12000),
         }
 

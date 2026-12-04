@@ -245,3 +245,22 @@ test("interrupting a review retains saved candidates and starts no later verific
     assert.equal(requests.length, 3);
   } finally { await host.close(); }
 });
+
+test("CLI freezes a declared PR file list separately from commit-tree comparison without model calls", async () => {
+  const f = await fixture();
+  const manifest = join(f.directory, "pr-scope.json");
+  await writeFile(manifest, JSON.stringify({ version: 1, repo: "fixture/repo", base_sha: f.base, head_sha: f.head,
+    file_list_complete: true, files: [{ filename: "app.py", status: "modified" }] }));
+  const output = execFileSync(process.execPath, ["--import", "tsx", "src/cli.ts", "--repo", f.directory,
+    "--base", f.base, "--head", f.head, "--repo-name", "fixture/repo", "--change-manifest", manifest,
+    "--state-dir", f.stateDir, "--python", python, "--preflight"], {
+    cwd: resolve(root, "pi-runtime"), encoding: "utf8", env: { ...process.env, REVIEWFORGE_PI_API_KEY: "" },
+  });
+  assert.equal(JSON.parse(output).model_requests, 0);
+  const binding = JSON.parse(execFileSync(python, ["-c",
+    "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); print(db.execute('select binding from run').fetchone()[0])",
+    join(f.stateDir, "review.sqlite")], { encoding: "utf8" }));
+  assert.equal(binding.snapshot.change_scope.kind, "declared-pr");
+  assert.deepEqual(Object.keys(binding.snapshot.changes), ["app.py"]);
+  assert.deepEqual(binding.snapshot.initial_change_navigation.unavailable_patches, ["app.py"]);
+});

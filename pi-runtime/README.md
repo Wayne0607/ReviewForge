@@ -32,6 +32,28 @@ npm run review -- --repo /absolute/repo --base FULL_BASE_SHA --head FULL_HEAD_SH
 Windows 使用相应的绝对路径和 `.venv/Scripts/python.exe`。`--preflight` 检查
 快照和绑定，不请求模型。同一参数移除 `--preflight` 即可执行。
 
+审查真实 PR 时应额外传入 `--change-manifest /absolute/pr-scope.json`，把 PR 的
+变更范围与双侧源码区分。base 分支在分叉后前进时，两个提交的整树差异会混入
+其他变更，不能用它代替 PR 文件清单。清单来自可信的完整 PR 元数据，不包含参考答案：
+
+```json
+{
+  "version": 1,
+  "repo": "owner/repository",
+  "base_sha": "FULL_BASE_SHA",
+  "head_sha": "FULL_HEAD_SHA",
+  "file_list_complete": true,
+  "files": [
+    {"filename": "src/app.py", "status": "modified", "patch": "@@ -1 +1 @@\n-old\n+new"}
+  ]
+}
+```
+
+重命名/复制还需要 `previous_filename`；`patch` 可省略，但会显式显示导航缺失。
+上游 patch 的完整性不作保证，它始终只是导航。原文读取仍绑定原 base/head 的
+真实 Git objects，范围文件及 patch 改变也会拒绝接续旧运行。不传清单时仍是普通
+两提交整树比较。
+
 默认整个变更集共享 320,000 tokens、48 次请求，每次最多输出 8,192 tokens；
 可分别通过 `--max-tokens`、`--max-requests`、`--max-output-tokens` 设置。
 额度是含输入历史的累计用量，不是上下文窗口。下一次请求先预估占额；实际超过

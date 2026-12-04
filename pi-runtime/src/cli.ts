@@ -9,6 +9,7 @@ import { ENDPOINT, MODEL, runReview, SDK_VERSION } from "./runtime.js";
 const { values } = parseArgs({ options: {
   repo: { type: "string" }, base: { type: "string" }, head: { type: "string" },
   "repo-name": { type: "string" }, "state-dir": { type: "string" },
+  "change-manifest": { type: "string" },
   python: { type: "string", default: process.env.REVIEWFORGE_PYTHON ?? "python" },
   "max-tokens": { type: "string", default: "320000" },
   "max-requests": { type: "string", default: "48" },
@@ -17,7 +18,7 @@ const { values } = parseArgs({ options: {
 } });
 
 if (values.help) {
-  console.log("npm run review -- --repo PATH --base FULL_SHA --head FULL_SHA --state-dir PATH [--python PATH] [--preflight]");
+  console.log("npm run review -- --repo PATH --base FULL_SHA --head FULL_SHA --state-dir PATH [--change-manifest PATH] [--python PATH] [--preflight]");
 } else {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
   for (const field of ["repo", "base", "head", "state-dir"] as const) {
@@ -49,6 +50,8 @@ if (values.help) {
     const initial = await host.call("initialize", {
       repo: resolve(values.repo!), base: values.base, head: values.head, state_dir: stateDir,
       repo_name: values["repo-name"] ?? "",
+      change_manifest: values["change-manifest"]
+        ? JSON.parse(await readFile(resolve(values["change-manifest"]), "utf8")) : undefined,
       policy: { model: MODEL, endpoint: ENDPOINT, sdk: SDK_VERSION, kernel: kernel.digest("hex"),
         max_tokens: Number(values["max-tokens"]), max_requests: Number(values["max-requests"]),
         max_output_tokens: config.maxOutputTokens, thinking_level: "high", temperature: "provider-default" },

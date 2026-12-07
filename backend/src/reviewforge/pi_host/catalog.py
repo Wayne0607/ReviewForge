@@ -37,6 +37,20 @@ def investigation_catalog() -> list[dict]:
         }
         if name != "resolve_question":
             params["required"].append("hypothesis")
+    revise = by_name["revise_candidate"]
+    revise["description"] = (
+        "Correct an existing candidate or add materially new delivered evidence after independent feedback. "
+        "Copy candidate_id and expected_revision from its feedback entry. The host increments the revision, "
+        "returns next_revision, and sends the new draft for independent verification. "
+        "Give the specific correction or new fact. An unchanged claim and originals cannot restart verification. "
+        "Include a short causal comparison. State uncertainty explicitly."
+    )
+    params = revise["parameters"]
+    params["properties"]["expected_revision"] = {
+        **params["properties"].pop("revision"),
+        "description": "Revision of the draft being replaced, copied unchanged from feedback. For draft 1 send 1.",
+    }
+    params["required"][params["required"].index("revision")] = "expected_revision"
     by_name["submit_candidate"]["parameters"]["properties"]["question_key"] = {"type": "string"}
     by_name["submit_candidate"]["description"] += " Optionally hand off an existing question using question_key."
     finish = by_name["finish_review"]

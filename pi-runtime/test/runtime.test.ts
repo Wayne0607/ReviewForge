@@ -369,7 +369,7 @@ test("the SDK uses the effective output ceiling and retains an explained truncat
 });
 
 for (const mode of ["independent", "collaborative"]) {
-  test(`${mode} Pi perspectives keep independent first passes and run one bounded closure`, async () => {
+  test(`${mode} Pi perspectives revise the exact feedback target during one bounded closure`, async () => {
     const f = await fixture({ investigation_mode: mode, max_tokens: 500000 });
     const requests: any[] = [];
     const steps = { contract: 0, consumer: 0, verifier: 0 };
@@ -378,8 +378,10 @@ for (const mode of ["independent", "collaborative"]) {
       impact: "The returned count is two below the existing contract",
     };
     const finding = {
-      file: "app.py", line: 2, severity: "warning", category: "correctness", message: "计数结果现在少了两个单位。",
+      file: "app.py", line: 2, severity: "warning", category: "correctness", message: "计数结果现在总是负数。",
     };
+    const corrected = { ...finding, message: "输入 1 的计数结果从 2 变成 0。" };
+    let revisionArgs: Record<string, any>;
     const trace: string[] = [];
     const provider: ProviderStream = (model, context, opts) => {
       const first = context.messages.find((message) => message.role === "user") as any;
@@ -393,6 +395,17 @@ for (const mode of ["independent", "collaborative"]) {
         assert(!text.includes("record_investigation"));
         const citations = Object.keys(records(context)).map((source_id) => ({ source_id, start_line: 2, end_line: 2 }));
         assert.equal(citations.length, 2);
+        assert.equal(initial.revision, steps.verifier);
+        if (initial.revision === 1) {
+          assert.equal(initial.claim.message, finding.message);
+          return scripted([() => [call("request-revision", "record_verdict", {
+            outcome: "revise", reason: "输入 1 时返回 0，请修正原稿中的总是负数。", citations, missing_evidence: [],
+          })]], requests)(model, context, opts);
+        }
+        assert.equal(initial.revision, 2);
+        assert.equal(initial.claim.id, revisionArgs.candidate_id);
+        assert.equal(initial.claim.message, corrected.message);
+        assert.equal(initial.approval.revision, 2);
         return scripted([() => [call("approve", "record_verdict", {
           outcome: "confirmed", reason: "同输入条件下由加一改成减一。", approval: initial.approval,
           citations, missing_evidence: [],
@@ -432,17 +445,48 @@ for (const mode of ["independent", "collaborative"]) {
           return [call("exchange", "read_work", { view: "exchange", work_id }),
             call("feedback", "read_work", { view: "feedback", work_id })];
         }
-        assert.equal(step, 3);
-        const messages = context.messages.filter((m) => m.role === "toolResult") as any[];
-        const payload = (name: string) => JSON.parse(messages.find((m) => m.toolCallId === name).content[0].text);
-        const received = payload("exchange").peer_observations;
-        assert.equal(received.length, mode === "collaborative" ? 1 : 0);
-        if (received.length) {
-          assert.equal(received[0].observation, worker === "contract" ? "consumer reaches total(1)" : "base contract observation");
-          assert(!Object.hasOwn(received[0], "reason"));
+        const resultFor = (id: string) => context.messages.find(
+          (message: any) => message.role === "toolResult" && message.toolCallId === id,
+        ) as any;
+        const payload = (id: string) => JSON.parse(resultFor(id).content[0].text);
+        if (step === 3) {
+          const received = payload("exchange").peer_observations;
+          assert.equal(received.length, mode === "collaborative" ? 1 : 0);
+          if (received.length) {
+            assert.equal(received[0].observation, worker === "contract" ? "consumer reaches total(1)" : "base contract observation");
+            assert(!Object.hasOwn(received[0], "reason"));
+          }
+          const feedback = payload("feedback").feedback;
+          assert.equal(feedback.length, worker === "contract" ? 1 : 0);
+          assert(!text.includes("consumer-private-marker") || worker === "consumer");
+          if (worker === "contract") {
+            const { candidate_id, expected_revision, outcome } = feedback[0];
+            assert.equal(outcome, "revise");
+            assert.equal(expected_revision, 1);
+            assert(!Object.hasOwn(feedback[0], "revision"));
+            revisionArgs = {
+              candidate_id, expected_revision, reason: "修正受影响的算例", candidate: corrected,
+              evidence_ids: Object.keys(records(context)), hypothesis,
+            };
+            return [call("future-revision", "revise_candidate", { ...revisionArgs, expected_revision: 2 })];
+          }
         }
-        assert.equal(payload("feedback").feedback.length, worker === "contract" ? 1 : 0);
-        assert(!text.includes("consumer-private-marker") || worker === "consumer");
+        if (step === 4) {
+          assert(resultFor("future-revision").isError);
+          assert.match(resultFor("future-revision").content[0].text, /expected_revision=1/);
+          return [call("revise", "revise_candidate", revisionArgs)];
+        }
+        if (step === 5) {
+          const receipt = payload("revise");
+          assert.equal(receipt.candidate_id, revisionArgs.candidate_id);
+          assert.equal(receipt.next_revision, 2);
+          return [call("stale-revision", "revise_candidate", revisionArgs)];
+        }
+        if (step === 6) {
+          assert(resultFor("stale-revision").isError);
+          assert.match(resultFor("stale-revision").content[0].text, /expected_revision=2/);
+        }
+        assert.equal(step, worker === "contract" ? 6 : 3);
         return [call("finish", "finish_review", { summary: "Checked scope and feedback", gaps: [] })];
       }];
       return scripted(answers, requests)(model, context, opts);
@@ -455,9 +499,11 @@ for (const mode of ["independent", "collaborative"]) {
       result = await runReview(host, config);
       assert.equal(result.status, "completed", JSON.stringify(result.sessions));
       assert.equal(result.review_comments.length, 1);
-      assert.deepEqual(steps, { contract: 4, consumer: 4, verifier: 1 });
+      assert.equal(result.review_comments[0].body, corrected.message);
+      assert.equal(result.findings.length, 1);
+      assert.deepEqual(steps, { contract: 7, consumer: 4, verifier: 2 });
       assert.equal(trace[0], "verification");
-      assert.equal(result.usage.requests, 9);
+      assert.equal(result.usage.requests, 13);
       assert.equal(result.usage.uncertain_requests, 0);
       assert.equal(result.investigation.mode, mode);
       for (const perspective of result.investigation.perspectives) {

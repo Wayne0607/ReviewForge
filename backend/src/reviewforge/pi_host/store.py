@@ -59,7 +59,7 @@ class PiStore:
         mode = policy.get("investigation_mode", "single")
         if not isinstance(mode, str) or mode not in MODES:
             raise ValueError("invalid Pi investigation mode")
-        self.strategy = "pi-review-2" if mode == "single" else "pi-review-3"
+        self.strategy = "pi-review-2" if mode == "single" else "pi-review-3.1"
         self.manifest = snapshot.manifest()
         self.active_requests: set[str] = set()
         self.db = sqlite3.connect(self.directory / "review.sqlite", isolation_level=None)
@@ -455,7 +455,7 @@ class PiStore:
                 value = {
                     **extra,
                     "candidate_id": finding.id,
-                    "revision": self.revision(finding.id),
+                    "expected_revision" if self.investigation else "revision": self.revision(finding.id),
                     "outcome": verdict,
                     "reason": finding.assessment["reason"],
                     "missing_evidence": finding.assessment["missing_evidence"],
@@ -971,7 +971,13 @@ class PiStore:
                     self.investigation.by_path[finding.file],
                 ):
                     raise ValueError("revise the candidate from its owning perspective and work item")
-                if args["revision"] != revision:
+                revision_field = "expected_revision" if self.investigation else "revision"
+                if args[revision_field] != revision:
+                    if self.investigation:
+                        raise ValueError(
+                            "candidate revision changed; reload feedback for the current draft "
+                            f"(expected_revision={revision}). The host assigns the next revision."
+                        )
                     raise ValueError("candidate revision changed; read current work before revising")
                 if not args.get("reason", "").strip():
                     raise ValueError("revision needs its specific correction or new fact")
@@ -1001,7 +1007,7 @@ class PiStore:
                     self.investigation.bind_candidate(finding.id, identity, finding.file, hypothesis)
                 return {
                     "candidate_id": finding.id,
-                    "revision": revision + 1,
+                    "next_revision" if self.investigation else "revision": revision + 1,
                     "saved": True,
                 }
             finding.id = "pi_" + digest([self.manifest["snapshot"], claim_digest(finding)])[:24]

@@ -75,6 +75,9 @@ def main() -> None:
                 result = {"saved": True}
             elif method == "reserve":
                 result = host.reserve(**args)
+            elif method == "abandon_request":
+                host.abandon_request(**args)
+                result = {"saved": True}
             elif method == "receipt":
                 host.receipt(**args)
                 result = {"saved": True}
@@ -83,6 +86,16 @@ def main() -> None:
             elif method == "end_session":
                 host.end_session(**args)
                 result = {"saved": True}
+            elif method == "session_status":
+                row = host.session(**args)
+                result = {"terminal": row["terminal"], **host.session_phase(row["id"], row["role"])}
+            elif method == "after_turn" and host.investigation:
+                result = host.after_turn(**args)
+            elif method == "begin_closure" and host.investigation:
+                host.investigation.begin_closure()
+                result = {"saved": True}
+            elif method == "verification_queue":
+                result = host.verification_queue()
             elif method == "result":
                 result = host.result()
             elif method == "feedback":

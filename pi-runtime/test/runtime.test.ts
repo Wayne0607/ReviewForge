@@ -367,3 +367,212 @@ test("the SDK uses the effective output ceiling and retains an explained truncat
     assert.equal(result.usage.known_tokens, 2948);
   } finally { await host.close(); }
 });
+
+for (const mode of ["independent", "collaborative"]) {
+  test(`${mode} Pi perspectives keep independent first passes and run one bounded closure`, async () => {
+    const f = await fixture({ investigation_mode: mode, max_tokens: 500000 });
+    const requests: any[] = [];
+    const steps = { contract: 0, consumer: 0, verifier: 0 };
+    const hypothesis = {
+      trigger: "A caller uses total(1)", base_behavior: "Returns 2", head_behavior: "Returns 0",
+      impact: "The returned count is two below the existing contract",
+    };
+    const finding = {
+      file: "app.py", line: 2, severity: "warning", category: "correctness", message: "计数结果现在少了两个单位。",
+    };
+    const trace: string[] = [];
+    const provider: ProviderStream = (model, context, opts) => {
+      const first = context.messages.find((message) => message.role === "user") as any;
+      const initial = JSON.parse(first.content[0].text);
+      const text = JSON.stringify(context);
+      if (initial.claim) {
+        steps.verifier++;
+        trace.push("verification");
+        assert(!text.includes("consumer-private-marker"));
+        assert(!text.includes("base contract observation"));
+        assert(!text.includes("record_investigation"));
+        const citations = Object.keys(records(context)).map((source_id) => ({ source_id, start_line: 2, end_line: 2 }));
+        assert.equal(citations.length, 2);
+        return scripted([() => [call("approve", "record_verdict", {
+          outcome: "confirmed", reason: "同输入条件下由加一改成减一。", approval: initial.approval,
+          citations, missing_evidence: [],
+        })]], requests)(model, context, opts);
+      }
+      const worker = initial.perspective.startsWith("Compare") ? "contract" : "consumer";
+      const step = steps[worker]++;
+      const work_id = initial.investigations.items[0].work_id;
+      const closure = context.messages.some((message) => {
+        if (message.role !== "user" || typeof message.content === "string") return false;
+        const part = message.content[0];
+        return part?.type === "text" && JSON.parse(part.text).phase === "closure";
+      });
+      if (step < 2) assert(!closure);
+      const answers: Array<(ctx: any) => any[]> = [() => {
+        if (step === 0) return [
+          call("read-base", "read_source", { path: "app.py", side: "base" }),
+          call("read-head", "read_source", { path: "app.py", side: "head" }),
+        ];
+        if (step === 1) {
+          const evidence_ids = Object.keys(records(context));
+          assert.equal(evidence_ids.length, 2);
+          assert(!text.includes("base contract observation") && !text.includes("consumer-private-marker"));
+          const observation = worker === "contract" ? "base contract observation" : "consumer reaches total(1)";
+          return [
+            call("observe", "record_investigation", { work_id, outcome: "assessed", observation,
+              reason: worker === "contract" ? "compared behavior" : "consumer-private-marker", evidence_ids }),
+            ...(worker === "contract" ? [call("submit", "submit_candidate", { candidate: finding, hypothesis, evidence_ids })] : []),
+            call("checkpoint", "finish_review", { summary: "First pass saved", gaps: [] }),
+          ];
+        }
+        if (step === 2) {
+          trace.push(`${worker}-closure`);
+          assert(closure);
+          assert.equal(steps.verifier, 1);
+          assert(!text.includes("consumer-private-marker") || worker === "consumer");
+          return [call("exchange", "read_work", { view: "exchange", work_id }),
+            call("feedback", "read_work", { view: "feedback", work_id })];
+        }
+        assert.equal(step, 3);
+        const messages = context.messages.filter((m) => m.role === "toolResult") as any[];
+        const payload = (name: string) => JSON.parse(messages.find((m) => m.toolCallId === name).content[0].text);
+        const received = payload("exchange").peer_observations;
+        assert.equal(received.length, mode === "collaborative" ? 1 : 0);
+        if (received.length) {
+          assert.equal(received[0].observation, worker === "contract" ? "consumer reaches total(1)" : "base contract observation");
+          assert(!Object.hasOwn(received[0], "reason"));
+        }
+        assert.equal(payload("feedback").feedback.length, worker === "contract" ? 1 : 0);
+        assert(!text.includes("consumer-private-marker") || worker === "consumer");
+        return [call("finish", "finish_review", { summary: "Checked scope and feedback", gaps: [] })];
+      }];
+      return scripted(answers, requests)(model, context, opts);
+    };
+    const config: RuntimeConfig = { stateDir: f.stateDir, apiKey: "offline", maxOutputTokens: 2048,
+      thinkingLevel: "off", providerStream: provider };
+    let host = await f.createHost();
+    let result: any;
+    try {
+      result = await runReview(host, config);
+      assert.equal(result.status, "completed", JSON.stringify(result.sessions));
+      assert.equal(result.review_comments.length, 1);
+      assert.deepEqual(steps, { contract: 4, consumer: 4, verifier: 1 });
+      assert.equal(trace[0], "verification");
+      assert.equal(result.usage.requests, 9);
+      assert.equal(result.usage.uncertain_requests, 0);
+      assert.equal(result.investigation.mode, mode);
+      for (const perspective of result.investigation.perspectives) {
+        assert.equal(result.investigation.initial_checkpoints[perspective].summary, "First pass saved");
+        const file = result.sessions.find((s: any) => s.id === perspective).file;
+        const entries = (await readFile(file, "utf8")).trim().split("\n").map((row) => JSON.parse(row));
+        assert.equal(entries.filter((entry) => entry.customType === "investigation_closure").length, 1);
+      }
+    } finally { await host.close(); }
+    const files: string[] = [join(f.stateDir, "review.sqlite"), join(f.stateDir, "result.json"),
+      ...result.sessions.map((s: any) => s.file)];
+    const identify = async () => Promise.all(files.map(async (path) => ({ bytes: await readFile(path), mtime: (await stat(path)).mtimeMs })));
+    const before = await identify();
+    host = await f.createHost();
+    try {
+      assert.deepEqual(await runReview(host, { ...config, apiKey: "", providerStream: () => { throw new Error("terminal restart dispatched") } }), result);
+    } finally { await host.close(); }
+    assert.deepEqual(await identify(), before);
+  });
+}
+
+test("a budget checkpoint survives a host restart at the closure boundary", async () => {
+  const f = await fixture({ investigation_mode: "collaborative", max_requests: 12, max_tokens: 500000 });
+  const initialRequests = new Map<string, number>();
+  const closureRequests = new Set<string>();
+  const provider: ProviderStream = (model, context, options) => {
+    const parts = context.messages.flatMap((message) => message.role === "user"
+      ? typeof message.content === "string" ? [message.content] : message.content.flatMap((part) => part.type === "text" ? [part.text] : [])
+      : []);
+    const first = JSON.parse(parts[0]);
+    const perspective = first.perspective as string;
+    assert(perspective);
+    const closure = parts.some((text) => JSON.parse(text).phase === "closure");
+    const step = initialRequests.get(perspective) ?? 0;
+    if (closure) {
+      assert.equal(step, 3);
+      assert(!closureRequests.has(perspective));
+      closureRequests.add(perspective);
+      return scripted([() => [call("complete", "finish_review", { summary: "Saved closure", gaps: [] })]], [])(model, context, options);
+    }
+    initialRequests.set(perspective, step + 1);
+    const actions = [
+      () => [call("base", "read_source", { path: "app.py", side: "base" })],
+      () => [call("head", "read_source", { path: "app.py", side: "head" })],
+      () => [call("assess", "record_investigation", { work_id: first.investigations.items[0].work_id,
+        outcome: "assessed", evidence_ids: Object.keys(records(context)),
+        observation: "The return expression now subtracts", reason: "Both originals were read" })],
+    ];
+    assert(actions[step], "first-pass allowance should stop dispatch");
+    return scripted([actions[step]], [])(model, context, options);
+  };
+  const config: RuntimeConfig = { stateDir: f.stateDir, apiKey: "offline", maxOutputTokens: 2048,
+    thinkingLevel: "off", providerStream: provider };
+  let host = await f.createHost();
+  const originals = host.call.bind(host);
+  host.call = async <T = any>(method: string, params = {}): Promise<T> => {
+    const result = await originals<T>(method, params);
+    if (method === "begin_closure") throw new Error("simulated host restart after closure checkpoint");
+    return result;
+  };
+  let checkpointFiles: string[];
+  try {
+    await assert.rejects(runReview(host, config), /simulated host restart/);
+    const saved = await host.call("result");
+    assert.equal(saved.investigation.closure_started, true);
+    assert.equal(saved.usage.requests, 6);
+    checkpointFiles = saved.sessions.map((entry: { file: string }) => entry.file);
+    assert.equal(closureRequests.size, 0);
+    for (const checkpoint of Object.values(saved.investigation.initial_checkpoints) as Array<{ gaps: string[] }>) {
+      assert.match(checkpoint.gaps[0], /allowance cannot admit/);
+    }
+  } finally { await host.close(); }
+  host = await f.createHost();
+  try {
+    const result = await runReview(host, config);
+    assert.equal(result.status, "completed", JSON.stringify(result.sessions));
+    assert.equal(result.usage.requests, 8);
+    assert.equal(closureRequests.size, 2);
+    assert.deepEqual(result.sessions.map((entry: { file: string }) => entry.file), checkpointFiles);
+  } finally { await host.close(); }
+});
+
+test("two in-flight discovery requests drain before the interrupted run is finalized", async () => {
+  const f = await fixture({ investigation_mode: "collaborative", max_tokens: 500000 });
+  const controller = new AbortController();
+  const host = await f.createHost();
+  let dispatched = 0;
+  let drained = 0;
+  const provider: ProviderStream = (model, _context, options) => {
+    const stream = createAssistantMessageEventStream();
+    const signal = options?.signal;
+    assert(signal && !signal.aborted);
+    signal.addEventListener("abort", () => {
+      drained++;
+      const message: AssistantMessage = {
+        role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [],
+        stopReason: "aborted", timestamp: Date.now(), errorMessage: "interrupted",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      };
+      stream.push({ type: "error", reason: "aborted", error: message });
+      stream.end();
+    }, { once: true });
+    if (++dispatched === 2) queueMicrotask(() => controller.abort());
+    return stream;
+  };
+  try {
+    const result = await runReview(host, { stateDir: f.stateDir, apiKey: "offline", maxOutputTokens: 2048,
+      thinkingLevel: "off", providerStream: provider, signal: controller.signal });
+    assert.equal(dispatched, 2);
+    assert.equal(drained, 2);
+    assert.equal(result.usage.requests, 2);
+    assert.equal(result.usage.unknown_usage, 2);
+    assert.equal(result.usage.uncertain_requests, 0);
+    assert.equal(result.investigation.closure_started, false);
+    assert.equal(result.status, "partial");
+  } finally { controller.abort(); await host.close(); }
+});

@@ -106,10 +106,23 @@ class GitSnapshot:
             self._cache[key] = raw.decode("utf-8")
         return self._cache[key]
 
-    def read(self, path: str, side: str = "head", start: int = 1, end: int | None = None) -> dict:
+    def is_empty_blob(self, path: str, side: str) -> bool:
+        # Only a successful fixed-source read establishes that a side has no lines.
+        # Missing, binary, nonregular and inaccessible objects still need a disposition.
+        try:
+            return self.text(path, side) == ""
+        except (ValueError, subprocess.SubprocessError):
+            return False
+
+    def read(
+        self, path: str, side: str = "head", start: int = 1, end: int | None = None, *, allow_empty: bool = False
+    ) -> dict:
         if type(start) is not int or start < 1 or (end is not None and (type(end) is not int or end < start)):
             raise ValueError("source ranges are inclusive one-based lines")
-        rows = self.text(path, side).splitlines(keepends=True)
+        text = self.text(path, side)
+        if allow_empty and not text:
+            return {"empty_blob": {"path": path, "side": side}, "navigation_only": True}
+        rows = text.splitlines(keepends=True)
         wanted_end = end if end is not None else len(rows)
         chosen = []
         size = 0
@@ -248,6 +261,10 @@ class GitSnapshot:
         from reviewforge.pi_host.relationships import related
 
         return related(self, symbol, question, file_glob, side, relation, anchor_path, offset)
+
+    def planning_patches(self) -> dict[str, str]:
+        # Bounded lexical navigation for grouping. Missing upstream patches stay unknown.
+        return {row["filename"]: (row.get("patch") or "")[:4000] for row in (self._declared or {}).get("files", [])}
 
     def manifest(self) -> dict:
         return {

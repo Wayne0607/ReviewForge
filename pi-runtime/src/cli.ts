@@ -12,6 +12,7 @@ const { values } = parseArgs({ options: {
   "repo-name": { type: "string" }, "state-dir": { type: "string" },
   "change-manifest": { type: "string" },
   "probe-images": { type: "string" },
+  "investigation-mode": { type: "string", default: "single" },
   "context-target-tokens": { type: "string", default: "96000" },
   python: { type: "string", default: process.env.REVIEWFORGE_PYTHON ?? "python" },
   "max-tokens": { type: "string", default: "15000000" },
@@ -22,11 +23,15 @@ const { values } = parseArgs({ options: {
 } });
 
 if (values.help) {
-  console.log("npm run review -- --repo PATH --base FULL_SHA --head FULL_SHA --state-dir PATH [--change-manifest PATH] [--python PATH] [--preflight]");
+  console.log("npm run review -- --repo PATH --base FULL_SHA --head FULL_SHA --state-dir PATH [--change-manifest PATH] [--investigation-mode single|independent|collaborative] [--python PATH] [--preflight]");
 } else {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
   for (const field of ["repo", "base", "head", "state-dir"] as const) {
     if (!values[field]) throw new Error(`Missing --${field}; use --help`);
+  }
+  const investigationMode = values["investigation-mode"];
+  if (investigationMode !== "single" && investigationMode !== "independent" && investigationMode !== "collaborative") {
+    throw new Error("--investigation-mode must be single, independent, or collaborative");
   }
   const stateDir = resolve(values["state-dir"]!);
   const kernel = createHash("sha256");
@@ -79,7 +84,8 @@ if (values.help) {
         max_tokens: Number(values["max-tokens"]), max_requests: Number(values["max-requests"]),
         max_output_tokens: config.maxOutputTokens, request_timeout_ms: config.requestTimeoutMs,
         context_target_tokens: config.contextTargetTokens, probe_images: probeImages,
-        thinking_level: "high", temperature: "provider-default" },
+        thinking_level: "high", temperature: "provider-default",
+        ...(investigationMode === "single" ? {} : { investigation_mode: investigationMode }) },
     });
     if (values.preflight) {
       console.log(JSON.stringify({ snapshot: initial.snapshot, status: "preflight_passed", model_requests: 0 }));

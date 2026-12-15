@@ -242,6 +242,10 @@ async def main(args):
         raise ValueError("Expected the frozen inputs and distinct sample numbers")
     items = {item["pr_number"]: item for item in json.loads(raw)["prs"]}
     cfg = settings(args.settings)
+    if args.limit_optional_retries:
+        if args.mode != "pipeline" or not hasattr(cfg.v3, "limit_optional_retries"):
+            raise ValueError("Optional retry policy requires a compatible pipeline")
+        cfg.v3.limit_optional_retries = True
     for number in args.pr:
         item = items[number]
         directory = args.out / f"{args.mode}-{number:02}"
@@ -273,6 +277,7 @@ async def main(args):
             requests=receipts.count,
             input_sha256=item["input_sha256"],
             provider_stop=receipts.stopped,
+            limit_optional_retries=args.mode == "pipeline" and getattr(cfg.v3, "limit_optional_retries", False),
             source=str(Path(model_router.__file__).resolve()),
         )
         write(directory / "result.json", result)
@@ -288,5 +293,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--pr", type=int, nargs="+", required=True, choices=range(1, 41))
     parser.add_argument("--mode", choices=["single", "pipeline"], required=True)
+    parser.add_argument("--limit-optional-retries", action="store_true")
     logging.disable(logging.CRITICAL)
     asyncio.run(main(parser.parse_args()))

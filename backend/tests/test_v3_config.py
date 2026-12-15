@@ -228,3 +228,9 @@ class TestV3InvalidValues:
         result = _v3_from_dict({})
         assert result.enabled is False
         assert result.evidence_mode == "shadow"
+
+
+@pytest.mark.parametrize("value", [False, None, "false", "true", "typo", 1, True])
+def test_limit_optional_retries_requires_explicit_boolean(value):
+    assert not V3Config().limit_optional_retries
+    assert _v3_from_dict({"limit_optional_retries": value}).limit_optional_retries is (value is True)

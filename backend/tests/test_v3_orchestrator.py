@@ -1364,3 +1364,76 @@ class TestBroadPassTracking:
         sec_cell = ledger.get_cell("su_auth", CoverageDimension.SECURITY)
         assert sec_cell is not None
         assert sec_cell.status == CoverageStatus.ABSTAINED  # no unit-specific finding
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "enabled",
+        "default",
+        "high",
+        "signal",
+        "unresolved",
+        "large",
+        "other",
+        "failed",
+        "finding",
+        "durable",
+        "mandatory",
+    ],
+)
+async def test_optional_retries_require_quiet_small_resolved_change(mode):
+    from reviewforge.engine.semantic_diff import SemanticChangeSet
+
+    orch = _orchestrator(v3_enabled=True, v3_limit_optional_retries=mode != "default")
+    unit = SemanticUnit(
+        id="total",
+        path="cart.py",
+        symbol="total",
+        start_line=1,
+        end_line=2,
+        added_lines=[1, 2],
+        risk_score=0.25 if mode == "high" else 0.2,
+        risk_signals=[{"type": "contract-surface"}] if mode == "signal" else [],
+    )
+    changes = SemanticChangeSet(units=[unit], unresolved_files=["other.py"] if mode == "unresolved" else [])
+    orch._v3_change_set = changes
+    ledger = CoverageLedger.from_change_set(changes.to_dict())
+    orch._v3_ledger = ledger
+    state = _make_state(
+        files_changed=["cart.py"], file_diffs={"cart.py": "@@ -0,0 +1,2 @@\n+def total():\n+    return 0"}
+    )
+    if mode == "large":
+        state.file_diffs["cart.py"] += "\n-old" * 19
+    if mode == "other":
+        state.files_changed.append("other.py")
+    if mode != "mandatory":
+        orch._track_broad_pass_coverage("broad", "correctness_reviewer", ["cart.py"], [])
+    if mode == "durable":
+        orch._db = AsyncMock()
+        saved = orch._stable_specialized_task_id("v3_closure", unit.id, "performance", "1")
+        orch._db.get_task_checkpoints.return_value = [{"task_id": saved, "status": "completed"}]
+
+    async def execute(task, _state):
+        if "performance" in task.rationale:
+            if mode == "failed" and len(ledger.get_cell(unit.id, CoverageDimension.PERFORMANCE).assigned_task_ids) == 1:
+                raise RuntimeError("temporary")
+            if mode == "finding":
+                return [Finding(file="cart.py", line=2, category="bug", message="wrong total")]
+        return []
+
+    reviewer = MagicMock()
+    reviewer.execute = AsyncMock(side_effect=execute)
+    with patch.object(orch, "_create_reviewer", return_value=reviewer):
+        await orch._v3_run_targeted_closure(state, "run", set())
+    skipped = [d["dimension"] for name, d in orch._events.events if name == "v3.coverage.optional_retry_skipped"]
+    assert skipped == (["compatibility", "performance"] if mode == "enabled" else [])
+    correctness = ledger.get_cell(unit.id, CoverageDimension.CORRECTNESS)
+    assert len(correctness.assigned_task_ids) == 2
+    compatibility = ledger.get_cell(unit.id, CoverageDimension.COMPATIBILITY)
+    assert len(compatibility.assigned_task_ids) == (1 if mode == "enabled" else 2)
+    assert compatibility.status == CoverageStatus.ABSTAINED and not compatibility.evidence
+    if mode == "durable":
+        assert state.tasks[saved].status == "completed"
+    if mode == "failed":
+        assert len(ledger.get_cell(unit.id, CoverageDimension.PERFORMANCE).assigned_task_ids) == 2

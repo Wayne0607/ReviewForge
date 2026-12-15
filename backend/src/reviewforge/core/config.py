@@ -134,6 +134,7 @@ class V3Config:
     coverage_max_attempts: int = 2
     evidence_mode: str = "shadow"
     evidence_max_candidates: int = 20
+    limit_optional_retries: bool = False
 
 
 @dataclass
@@ -334,6 +335,8 @@ def _v3_from_dict(data: dict[str, Any]) -> V3Config:
         cfg.coverage_min_risk_score = _normalize_float(data["coverage_min_risk_score"], 0.15, 0.0)
     if "coverage_max_cells_per_round" in data:
         cfg.coverage_max_cells_per_round = _normalize_int(data["coverage_max_cells_per_round"], 24, 1)
+    # An unrecognized value must not silently reduce the review budget.
+    cfg.limit_optional_retries = data.get("limit_optional_retries") is True
     if "coverage_max_attempts" in data:
         cfg.coverage_max_attempts = _normalize_int(data["coverage_max_attempts"], 2, 1)
     if "evidence_mode" in data:

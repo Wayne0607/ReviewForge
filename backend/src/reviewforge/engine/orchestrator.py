@@ -299,6 +299,7 @@ class Orchestrator:
         v3_evidence_max_candidates: int = 20,
         output_language: str = "zh-CN",
         pipeline_v4_config: PipelineV4Config | None = None,
+        v3_limit_optional_retries: bool = False,
     ) -> None:
         self._registry = registry
         self._gateway = gateway
@@ -344,6 +345,7 @@ class Orchestrator:
 
         # V3 coverage-driven pipeline config
         self._v3_enabled = v3_enabled
+        self._v3_limit_optional_retries = v3_limit_optional_retries
         self._v3_coverage_min_risk_score = min(1.0, max(0.0, v3_coverage_min_risk_score))
         self._v3_coverage_max_cells_per_round = max(1, v3_coverage_max_cells_per_round)
         self._v3_coverage_max_attempts = max(1, v3_coverage_max_attempts)
@@ -2481,6 +2483,39 @@ class Orchestrator:
                     except (ValueError, KeyError):
                         pass
 
+    def _can_limit_optional_retries(self, state: StateStore, wave_cells: list[CoverageCell]) -> bool:
+        """Only trim repeat probes after an uneventful first wave on a small, resolved change."""
+        changes = self._v3_change_set
+        if not self._v3_limit_optional_retries or not changes or not self._v3_ledger:
+            return False
+        if changes.unresolved_files or len(changes.units) != 1 or state.findings:
+            return False
+        unit = changes.units[0]
+        patch = (state.file_diffs or {}).get(unit.path, "")
+        if (
+            state.files_changed != [unit.path]
+            or not unit.symbol
+            or not unit.added_lines
+            or not 0 < sum(line.startswith(("+", "-")) for line in patch.splitlines()) <= 20
+            or not 0 <= unit.risk_score < 0.25
+            or unit.risk_signals
+            or any(task.status == "failed" for task in state.tasks.values())
+        ):
+            return False
+        # A broad pass alone never removes a focused check. Stop only when the
+        # remaining wave consists entirely of optional, previously attempted probes.
+        return all(
+            not cell.mandatory
+            and cell.dimension in (CoverageDimension.COMPATIBILITY, CoverageDimension.PERFORMANCE)
+            and cell.status == CoverageStatus.ABSTAINED
+            and cell.assigned_task_ids
+            for cell in wave_cells
+        ) and all(
+            cell.status == CoverageStatus.ABSTAINED and cell.assigned_task_ids
+            for cell in self._v3_ledger.cells
+            if cell.mandatory
+        )
+
     async def _v3_run_targeted_closure(
         self,
         state: StateStore,
@@ -2526,6 +2561,19 @@ class Orchestrator:
             ]
             if not wave_cells:
                 break
+            if _wave and self._can_limit_optional_retries(state, wave_cells):
+                # Respect existing checkpoints when resuming under a new policy.
+                if not any(
+                    self._stable_specialized_task_id("v3_closure", cell.unit_id, cell.dimension.value, str(_wave))
+                    in durable_checkpoints
+                    for cell in wave_cells
+                ):
+                    for cell in wave_cells:
+                        self._events.emit(
+                            "v3.coverage.optional_retry_skipped",
+                            {"unit_id": cell.unit_id, "dimension": cell.dimension.value, "wave": _wave},
+                        )
+                    break
 
             wave_items: list[tuple[CoverageCell, Any, ReviewTask, Any]] = []
             item_by_task_id: dict[str, tuple[CoverageCell, Any, ReviewTask, Any]] = {}

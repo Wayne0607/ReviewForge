@@ -216,7 +216,9 @@ async def test_single_cli_uses_guarded_transport_and_isolated_output(tmp_path, m
         return httpx.Response(200, json=body)
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", offline)
-    args = Namespace(pr=[1], mode="single", inputs=inputs, out=tmp_path / "runs", settings=tmp_path)
+    args = Namespace(
+        pr=[1], mode="single", limit_optional_retries=False, inputs=inputs, out=tmp_path / "runs", settings=tmp_path
+    )
     await go.main(args)
     summary = json.loads((args.out / "single-01" / "result.json").read_bytes())
     assert summary["requests"] == 1 and not summary["provider_stop"]

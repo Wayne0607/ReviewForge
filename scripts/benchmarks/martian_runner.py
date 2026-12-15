@@ -479,6 +479,7 @@ async def _build_runtime(
             v3_coverage_min_risk_score=cfg.v3.coverage_min_risk_score,
             v3_coverage_max_cells_per_round=cfg.v3.coverage_max_cells_per_round,
             v3_coverage_max_attempts=cfg.v3.coverage_max_attempts,
+            v3_limit_optional_retries=cfg.v3.limit_optional_retries,
             v3_evidence_mode=cfg.v3.evidence_mode,
             v3_evidence_max_candidates=cfg.v3.evidence_max_candidates,
             output_language=cfg.output_language,

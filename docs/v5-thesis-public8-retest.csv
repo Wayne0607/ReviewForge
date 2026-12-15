@@ -1,0 +1,9 @@
+slot,repo,pr,input_sha256,status,calls,unknown,tokens,go,over120,over300,findings,comments,mandatory,covered,selected,attempts,longest_seconds,references,hits,comment_to_reference,resumed
+05,grafana/grafana,97529,da90493433d148e81243d2aaec753e7e34c7375a72bec566b4b843419dd21154,partial,24,1,240247,0.10561815,5,3,3,1,8,0,6,11,456.3,2,1,1-1,1
+16,keycloak/keycloak,40940,4e812e4bd6fc0e41af87841191535a404a224e7e760c5648fdacdfa72f29671f,completed,47,0,252105,0.10393411,5,1,18,2,13,8,23,41,337.9,2,1,1-2,0
+20,getsentry/sentry,80528,9cf9bf78f6bd04cd92cbcac7575f7fb3792abd12b15a7ada44ff50a7a4c1308b,completed,14,0,79479,0.02763248,1,0,2,1,6,2,3,11,151.0,2,1,1-1,0
+21,getsentry/sentry,77754,565757586065149c3be179c62c5bdd14cea00fc983a3f854b58b34b5ae65cd05,completed,27,0,192859,0.09111870,4,0,10,1,24,3,11,32,213.2,4,1,1-1,0
+29,grafana/grafana,90939,35ba605274f368e9fc7f11d9c2d1b209886f51f2da13ed7d6f86125fe27e54c2,completed,16,0,75482,0.02267330,0,0,5,0,2,2,2,4,28.4,2,0,,0
+34,ai-code-review-evaluation/discourse-graphite,9,5ad5be7e432bf972e8e467f7409130b934a1cdca05107e47ea21d67f4f8e6257,completed,38,1,328774,0.13868393,5,1,10,0,22,6,24,44,557.0,2,0,,1
+41,ai-code-review-evaluation/discourse-graphite,1,1cd91a24580f8f3e88fee58ac72b93b1bc1bd4dec8748b6a3fa8549a2137b2fb,completed,32,0,221282,0.09947187,3,0,19,2,9,9,9,19,253.1,4,1,1-2,0
+45,calcom/cal.com,14943,debf4edd2bab027c18c52a08eea811cbfb7fba819fcad2fc4c0b7baaf8fe92b3,completed,19,0,118717,0.04702783,1,0,7,1,3,1,1,4,151.4,2,1,1-1,0

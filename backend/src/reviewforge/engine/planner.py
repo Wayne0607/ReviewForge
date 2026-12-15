@@ -207,6 +207,7 @@ class Planner:
             "head_sha": state.head_sha,
             "files_changed": state.files_changed,
             "diff_summary": state.diff_summary,
+            "diffs": state.file_diffs,
             "language_summary": file_langs,
             "done_reviewers": sorted(done_reviewers),
             "notes": [{"from": n.from_agent, "type": n.type, "content": n.content} for n in (notes or [])],

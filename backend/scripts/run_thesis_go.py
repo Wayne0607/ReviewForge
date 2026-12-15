@@ -160,12 +160,13 @@ class FixtureGitHub(MockGitHubClient):
         self.lines = len(item["sources"]["change.py"].splitlines())
         self.files = [
             dict(
-                filename="change.py",
+                filename=path,
                 status="added",
-                additions=self.lines,
+                additions=len(item["sources"][path].splitlines()),
                 deletions=0,
-                patch=item["file_diffs"]["change.py"],
+                patch=patch,
             )
+            for path, patch in item["file_diffs"].items()
         ]
 
     async def get_file_diff(self, repo, pr_number, file_path):
@@ -198,9 +199,9 @@ async def pipeline(item, router, cfg, directory):
         repo="demo/fixtures",
         pr_number=item["pr_number"],
         head_sha=item["input_sha256"],
-        files_changed=["change.py"],
+        files_changed=list(item["file_diffs"]),
         file_diffs=item["file_diffs"],
-        diff_summary=f"--- change.py (+{github.lines} -0)\n" + item["file_diffs"]["change.py"],
+        diff_summary="\n".join(f"--- {f['filename']} (+{f['additions']} -0)\n{f['patch']}" for f in github.files),
     )
     populate_file_changes(state, github.files)
     registry = build_registry()

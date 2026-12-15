@@ -20,6 +20,7 @@ from reviewforge.core.database import Database
 from reviewforge.core.state import StateStore
 from reviewforge.engine.declarations_v4 import extract_code_definitions
 from reviewforge.engine.detectors.unified_diff import iter_added_lines
+from reviewforge.engine.related_source import IndexedSource, collect_links, matches_module
 from reviewforge.engine.sibling_invariants import analyze_sibling_invariants
 from reviewforge.engine.symbol_extractor import (
     CallInfo,
@@ -94,6 +95,8 @@ class ContextEngine:
         return extract_code_definitions(content, path) if self._v4_declarations else extract_definitions(content, path)
 
     async def build(self, state: StateStore) -> dict[str, Any]:
+        state.related_source = []
+        index: dict[str, IndexedSource] = {}
         await self._gateway.ensure_file_diffs(state)
         selected = [path for path in state.files_changed if detect_language(path) in _SUPPORTED_LANGUAGES][:_MAX_FILES]
 
@@ -101,17 +104,17 @@ class ContextEngine:
 
         async def inspect(path: str) -> ImpactFile:
             async with semaphore:
-                return await self._inspect_file(path, state)
+                return await self._inspect_file(path, state, index)
 
         files = await asyncio.gather(*(inspect(path) for path in selected))
-        symbols = self._rank_search_symbols(files)
+        symbols = self._rank_search_symbols(files, None if self._v4_declarations else index)
         references = await self._find_references(symbols, state)
         known_paths = {
             *state.files_changed,
             *(path for item in references for path in item["paths"]),
         }
         graph_context = await self._load_graph_context(symbols, known_paths)
-        wiki_context = await self._load_wiki_context(files, references, state)
+        wiki_context = await self._load_wiki_context(files, references, state, index)
         resource_context = _resource_context(state.files_changed, state.file_diffs or {})
 
         test_paths = sorted({path for item in references for path in item["paths"] if _is_test_path(path)})[
@@ -145,10 +148,14 @@ class ContextEngine:
                 < len([path for path in state.files_changed if detect_language(path) in _SUPPORTED_LANGUAGES]),
             },
         }
+        if not self._v4_declarations:
+            state.related_source = collect_links(index, state.head_sha)
         state.impact_manifest = manifest
         return manifest
 
-    async def _inspect_file(self, path: str, state: StateStore) -> ImpactFile:
+    async def _inspect_file(
+        self, path: str, state: StateStore, index: dict[str, IndexedSource] | None = None
+    ) -> ImpactFile:
         diff = (state.file_diffs or {}).get(path, "")
         added_lines = sorted({line for line, _content in iter_added_lines(diff)})
         content = ""
@@ -167,6 +174,8 @@ class ContextEngine:
             definitions = self._definitions(content, path)
             imports = extract_imports(content, path)
             calls = extract_calls(content, path)
+            if index is not None and not self._v4_declarations:
+                index[path] = IndexedSource(content, definitions, imports, calls, set(added_lines))
             changed = [symbol for symbol in definitions if _touches_changed_line(symbol, added_lines)]
         else:
             changed, imports = extract_diff_symbols(diff, path)
@@ -248,9 +257,16 @@ class ContextEngine:
         )
 
     @staticmethod
-    def _rank_search_symbols(files: list[ImpactFile]) -> list[str]:
+    def _rank_search_symbols(files: list[ImpactFile], index: dict[str, IndexedSource] | None = None) -> list[str]:
         ranked: list[tuple[int, str]] = []
         for item in files:
+            if index and item.path in index:
+                source = index[item.path]
+                # Search the exported name, even if the changed call uses a local alias.
+                changed_calls = {c.callee for c in source.calls if c.line in source.added and not c.receiver}
+                for imp in source.imports:
+                    if imp.import_type in ("named", "destructured") and (imp.local_name or imp.name) in changed_calls:
+                        ranked.append((5, imp.name))
             for symbol in item.changed_symbols:
                 name = str(symbol["name"])
                 score = 4 + int(not name.startswith("_")) + int(bool(_SENSITIVE_NAME.search(name)))
@@ -339,8 +355,9 @@ class ContextEngine:
         files: list[ImpactFile],
         references: list[dict[str, Any]],
         state: StateStore,
+        index: dict[str, IndexedSource],
     ) -> list[dict[str, Any]]:
-        reference_pages = await self._compile_reference_pages(references, state)
+        reference_pages = await self._compile_reference_pages(references, state, index)
         current = ([page for item in files for page in item.wiki_pages] + reference_pages)[:_MAX_WIKI_PAGES]
         if not current:
             return []
@@ -386,35 +403,48 @@ class ContextEngine:
         self,
         references: list[dict[str, Any]],
         state: StateStore,
+        index: dict[str, IndexedSource],
     ) -> list[dict[str, Any]]:
-        requests: list[tuple[str, str]] = []
+        # Give every searched symbol a turn before following additional paths.
+        # A shared file is read once and can contribute to several symbols.
+        paths_by_symbol = {}
         for reference in references:
-            symbol = str(reference.get("symbol", ""))
-            for path in reference.get("paths", []):
-                pair = (symbol, str(path))
-                if pair in requests or detect_language(pair[1]) not in _SUPPORTED_LANGUAGES:
-                    continue
-                requests.append(pair)
-                if len(requests) >= _MAX_REFERENCE_READS:
-                    break
-            if len(requests) >= _MAX_REFERENCE_READS:
-                break
-
+            symbol = reference["symbol"]
+            paths = [p for p in reference["paths"] if detect_language(p) in _SUPPORTED_LANGUAGES]
+            bindings = [imp for source in index.values() for imp in source.imports if imp.name == symbol]
+            if not self._v4_declarations:
+                paths.sort(
+                    key=lambda path: not any(matches_module(imp.source, imp.file_path, path) for imp in bindings)
+                )
+            paths_by_symbol[symbol] = paths
+        if self._v4_declarations:
+            # Historical runs use a symbol/path budget and the original order.
+            requests = [(p, [symbol]) for symbol, paths in paths_by_symbol.items() for p in paths][
+                :_MAX_REFERENCE_READS
+            ]
+        else:
+            by_path: dict[str, list[str]] = {}
+            for rank in range(_MAX_REFERENCE_PATHS):
+                for symbol, paths in paths_by_symbol.items():
+                    if rank < len(paths):
+                        by_path.setdefault(paths[rank], []).append(symbol)
+            requests = list(by_path.items())[:_MAX_REFERENCE_READS]
         semaphore = asyncio.Semaphore(2)
 
-        async def compile_one(symbol: str, path: str) -> list[dict[str, Any]]:
+        async def compile_one(path: str, symbols: list[str]) -> list[dict[str, Any]]:
             async with semaphore:
                 try:
                     content = await self._gateway.invoke("read_file", {"file_path": path}, state)
                 except Exception:
                     return []
-            if len(content) > _MAX_FILE_CHARS:
+            if not content or len(content) > _MAX_FILE_CHARS:
                 return []
             calls = extract_calls(content, path)
-            caller_names = {call.caller for call in calls if call.callee == symbol and call.caller != "<module>"}
-            definitions = [
-                item for item in self._definitions(content, path) if item.name == symbol or item.name in caller_names
-            ]
+            all_definitions = self._definitions(content, path)
+            if not self._v4_declarations:
+                index[path] = IndexedSource(content, all_definitions, extract_imports(content, path), calls, set())
+            caller_names = {call.caller for call in calls if call.callee in symbols and call.caller != "<module>"}
+            definitions = [item for item in all_definitions if item.name in symbols or item.name in caller_names]
             changed_symbols = [
                 {
                     "name": item.name,
@@ -433,11 +463,11 @@ class ContextEngine:
                     content=content,
                     changed_symbols=changed_symbols,
                     source_sha=state.head_sha,
-                    focus_terms=[symbol],
+                    focus_terms=symbols,
                 )
             ]
 
-        groups = await asyncio.gather(*(compile_one(symbol, path) for symbol, path in requests))
+        groups = await asyncio.gather(*(compile_one(path, symbols) for path, symbols in requests))
         return [page for group in groups for page in group]
 
     @staticmethod
@@ -480,6 +510,7 @@ def render_impact_manifest(
     files: list[str] | None = None,
     symbol: str = "",
     max_chars: int = 8_000,
+    related_source: list[dict[str, Any]] | None = None,
 ) -> str:
     """Render a filtered, bounded JSON view suitable for prompts and tools."""
 
@@ -492,6 +523,8 @@ def render_impact_manifest(
     # shallow copy would silently erase shared StateStore evidence after the
     # first prompt.
     payload = copy.deepcopy(manifest)
+    if related_source:
+        payload["related_source"] = related_source
     payload["files"] = [
         {
             "path": item.get("path", ""),
@@ -555,7 +588,23 @@ def render_impact_manifest(
     # Keep tool output valid JSON while progressively dropping lowest-value
     # tail data. A raw string slice can leave the model with malformed evidence.
     payload["truncated"] = True
-    for key in ("historical_graph", "wiki_pages", "risk_signals", "references", "files", "sibling_invariants"):
+    # With two-sided excerpts available, trim discovery metadata before verbatim
+    # contract facts. The planner, tools and unrelated tasks keep their old order.
+    order = ("historical_graph", "wiki_pages", "risk_signals", "references", "files", "sibling_invariants")
+    task_units = []
+    semantic = {}
+    if related_source:
+        # V3 attaches a PR-wide ledger. Keep global counts, but let unrelated
+        # units yield to in-scope evidence before falling back to an empty view.
+        semantic = payload.get("v3", {}).get("semantic", {})
+        units = semantic.get("units", [])
+        if units and selected_files:
+            task_units = [unit for unit in units if unit.get("path") in selected_files][:8]
+            semantic["units"] = task_units
+            if len(task_units) < len(units):
+                semantic["units_truncated"] = True
+        order = ("historical_graph", "references", "risk_signals", "files", "wiki_pages", "sibling_invariants")
+    for key in order:
         items = payload.get(key)
         while (
             isinstance(items, list)
@@ -564,9 +613,28 @@ def render_impact_manifest(
         ):
             items.pop()
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if task_units and len(text) > max_chars:
+        # Keep the first link. Additional declaration-only hints can yield to
+        # the task's semantic units without modifying the caller's list.
+        links = list(related_source or [])
+        while len(text) > max_chars and len(links) > 1 and links[-1].get("partial_definition"):
+            links.pop()
+            payload["related_source"] = links
+            text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        while len(text) > max_chars and task_units:
+            semantic["units_truncated"] = True
+            task_units.pop()
+            text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     if len(text) <= max_chars:
         return text
-    return json.dumps({"version": manifest.get("version", 1), "truncated": True}, separators=(",", ":"))
+    fallback = {"version": manifest.get("version", 1), "truncated": True}
+    if related_source:
+        with_links = json.dumps(
+            {**fallback, "related_source": related_source}, ensure_ascii=False, separators=(",", ":")
+        )
+        if len(with_links) <= max_chars:
+            return with_links
+    return json.dumps(fallback, separators=(",", ":"))
 
 
 def _touches_changed_line(symbol: SymbolInfo, added_lines: list[int]) -> bool:

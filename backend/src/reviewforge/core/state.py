@@ -213,6 +213,9 @@ class StateStore:
     # the immutable PR head and is safe to share by deep-copy/read-only views.
     impact_manifest: dict[str, Any] = field(default_factory=dict, repr=False)
 
+    # Ephemeral head excerpts for the correctness task only, excluded from snapshots.
+    related_source: list[dict[str, Any]] = field(default_factory=list, repr=False, kw_only=True)
+
     # Runtime state
     findings: dict[str, Finding] = field(default_factory=dict)
     tasks: dict[str, ReviewTask] = field(default_factory=dict)

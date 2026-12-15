@@ -26,6 +26,7 @@ from reviewforge.engine.budget import MAX_TOOL_CALLS_PER_FILE, MAX_TOOL_OUTPUT_C
 from reviewforge.engine.detectors import detect_dependency_findings, detect_security_findings
 from reviewforge.engine.language import resolve_output_language
 from reviewforge.engine.prompt import build_reviewer_prompt
+from reviewforge.engine.related_source import select_links
 from reviewforge.engine.security_categories import is_security_category, normalize_category
 from reviewforge.tools.gateway import ToolGateway
 from reviewforge.tools.source_excerpt import project_tool_result
@@ -200,6 +201,9 @@ class BaseReviewer:
             "target_language": getattr(self, "_target_language", ""),
             "target_framework": getattr(self, "_target_framework", ""),
             "impact_manifest": state.impact_manifest,
+            "related_source": select_links(state.related_source, files, state.head_sha)
+            if self.reviewer_type == "correctness"
+            else [],
             "review_focus": getattr(self, "_review_focus", ""),
             "output_language": resolve_output_language(state, {"output_language": self._output_language}),
         }
@@ -251,6 +255,9 @@ class BaseReviewer:
             "target_language": getattr(self, "_target_language", ""),
             "target_framework": getattr(self, "_target_framework", ""),
             "impact_manifest": state.impact_manifest,
+            "related_source": select_links(state.related_source, files, state.head_sha)
+            if self.reviewer_type == "correctness"
+            else [],
             "review_focus": getattr(self, "_review_focus", ""),
             "output_language": resolve_output_language(state, {"output_language": self._output_language}),
         }

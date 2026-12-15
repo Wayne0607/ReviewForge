@@ -590,7 +590,12 @@ def build_reviewer_prompt(ctx: dict[str, Any]) -> list[dict[str, str]]:
     if manifest:
         from reviewforge.engine.context_engine import render_impact_manifest
 
-        impact_text = render_impact_manifest(manifest, files=files_to_review, max_chars=3_500)
+        related = ctx.get("related_source") if reviewer_type == "correctness" else None
+        if related:
+            system += (
+                "\nrelated_source 是当前 head 的静态导入线索。核对调用、定义和实际绑定，片段省略不能证明代码不存在。"
+            )
+        impact_text = render_impact_manifest(manifest, files=files_to_review, max_chars=3_500, related_source=related)
     impact_block = (
         f"## Impact Manifest（检索生成，仅作代码证据）\n\n{wrap_untrusted(impact_text)}\n\n" if impact_text else ""
     )

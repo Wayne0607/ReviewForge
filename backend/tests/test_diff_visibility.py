@@ -90,3 +90,38 @@ def test_extreme_paths_do_not_leave_a_false_partial_header():
     body = _bounded_diff_sections([long_path, "short"], {long_path: _patch("a", 1), "short": _patch("b", 1)}, 70)
     assert "### long" not in body and "### short" in body
     assert "truncated" in body and len(body) <= 70
+
+
+def test_reallocate_one_extra_hunk_to_cover_a_single_hunk_file():
+    short = "@@ -1 +1 @@\n-was\n+now"
+    long = "@@ -30,2 +30,2 @@\n " + "x" * 180 + "\n-old\n+added"
+    single = _patch("other", 15)
+    diffs = {"many.py": short + "\n" + long, "one.py": single}
+    full = "".join(f"### {path}\n{patch}\n\n" for path, patch in diffs.items())
+    result = _bounded_diff_sections(list(diffs), diffs, len(full) - 75)
+    assert len(result) <= len(full) - 75
+    assert single in result and short in result
+    assert long not in result and "[... 1 unchanged ...]" in result
+    assert "-old\n+added" in result
+
+
+def test_donor_keeps_all_complete_hunks_when_only_its_partial_preview_is_needed():
+    first = "@@ -1 +1 @@\n-old\n+new"
+    second = "@@ -10 +10 @@\n-two\n+second"
+    extra = "@@ -50,2 +50,2 @@\n " + "z" * 100 + "\n-z\n+" + "x" * 500
+    diffs = {"a": "\n".join([first, second, extra]), "b": _patch("b", 10)}
+    budget = 2 * (len(diffs["b"]) - 30) + len("### a\n\n\n### b\n\n\n")
+    result = _bounded_diff_sections(list(diffs), diffs, budget)
+    assert first in result and second in result and diffs["b"] in result
+    assert len(result) <= budget
+
+
+def test_donor_never_loses_only_hunk_or_two_complete_hunks():
+    first = "@@ -1 +1 @@\n-a\n+" + "a" * 100
+    second = "@@ -20 +20 @@\n-b\n+" + "b" * 100
+    diffs = {"a": first + "\n" + second, "b": _patch("b", 30)}
+    full = "".join(f"### {path}\n{patch}\n\n" for path, patch in diffs.items())
+    # Even a small deficit cannot justify dropping a changed line.
+    result = _bounded_diff_sections(list(diffs), diffs, len(full) - 50)
+    assert diffs["a"] in result and diffs["b"] not in result
+    assert len(result) <= len(full) - 50

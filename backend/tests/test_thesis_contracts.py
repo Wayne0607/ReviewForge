@@ -72,3 +72,95 @@ async def test_forwarded_contract_in_current_review_context(number):
     assert endpoint in gate._build_prompt(finding, state)[1].content
     state.head_sha = "other"
     assert endpoint not in gate._build_prompt(finding, state)[1].content
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "reassigned",
+        "wildcard",
+        "ambiguous",
+        "partial",
+        "shadowed",
+        "conditional",
+        "loop",
+        "decorator",
+        "read_error",
+        "oversize",
+        "full_budget",
+        "no_head",
+        "wrapped_rebound",
+    ],
+)
+async def test_optional_dependency_rejects_unreliable_edges(case):
+    from reviewforge.core.state import StateStore
+    from reviewforge.engine.context_engine import ContextEngine
+
+    item = snapshot(1)
+    sources = item["sources"]
+    if case == "reassigned":
+        sources["tariff.py"] += "quote = other\n"
+    if case == "wildcard":
+        sources["tariff.py"] += "from other import *\n"
+    if case == "wrapped_rebound":
+        sources["rates.py"] += "estimate = other\n"
+    if case == "decorator":
+        sources["tariff.py"] = "@alter\n" + sources["tariff.py"]
+    if case == "conditional":
+        sources["rates.py"] = sources["rates.py"].replace("return quote(items)", "return quote(items) if items else 0")
+    if case == "shadowed":
+        sources["rates.py"] = sources["rates.py"].replace("estimate(items)", "estimate(items, quote)")
+    if case == "loop":
+        sources["rates.py"] = sources["rates.py"].replace(
+            "from tariff import quote", "from change import receipt as quote"
+        )
+    if case == "oversize":
+        sources["tariff.py"] = sources["tariff.py"].replace("return ", "# " + "x" * 800 + "\n    return ")
+
+    class Gateway:
+        def __init__(self):
+            self.searches = []
+            self.reads = []
+
+        async def ensure_file_diffs(self, state):
+            pass
+
+        async def invoke(self, name, args, state):
+            if name == "read_file":
+                path = args["file_path"]
+                self.reads.append(path)
+                if path == "tariff.py" and case == "read_error":
+                    raise OSError("unavailable")
+                return sources.get(path, "")
+            symbol = args["pattern"]
+            self.searches.append(symbol)
+            if symbol == "estimate":
+                return "- rates.py:2" + ("\n- a.py:1\n- b.py:1\n- c.py:1" if case == "full_budget" else "")
+            if symbol == "quote":
+                prefix = "[search scope: snapshot_complete=false]\n" if case == "partial" else ""
+                return prefix + "- tariff.py:1" + ("\n- app/tariff.py:1" if case == "ambiguous" else "")
+            return ""
+
+    gw = Gateway()
+    state = StateStore(
+        repo="example/project",
+        pr_number=1,
+        head_sha="" if case == "no_head" else "rev",
+        files_changed=["change.py"],
+        file_diffs=item["file_diffs"],
+    )
+    await ContextEngine(gw).build(state)
+    assert len(gw.searches) <= 4 and len(gw.reads) <= 5
+    if case != "no_head":
+        assert state.related_source and state.related_source[0]["definition"]["path"] == "rates.py"
+    assert not any("forwarded" in link for link in state.related_source)
+
+
+def test_excessive_forwarded_excerpt_does_not_displace_another_direct_link():
+    from reviewforge.engine.related_source import select_links
+
+    first = dict(head="rev", anchors=["one"], partial_definition=False, definition={"text": "a" * 500})
+    second = dict(head="rev", anchors=["two"], partial_definition=False, definition={"text": "b" * 500})
+    richer = {**first, "forwarded": {"definition": {"text": "c" * 600}}}
+    assert select_links([richer, second], ["one", "two"], "rev") == [first, second]
+    assert select_links([richer], ["one"], "rev") == [richer]

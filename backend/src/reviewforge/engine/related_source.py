@@ -133,19 +133,34 @@ def collect_links(index: dict[str, IndexedSource], head: str) -> list[dict[str, 
     return links
 
 
+def _unique_export(text: str, name: str) -> ast.FunctionDef | None:
+    """Avoid attaching a downstream implementation to a replaced or ambiguous export."""
+    try:
+        module = ast.parse(text)
+    except (SyntaxError, RecursionError):
+        return None
+    functions = [n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == name]
+    if len(functions) != 1 or functions[0].decorator_list:
+        return None
+    if any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names) for n in ast.walk(module)):
+        return None
+    node = functions[0]
+    others = ast.Module(body=[n for n in module.body if n is not node], type_ignores=[])
+    imports, bindings, _, _ = _python_scope_bindings(others)
+    if name in imports or name in bindings:
+        return None
+    return node
+
+
 def forwarded_import(source: IndexedSource, link: dict[str, Any]) -> ImportInfo | None:
     """Find a single direct return through an unconditional Python import."""
     if link["partial_definition"] or not link["definition"]["path"].endswith(".py"):
         return None
-    try:
-        module = ast.parse(source.text)
-    except (SyntaxError, RecursionError):
+    function = _unique_export(source.text, link["symbol"])
+    if not function or function.lineno != link["definition"]["start"]:
         return None
-    functions = [n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == link["symbol"]]
-    if len(functions) != 1 or functions[0].decorator_list or functions[0].lineno != link["definition"]["start"]:
-        return None
-    body = functions[0].body
-    if ast.get_docstring(functions[0]) is not None:
+    body = function.body
+    if ast.get_docstring(function) is not None:
         body = body[1:]
     if len(body) != 1 or not isinstance(body[0], ast.Return):
         return None
@@ -161,20 +176,8 @@ def forwarded_import(source: IndexedSource, link: dict[str, Any]) -> ImportInfo 
 
 def forwarded_definition(text: str, path: str, imp: ImportInfo) -> dict[str, Any] | None:
     """Only attach a complete, bounded, top-level function from the same snapshot."""
-    try:
-        module = ast.parse(text)
-    except (SyntaxError, RecursionError):
-        return None
-    functions = [n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == imp.name]
-    if len(functions) != 1 or functions[0].decorator_list:
-        return None
-    node = functions[0]
-    # A later assignment, import or conditional definition can replace the export.
-    others = ast.Module(body=[n for n in module.body if n is not node], type_ignores=[])
-    imports, bindings, _, _ = _python_scope_bindings(others)
-    if imp.name in imports or imp.name in bindings or "*" in imports:
-        return None
-    if not node.end_lineno:
+    node = _unique_export(text, imp.name)
+    if not node or not node.end_lineno:
         return None
     definition = _excerpt(text.split("\n"), path, node.lineno, node.end_lineno, 780)
     if not definition:

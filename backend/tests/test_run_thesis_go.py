@@ -293,3 +293,23 @@ def test_retry_comparison_checks_policy_and_skipped_dimensions(tmp_path, monkeyp
     log.write_text(log.read_text().replace("performance", "correctness"))
     with pytest.raises(ValueError, match="Inconsistent optional"):
         audit.retry_comparison(old, new, {})
+
+
+async def test_public_run_read_timeout_is_local_and_preserves_other_timeouts(tmp_path, monkeypatch):
+    send = AsyncMock(side_effect=[httpx.ReadTimeout("slow"), reply(), reply(cost=0.1)])
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    meter = go.Receipts.for_public_pr(tmp_path)
+    req = outbound()
+    req.extensions["timeout"] = {"read": 120, "connect": 7, "pool": 4, "write": 8}
+    with pytest.raises(httpx.ReadTimeout):
+        await meter.send(req)
+    assert req.extensions["timeout"] == {"read": 900, "connect": 7, "pool": 4, "write": 8}
+    assert not meter.stopped and meter.limit is None
+    assert json.loads((tmp_path / "01.json").read_bytes())["error"] == "ReadTimeout"
+    assert (await meter.send(outbound())).is_success
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        await meter.send(outbound())
+    assert meter.stopped and meter.count == 3
+    with pytest.raises(RuntimeError, match="provider stop"):
+        await meter.send(outbound())
+    assert send.await_count == 3

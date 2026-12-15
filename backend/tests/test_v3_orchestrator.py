@@ -976,6 +976,7 @@ class TestReviewFocus:
             is_retry=True,
         )
         assert "adversarial" in focus.lower()
+        assert "first attempt found no issue" not in focus.lower()
 
 
 class TestSummaryStructure:

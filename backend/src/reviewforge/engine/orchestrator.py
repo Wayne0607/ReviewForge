@@ -3128,8 +3128,10 @@ class Orchestrator:
         if risk_reasons:
             focus += f" Risk reasons: {', '.join(risk_reasons)}."
         if is_retry:
+            # Failed and abstained attempts can both reach this wave.
             focus += (
-                " This is an adversarial retry — the first attempt found no issue. Look harder for subtle problems."
+                " This is an adversarial retry. Independently check the changed behavior against a concrete"
+                " counterexample. Do not assume a prior verdict or report an issue without evidence."
             )
         return focus
 

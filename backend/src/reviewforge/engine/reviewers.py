@@ -205,6 +205,7 @@ class BaseReviewer:
             if self.reviewer_type == "correctness"
             else [],
             "review_focus": getattr(self, "_review_focus", ""),
+            "planner_lead": task.rationale,
             "output_language": resolve_output_language(state, {"output_language": self._output_language}),
         }
         messages = build_reviewer_prompt(ctx)
@@ -259,6 +260,7 @@ class BaseReviewer:
             if self.reviewer_type == "correctness"
             else [],
             "review_focus": getattr(self, "_review_focus", ""),
+            "planner_lead": task.rationale,
             "output_language": resolve_output_language(state, {"output_language": self._output_language}),
         }
         messages = build_reviewer_prompt(ctx)

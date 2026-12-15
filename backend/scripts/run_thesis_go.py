@@ -60,19 +60,27 @@ def settings(path):
 
 
 class Receipts:
-    """Serialize physical requests per fixture. Leave the latch closed after any failure."""
+    """Serialize physical requests per sample. Fixed fixtures stop on any failure."""
 
     def __init__(self, directory, limit):
         self.directory = directory
         self.limit = limit
+        self._public_pr = False
         self.count = 0
         self.stopped = False
         self.lock = asyncio.Lock()
         self.session = "reviewforge-thesis-" + uuid.uuid4().hex
 
+    @classmethod
+    def for_public_pr(cls, directory):
+        """Meter a public PR without changing review depth or disabling SDK retries."""
+        meter = cls(directory, limit=None)
+        meter._public_pr = True
+        return meter
+
     async def send(self, request):
         async with self.lock:
-            if self.stopped or self.count >= self.limit:
+            if self.stopped or (self.limit is not None and self.count >= self.limit):
                 self.stopped = True
                 raise RuntimeError("Request limit or provider stop")
             self.stopped = True
@@ -84,6 +92,10 @@ class Receipts:
                 or body.get("stream")
             ):
                 raise RuntimeError("Unexpected provider, model or transport")
+            if self._public_pr:
+                # The SDK already set a per-request timeout. Changing the HTTP
+                # client's default alone does not extend the non-streaming read.
+                request.extensions["timeout"] = {**request.extensions.get("timeout", {}), "read": 900.0}
             self.count += 1
             request.headers["x-opencode-session"] = self.session
             request.headers["User-Agent"] = "ReviewForge/5.0.0-thesis"
@@ -103,6 +115,10 @@ class Receipts:
                 data = response.json() if response.is_success else {}
             except BaseException as exc:
                 write(path, dict(error=type(exc).__name__, finished=time.time()))
+                # A transport failure has unknown usage. Record it and let the
+                # caller handle retries. Invalid routes or billing stay latched.
+                if self._public_pr and isinstance(exc, httpx.TransportError):
+                    self.stopped = False
                 raise
             usage = data.get("usage") or {}
             billing = usage.get("opencode") or {}

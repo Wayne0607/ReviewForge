@@ -313,3 +313,17 @@ async def test_public_run_read_timeout_is_local_and_preserves_other_timeouts(tmp
     with pytest.raises(RuntimeError, match="provider stop"):
         await meter.send(outbound())
     assert send.await_count == 3
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+async def test_public_gateway_error_reaches_sdk_and_does_not_block_sibling(tmp_path, monkeypatch, status):
+    gateway_error = httpx.Response(status, text="upstream unavailable")
+    send = AsyncMock(side_effect=[gateway_error, reply()])
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    meter = go.Receipts.for_public_pr(tmp_path)
+    assert await meter.send(outbound()) is gateway_error
+    first = json.loads((tmp_path / "01.json").read_bytes())
+    assert first["status"] == status and not first["ok"] and not first["usage"]
+    assert not meter.stopped
+    assert (await meter.send(outbound())).is_success
+    assert send.await_count == 2

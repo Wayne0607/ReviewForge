@@ -145,6 +145,11 @@ class Receipts:
                 usage.get("total_tokens"),
                 flush=True,
             )
+            if self._public_pr and response.status_code in (502, 503, 504):
+                # Return the actual HTTP error so the SDK can apply its own
+                # retry policy. This response has no confirmed token usage.
+                self.stopped = False
+                return response
             if not ok:
                 raise RuntimeError("Go allowance or response not confirmed")
             self.stopped = False

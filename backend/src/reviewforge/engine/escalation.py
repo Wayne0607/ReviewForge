@@ -564,6 +564,11 @@ class PublicationGateReviewer(EscalationReviewer):
                 target = {"role": role, "path": site["path"], "start": site["start"]}
                 if target not in targets:
                     targets.append(target)
+                if "forwarded" in link:
+                    downstream = link["forwarded"]["definition"]
+                    target = {"role": "forwarded", "path": downstream["path"], "start": downstream["start"]}
+                    if target not in targets:
+                        targets.append(target)
             if targets:
                 locations = json.dumps(targets, ensure_ascii=False, separators=(",", ":"))
                 user += (

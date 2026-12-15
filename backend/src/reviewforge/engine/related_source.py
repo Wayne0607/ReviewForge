@@ -6,6 +6,7 @@ binding, reachability, or a defect. Do not persist the transient source index.
 
 from __future__ import annotations
 
+import ast
 import json
 import posixpath
 from collections import defaultdict
@@ -19,6 +20,7 @@ from reviewforge.engine.symbol_extractor import (
     ImportInfo,
     SymbolInfo,
     _python_proven_import_calls,
+    _python_scope_bindings,
     detect_language,
 )
 
@@ -131,10 +133,67 @@ def collect_links(index: dict[str, IndexedSource], head: str) -> list[dict[str, 
     return links
 
 
+def forwarded_import(source: IndexedSource, link: dict[str, Any]) -> ImportInfo | None:
+    """Find a single direct return through an unconditional Python import."""
+    if link["partial_definition"] or not link["definition"]["path"].endswith(".py"):
+        return None
+    try:
+        module = ast.parse(source.text)
+    except (SyntaxError, RecursionError):
+        return None
+    functions = [n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == link["symbol"]]
+    if len(functions) != 1 or functions[0].decorator_list or functions[0].lineno != link["definition"]["start"]:
+        return None
+    body = functions[0].body
+    if ast.get_docstring(functions[0]) is not None:
+        body = body[1:]
+    if len(body) != 1 or not isinstance(body[0], ast.Return):
+        return None
+    call = body[0].value
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+        return None
+    local = call.func.id
+    if (call.lineno, local) not in _python_proven_import_calls(source.text):
+        return None
+    imports = [i for i in source.imports if i.import_type == "named" and (i.local_name or i.name) == local]
+    return imports[0] if len(imports) == 1 else None
+
+
+def forwarded_definition(text: str, path: str, imp: ImportInfo) -> dict[str, Any] | None:
+    """Only attach a complete, bounded, top-level function from the same snapshot."""
+    try:
+        module = ast.parse(text)
+    except (SyntaxError, RecursionError):
+        return None
+    functions = [n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == imp.name]
+    if len(functions) != 1 or functions[0].decorator_list:
+        return None
+    node = functions[0]
+    # A later assignment, import or conditional definition can replace the export.
+    others = ast.Module(body=[n for n in module.body if n is not node], type_ignores=[])
+    imports, bindings, _, _ = _python_scope_bindings(others)
+    if imp.name in imports or imp.name in bindings or "*" in imports:
+        return None
+    if not node.end_lineno:
+        return None
+    definition = _excerpt(text.split("\n"), path, node.lineno, node.end_lineno, 780)
+    if not definition:
+        return None
+    return {"local": imp.local_name or imp.name, "module": imp.source, "symbol": imp.name, "definition": definition}
+
+
 def select_links(links: list[dict[str, Any]], files: list[str], head: str) -> list[dict[str, Any]]:
     """Reserve at most half of the correctness manifest for whole related pairs."""
     result = []
-    ranked = sorted(links, key=lambda item: item["partial_definition"])
+    # Keep first-hop coverage stable. Spend only spare space on the downstream implementation.
+    extensions = {}
+    ranked = []
+    for item in sorted(links, key=lambda item: item["partial_definition"]):
+        if "forwarded" in item:
+            direct = {k: v for k, v in item.items() if k != "forwarded"}
+            extensions[id(direct)] = item
+            item = direct
+        ranked.append(item)
     # Give each file one turn before filling spare space with additional matches.
     while True:
         previous = len(result)
@@ -146,6 +205,11 @@ def select_links(links: list[dict[str, Any]], files: list[str], head: str) -> li
                     result.append(item)
                     break
         if len(result) == previous:
+            for i, direct in enumerate(result):
+                if id(direct) in extensions:
+                    upgraded = [*result[:i], extensions[id(direct)], *result[i + 1 :]]
+                    if len(json.dumps(upgraded, ensure_ascii=False, separators=(",", ":"))) <= 1650:
+                        result = upgraded
             return result
 
 

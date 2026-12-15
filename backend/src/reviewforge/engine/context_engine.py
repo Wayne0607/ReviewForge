@@ -20,7 +20,13 @@ from reviewforge.core.database import Database
 from reviewforge.core.state import StateStore
 from reviewforge.engine.declarations_v4 import extract_code_definitions
 from reviewforge.engine.detectors.unified_diff import iter_added_lines
-from reviewforge.engine.related_source import IndexedSource, collect_links, matches_module
+from reviewforge.engine.related_source import (
+    IndexedSource,
+    collect_links,
+    forwarded_definition,
+    forwarded_import,
+    matches_module,
+)
 from reviewforge.engine.sibling_invariants import analyze_sibling_invariants
 from reviewforge.engine.symbol_extractor import (
     CallInfo,
@@ -114,6 +120,7 @@ class ContextEngine:
             *(path for item in references for path in item["paths"]),
         }
         graph_context = await self._load_graph_context(symbols, known_paths)
+        direct_reads = self._reference_requests(references, index) if not self._v4_declarations else []
         wiki_context = await self._load_wiki_context(files, references, state, index)
         resource_context = _resource_context(state.files_changed, state.file_diffs or {})
 
@@ -150,6 +157,7 @@ class ContextEngine:
         }
         if not self._v4_declarations:
             state.related_source = collect_links(index, state.head_sha)
+            await self._follow_returns(state, index, references, {p for p, _ in direct_reads})
         state.impact_manifest = manifest
         return manifest
 
@@ -399,12 +407,51 @@ class ContextEngine:
             page.setdefault("retrieval_score", 4 if page in current else 0)
         return render_wiki_pages(pages, max_chars=2_200)
 
-    async def _compile_reference_pages(
-        self,
-        references: list[dict[str, Any]],
-        state: StateStore,
-        index: dict[str, IndexedSource],
-    ) -> list[dict[str, Any]]:
+    async def _follow_returns(
+        self, state: StateStore, index: dict[str, IndexedSource], references: list[dict[str, Any]], attempted: set[str]
+    ) -> None:
+        """Spend leftover context budget on a single extra edge, never displacing direct reads."""
+        pending = []
+        for link in state.related_source:
+            wrapper = link["definition"]["path"]
+            imp = forwarded_import(index[wrapper], link)
+            if imp:
+                pending.append((link, imp))
+        if not pending:
+            return
+        known = {ref["symbol"]: ref for ref in references}
+        names = list(dict.fromkeys(imp.name for _, imp in pending if imp.name not in known))
+        extra = await self._find_references(names[: max(0, _MAX_SEARCH_SYMBOLS - len(known))], state) if names else []
+        known.update((ref["symbol"], ref) for ref in extra)
+        cache = {path: source.text for path, source in index.items()}
+        for link, imp in pending:
+            ref = known.get(imp.name)
+            if not ref or ref["status"] != "ok":
+                continue
+            paths = {p for p in [*index, *ref["paths"]] if matches_module(imp.source, imp.file_path, p)}
+            if len(paths) != 1:
+                continue
+            path = next(iter(paths))
+            if path == link["call"]["path"]:
+                continue
+            if path not in cache:
+                if path in attempted or len(attempted) >= _MAX_REFERENCE_READS:
+                    continue
+                attempted.add(path)
+                try:
+                    text = await self._gateway.invoke("read_file", {"file_path": path}, state)
+                except Exception:
+                    continue
+                if not text or len(text) > _MAX_FILE_CHARS:
+                    continue
+                cache[path] = text
+            extension = forwarded_definition(cache[path], path, imp)
+            if extension:
+                link["forwarded"] = extension
+
+    def _reference_requests(
+        self, references: list[dict[str, Any]], index: dict[str, IndexedSource]
+    ) -> list[tuple[str, list[str]]]:
         # Give every searched symbol a turn before following additional paths.
         # A shared file is read once and can contribute to several symbols.
         paths_by_symbol = {}
@@ -429,6 +476,15 @@ class ContextEngine:
                     if rank < len(paths):
                         by_path.setdefault(paths[rank], []).append(symbol)
             requests = list(by_path.items())[:_MAX_REFERENCE_READS]
+        return requests
+
+    async def _compile_reference_pages(
+        self,
+        references: list[dict[str, Any]],
+        state: StateStore,
+        index: dict[str, IndexedSource],
+    ) -> list[dict[str, Any]]:
+        requests = self._reference_requests(references, index)
         semaphore = asyncio.Semaphore(2)
 
         async def compile_one(path: str, symbols: list[str]) -> list[dict[str, Any]]:

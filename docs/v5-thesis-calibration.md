@@ -47,3 +47,5 @@ $archive = 'E:/ReviewForge/.reviewforge/benchmarks/legacy-paired-full50-20261201
 ## 工程验证记录
 
 Windows / Python 3.12 下，压缩调整前启动的全量测试为 4,598 通过、1 跳过、6 条警告。最终版另跑上面的 218 项专项，全部通过，含本轮新增的 18 项。两项评分器检查、Ruff、格式和占位配置的离线 spec-check 通过。最终回放两次导出的 CSV 文件 SHA-256 一致。未执行 Linux CI、真实 DeepSeek Flash 请求或真实评论投递。
+
+后续从 `5ed63e4` 单独导出原校准器并复用其 Wiki 上下文构造代码。50 项逐一核对，候选数、不同位置数、请求数、Wiki 行数及上下文字符数均与关闭配对的对照组一致。`557a027` 启动的 Windows 全量测试为 4,603 项通过、1 项跳过。后续小改动分派验证见[配对实验](v5-thesis-pairs.md)。

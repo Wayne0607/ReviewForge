@@ -7,6 +7,7 @@ triggers Go-specific security checks, Rust code triggers Rust-specific ones, etc
 
 from __future__ import annotations
 
+import ast
 import logging
 import re
 from collections import Counter
@@ -721,6 +722,42 @@ def _is_low_signal_reviewer(reviewer: str) -> bool:
     }
 
 
+def _simple_python_forwarder(diff: str) -> bool:
+    """Only skip self-contained import additions and direct pass-throughs."""
+    rows = diff.splitlines()
+    if any(row.startswith("-") and not row.startswith("--- ") for row in rows):
+        return False
+    source = "\n".join(row[1:] for row in rows if row.startswith("+") and not row.startswith("+++"))
+    if len(source) > 12_000:
+        return False
+    try:
+        body = ast.parse(source).body
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    imported = set()
+    for stmt in body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            imported.update(alias.asname or alias.name.split(".")[0] for alias in stmt.names)
+            continue
+        if not isinstance(stmt, ast.FunctionDef) or stmt.decorator_list or len(stmt.body) != 1:
+            return False
+        args = stmt.args
+        if args.defaults or args.kwonlyargs or args.vararg or args.kwarg:
+            return False
+        result = stmt.body[0]
+        if not isinstance(result, ast.Return) or not isinstance(result.value, ast.Call):
+            return False
+        call = result.value
+        if not isinstance(call.func, ast.Name) or call.func.id not in imported or call.keywords:
+            return False
+        params = [arg.arg for arg in (*args.posonlyargs, *args.args)]
+        if call.func.id in params or any(not isinstance(arg, (ast.Name, ast.Constant)) for arg in call.args):
+            return False
+        if [arg.id for arg in call.args if isinstance(arg, ast.Name)] != params:
+            return False
+    return bool(imported)
+
+
 def _looks_like_cross_pr_wrapper(files: list[str], diff: str) -> bool:
     """Detect tiny import/wrapper PRs where cross-PR graph analysis is higher value.
 
@@ -750,6 +787,8 @@ def _looks_like_cross_pr_wrapper(files: list[str], diff: str) -> bool:
     if not has_import:
         return False
 
+    if any(path.endswith(".py") for path in files) and (len(files) != 1 or not _simple_python_forwarder(diff)):
+        return False
     dangerous_patterns = [p for p, _ in _UNIVERSAL_SECURITY]
     for patterns in _SECURITY_BY_LANG.values():
         dangerous_patterns.extend(p for p, _ in patterns)

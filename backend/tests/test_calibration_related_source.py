@@ -43,7 +43,7 @@ class Recorder:
         return AIMessage(content=json.dumps(result))
 
 
-@pytest.mark.parametrize("wrapper", [False, True])
+@pytest.mark.parametrize("wrapper", [False, True, "forwarder"])
 @pytest.mark.parametrize("body", ["return None if not values else sum(values)", "return sum(values)"])
 async def test_orchestrator_delivers_current_contract_to_both_rounds_without_wiki(body, wrapper):
     sources = {
@@ -51,6 +51,8 @@ async def test_orchestrator_delivers_current_contract_to_both_rounds_without_wik
         "totals.py": f"def aggregate(values):\n    {body}",
     }
     # The dependency is outside the PR. Only the caller reaches the local diff.
+    if wrapper == "forwarder":
+        sources["cart.py"] = "from totals import aggregate\ndef checkout(values) -> int:\n    return aggregate(values)"
     if wrapper:
         patch = "@@ -0,0 +1,3 @@\n+" + sources["cart.py"].replace("\n", "\n+")
     else:
@@ -87,7 +89,9 @@ async def test_orchestrator_delivers_current_contract_to_both_rounds_without_wik
         category="bug",
         severity="warning",
         confidence=0.9,
-        message="Adding one to the empty input result can raise TypeError.",
+        message="Empty input can return None despite the declared int result."
+        if wrapper == "forwarder"
+        else "Adding one to the empty input result can raise TypeError.",
         suggestion="Return a numeric default.",
     )
     reviewer.ainvoke = AsyncMock(return_value=AIMessage(content=json.dumps({"findings": [candidate]})))
@@ -101,7 +105,7 @@ async def test_orchestrator_delivers_current_contract_to_both_rounds_without_wik
 
     engine._context_engine._load_wiki_context = without_wiki
     await engine.run(state)
-    if wrapper:
+    if wrapper == "forwarder":
         planner.ainvoke.assert_not_awaited()
         reviewer.ainvoke.assert_awaited_once()
     assert state.related_source and body in reviewer.ainvoke.call_args.args[0][1].content
@@ -205,14 +209,15 @@ async def test_consensus_is_excluded_from_judge_and_large_wiki_is_bounded():
     "mode", ["import_only", "stale", "line_mismatch", "already_done", "unknown_head", "missing_diff"]
 )
 async def test_wrapper_does_not_trigger_for_unresolved_or_replayed_calls(mode):
-    patch = "@@ -0,0 +1,2 @@\n+from cart_lib import cart\n+return cart()"
+    patch = "@@ -0,0 +1,3 @@\n+from cart_lib import cart\n+def checkout():\n+    return cart()"
     state = StateStore(head_sha="rev", files_changed=["cart.py"], related_source=[link("cart")])
+    state.related_source[0]["call"].update(start=3, text="    return cart()")
     if mode == "import_only":
         patch = "@@ -0,0 +1 @@\n+from cart_lib import cart"
     if mode == "stale":
         state.head_sha = "new"
     if mode == "line_mismatch":
-        patch = patch.replace("return cart()", "return 3")
+        patch = patch.replace("return cart()", "return cart(3)")
     if mode == "already_done":
         state.add_task(ReviewTask(reviewer="correctness_reviewer", files=["cart.py"], status="completed"))
     if mode == "unknown_head":

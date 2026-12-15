@@ -25,8 +25,13 @@ from reviewforge.core.reviewer_catalog import REVIEWER_CATALOG
 from reviewforge.core.scheduler import Scheduler
 from reviewforge.core.specs import SpecRegistry
 from reviewforge.core.state import Finding, Note, ReviewTask, StateStore
-from reviewforge.engine.calibrator import DynamicCalibrator, apply_actionability_gate, apply_code_evidence_gate
-from reviewforge.engine.context_engine import ContextEngine, render_impact_manifest
+from reviewforge.engine.calibrator import (
+    CalibrationContext,
+    DynamicCalibrator,
+    apply_actionability_gate,
+    apply_code_evidence_gate,
+)
+from reviewforge.engine.context_engine import ContextEngine
 from reviewforge.engine.coverage_gap import build_evidence_cards, filter_gap_findings
 from reviewforge.engine.coverage_ledger import (
     CoverageCell,
@@ -1368,27 +1373,10 @@ class Orchestrator:
 
             if calib_set:
                 self._events.emit("calibration.started", {"candidate_count": len(calib_set)})
-                wiki_pages = state.impact_manifest.get("wiki_pages", [])
-                calibration_context = (
-                    render_impact_manifest(
-                        {
-                            "version": state.impact_manifest.get("version", 1),
-                            "files": [],
-                            "references": [],
-                            "historical_graph": [],
-                            "risk_signals": [],
-                            "wiki_pages": wiki_pages,
-                            "coverage_gap": state.impact_manifest.get("coverage_gap", {}),
-                        },
-                        max_chars=3_000,
-                    )
-                    if wiki_pages
-                    else ""
-                )
                 calibrated = await self._calibrator.calibrate(
                     calib_set,
                     state.diff_summary,
-                    context_evidence=calibration_context,
+                    context_evidence=CalibrationContext.from_state(state),
                 )
                 for f in calibrated:
                     if f.status == "confirmed":

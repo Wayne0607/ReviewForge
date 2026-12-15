@@ -19,6 +19,7 @@ from reviewforge.core.reviewer_catalog import REVIEWER_CATALOG
 from reviewforge.core.specs import SpecRegistry
 from reviewforge.core.state import TASK_RATIONALE_MAX_LENGTH, ReviewTask, StateStore
 from reviewforge.engine.context_engine import render_impact_manifest
+from reviewforge.engine.detectors.unified_diff import iter_added_lines
 from reviewforge.engine.language import resolve_output_language
 from reviewforge.engine.prompt import build_planner_prompt
 from reviewforge.engine.symbol_extractor import detect_language
@@ -181,6 +182,30 @@ class Planner:
         # Step 1: Deterministic pattern detection (skip already-dispatched reviewers)
         cross_pr_wrapper = _looks_like_cross_pr_wrapper(state.files_changed, state.diff_summary)
         if cross_pr_wrapper:
+            # Tiny wiring changes can introduce a real contract mismatch. Only
+            # route a current, newly added call with a resolved source pair.
+            if first_round and state.head_sha and state.related_source:
+                calls = {
+                    (item["call"]["path"], item["call"]["start"], item["call"]["text"])
+                    for item in state.related_source
+                    if item["head"] == state.head_sha
+                }
+                paths = [
+                    path
+                    for path in state.files_changed
+                    if any(
+                        (path, line, text) in calls
+                        for line, text in iter_added_lines((state.file_diffs or {}).get(path, ""))
+                    )
+                ]
+                if paths:
+                    return [
+                        ReviewTask(
+                            reviewer="correctness_reviewer",
+                            files=paths,
+                            rationale="Check the changed call against its imported definition.",
+                        )
+                    ]
             logger.info("Cross-PR wrapper change detected; skipping normal reviewers")
             return []
 

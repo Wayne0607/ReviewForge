@@ -1,0 +1,11 @@
+arm,pr_number,case,variant,status,v3_coverage,initial_tasks,findings,comments,lines,requests,tokens,go_allowance_usd,seconds,skipped,identical_prefix,previous_requests,previous_tokens,previous_comments,previous_coverage
+limited,1,cancel,repair,completed,incomplete,1,0,0,,5,20018,0.00801504,91.750,compatibility|performance,0,8,24491,0,incomplete
+limited,4,cleanup,repair,completed,incomplete,1,0,0,,5,11750,0.00208849,19.563,compatibility|performance,5,7,16582,0,incomplete
+limited,5,bucket,repair,completed,incomplete,1,0,0,,5,12027,0.00213122,30.750,compatibility|performance,5,7,16803,0,incomplete
+limited,6,unknown,repair,completed,incomplete,1,0,0,,5,13364,0.00247102,25.906,compatibility|performance,5,7,18600,0,incomplete
+limited,8,cancel,defect,completed,incomplete,1,2,1,9,10,24824,0.00627444,60.875,,5,11,34793,1,complete
+limited,9,first,repair,completed,incomplete,1,0,0,,5,12012,0.00093295,18.125,compatibility|performance,5,7,16482,0,incomplete
+limited,29,unknown,defect,completed,incomplete,1,1,1,5,12,28063,0.00616736,59.610,,5,11,23849,1,incomplete
+limited,30,first,defect,completed,incomplete,1,2,1,4,8,18905,0.00447253,41.547,,0,8,19317,1,complete
+limited,34,bucket,defect,completed,complete,1,5,2,3|3,14,38653,0.01197674,174.860,,4,12,32195,2,complete
+limited,37,cleanup,defect,completed,complete,1,4,1,6,7,17372,0.00487375,53.484,,0,11,28051,1,complete

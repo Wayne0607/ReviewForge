@@ -90,7 +90,50 @@ def audit(directory, arm, answer):
     )
 
 
-def rows(root, manifest):
+def retry_comparison(previous, current, answer):
+    """Pair the same input, but distinguish identical request prefixes from model drift."""
+    if read(previous / "result.json").get("limit_optional_retries", False) is not False:
+        raise ValueError("Expected the original full-budget run")
+    if read(current / "result.json").get("limit_optional_retries") is not True:
+        raise ValueError("Expected the optional retry limit to be enabled")
+    old = audit(previous, "thesis", answer)
+    new = audit(current, "limited", answer)
+    (log,) = (current / "events").glob("*.jsonl")
+    events = [json.loads(line) for line in log.read_bytes().splitlines()]
+    skipped = [e for e in events if e["_event"] == "v3.coverage.optional_retry_skipped"]
+    for skip in skipped:
+        checks = [
+            e
+            for e in events
+            if e["_event"] == "v3.coverage.cell_reviewed"
+            and (e["unit_id"], e["dimension"]) == (skip["unit_id"], skip["dimension"])
+        ]
+        if (
+            skip["dimension"] not in {"performance", "compatibility"}
+            or skip["wave"] != 1
+            or len(checks) != 1
+            or checks[0]["unit_specific_findings"]
+            or new["findings"]
+        ):
+            raise ValueError(f"Inconsistent optional retry skip: {current}")
+    prefix = 0
+    for i in range(1, min(old["requests"], new["requests"]) + 1):
+        filename = f"{i:02}.request.json"
+        if read(previous / filename)["sha256"] != read(current / filename)["sha256"]:
+            break
+        prefix += 1
+    return dict(
+        **new,
+        skipped="|".join(e["dimension"] for e in skipped),
+        identical_prefix=prefix,
+        previous_requests=old["requests"],
+        previous_tokens=old["tokens"],
+        previous_comments=old["comments"],
+        previous_coverage=old["v3_coverage"],
+    )
+
+
+def rows(root, manifest, limited=None):
     raw = manifest.read_bytes()
     if hashlib.sha256(raw).hexdigest() != MANIFEST:
         raise ValueError("Unexpected scoring manifest")
@@ -100,6 +143,12 @@ def rows(root, manifest):
     for answer in answers:
         first.setdefault(answer["group"], answer["name"])
     selected = set(first.values())
+    if limited is not None:
+        for answer in answers:
+            if answer["name"] in selected:
+                label = f"pipeline-{answer['pr_number']:02}"
+                yield retry_comparison(root / "thesis" / label, limited / label, answer)
+        return
     for arm in ("single", "v500", "thesis"):
         mode = "single" if arm == "single" else "pipeline"
         for answer in answers:
@@ -112,8 +161,9 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--limited", type=Path, help="Compare a limited-retry run with the original thesis arm")
     args = parser.parse_args()
-    records = list(rows(args.root, args.manifest))
+    records = list(rows(args.root, args.manifest, args.limited))
     with args.output.open("x", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(records[0]), lineterminator="\n")
         writer.writeheader()

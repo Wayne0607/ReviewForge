@@ -103,3 +103,7 @@ Windows 相关 124 项通过，修改文件 Ruff 通过。spec-check 使用离�
 ## 第六轮 · OpenCode Go 实际调用
 
 [五组配对预实验](v5-thesis-go-pilot.md) 在同一 `deepseek-v4.1-flash` 端点完成 30 次审查。单轮、冻结版和毕设版均命中 5/5，分别消耗 5,830、223,368、231,163 tokens。冻结版漏派的四项仍通过 V3 覆盖检查获得审查。当前证据支持分开报告任务分派、实际交付和资源用量。独立盲测仍待开展。[逐项记录](v5-thesis-go-pilot.csv)
+
+## 第七轮 · 小改动复查成本
+
+[同十项真实对照](v5-thesis-optional-retries.md) 在 `514ab63` 上试验限制可选复查。五个目标缺陷仍全部命中，总请求 89→76、tokens 231,163→196,988，覆盖完整 4/10→2/10。五个修复版各跳过两项可选复查。开关默认关闭。按历史缓存检查，公开 50 PR 均不满足本轮条件。[逐项对照](v5-thesis-optional-retries.csv) 和 [历史复查统计](v5-thesis-optional-history.csv) 分开报告。

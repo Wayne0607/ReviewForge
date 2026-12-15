@@ -224,3 +224,72 @@ async def test_single_cli_uses_guarded_transport_and_isolated_output(tmp_path, m
     assert summary["requests"] == 1 and not summary["provider_stop"]
     with pytest.raises(FileExistsError):
         await go.main(args)
+
+
+def test_optional_history_counts_repeated_focus_not_attempt_label(tmp_path):
+    from scripts.audit_optional_retries import audit_slot
+
+    go.write(
+        tmp_path / "binding.json",
+        dict(model=go.MODEL, pipeline="legacy", v3=dict(enabled=True, coverage_max_attempts=2)),
+    )
+    events = tmp_path / "events"
+    bodies = tmp_path / "wire-bodies"
+    events.mkdir()
+    bodies.mkdir()
+    checks = []
+    wire = []
+    for i, unit in enumerate(("a", "b", "a")):
+        checks.append(
+            dict(
+                _event="v3.coverage.cell_reviewed",
+                unit_id=unit,
+                dimension="performance",
+                unit_specific_findings=int(i == 2),
+                attempt=2,
+            )
+        )
+        wire.append(dict(phase="started", id=str(i)))
+        wire.append(
+            dict(phase="finished", id=str(i), actual_model=go.MODEL, complete=True, usage=dict(total_tokens=i + 1))
+        )
+        focus = f"Targeted coverage closure. Focus on: path=demo.py, symbol={unit}, lines=1-2, dimension=performance."
+        go.write(bodies / f"{i}-request.json", dict(messages=[{}, dict(content=focus)], model=go.MODEL))
+    (tmp_path / "wire.jsonl").write_text("\n".join(map(json.dumps, wire)))
+    log = events / "events.jsonl"
+    log.write_text("\n".join(map(json.dumps, checks)))
+    perf, compat = list(audit_slot(tmp_path))
+    assert perf["first"] == 2 and perf["repeated"] == perf["repeated_with_unit_findings"] == 1
+    assert perf["repeat_tokens"] == 3 and not compat["repeat_tokens"]
+    log.write_text("\n".join(map(json.dumps, checks[:-1])))
+    with pytest.raises(ValueError, match="counts disagree"):
+        list(audit_slot(tmp_path))
+
+
+def test_retry_comparison_checks_policy_and_skipped_dimensions(tmp_path, monkeypatch):
+    from scripts import audit_thesis_go as audit
+
+    old, new = tmp_path / "baseline", tmp_path / "limited"
+    old.mkdir()
+    (new / "events").mkdir(parents=True)
+    go.write(old / "result.json", {})
+    go.write(new / "result.json", dict(limit_optional_retries=True))
+    for folder in (old, new):
+        go.write(folder / "01.request.json", dict(sha256="same"))
+        go.write(folder / "02.request.json", dict(sha256=folder.name))
+    monkeypatch.setattr(
+        audit, "audit", lambda *_: dict(requests=2, findings=0, comments=0, tokens=23, v3_coverage="incomplete")
+    )
+    log = new / "events" / "test.jsonl"
+    events = [
+        dict(_event="v3.coverage.cell_reviewed", unit_id="a", dimension="performance", unit_specific_findings=0),
+        dict(_event="v3.coverage.optional_retry_skipped", unit_id="a", dimension="performance", wave=1),
+    ]
+    log.write_text("\n".join(map(json.dumps, events)))
+    result = audit.retry_comparison(old, new, {})
+    assert result["identical_prefix"] == 1 and result["skipped"] == "performance"
+    with pytest.raises(ValueError, match="original full-budget"):
+        audit.retry_comparison(new, old, {})
+    log.write_text(log.read_text().replace("performance", "correctness"))
+    with pytest.raises(ValueError, match="Inconsistent optional"):
+        audit.retry_comparison(old, new, {})

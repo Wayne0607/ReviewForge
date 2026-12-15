@@ -441,14 +441,57 @@ class BaseReviewer:
             index = end
         return {"findings": recovered} if recovered else None
 
+    @staticmethod
+    def _recover_quoted_findings(content: str) -> dict[str, Any] | None:
+        """Accept a whole findings object with single-quoted strings, never expressions."""
+
+        def unique_fields(fields):
+            result = dict(fields)
+            if len(result) != len(fields):
+                raise ValueError("duplicate field")
+            return result
+
+        # Consume complete tokens in order. Preserve JSON escapes and double-quoted
+        # strings, including apostrophes in code snippets. Never evaluate model text.
+        text = content
+        token = re.compile(r"""[^'"]+|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'""")
+        parts = []
+        pos = 0
+        while pos < len(text):
+            match = token.match(text, pos)
+            if not match:
+                return None
+            part = match.group()
+            if part.startswith("'"):
+                body = re.sub(r'\\.|"', lambda m: {r"\'": "'", '"': r"\""}.get(m[0], m[0]), part[1:-1])
+                part = f'"{body}"'
+            parts.append(part)
+            pos = match.end()
+        try:
+            data = json.loads("".join(parts), object_pairs_hook=unique_fields)
+        except (ValueError, RecursionError):
+            return None
+        if set(data) != {"findings"} or not data["findings"] or not isinstance(data["findings"], list):
+            return None
+        return data
+
     def _parse_findings_result(self, content: str) -> tuple[list[Finding], bool]:
         """Parse findings and distinguish valid emptiness from malformed output."""
 
-        data = self._extract_json(content)
         recovered = False
-        if data is None:
-            data = self._recover_truncated_findings(content)
-            recovered = data is not None
+        text = strip_reasoning_blocks(content)
+        # Do not extract a nested list from a malformed single-quoted wrapper.
+        if re.match(r"\{\s*'findings'\s*:", text):
+            data = self._recover_quoted_findings(text)
+            if data is not None and self._events:
+                self._events.emit(
+                    "reviewer.quotes_recovered", {"reviewer": self.name, "findings_count": len(data["findings"])}
+                )
+        else:
+            data = self._extract_json(content)
+            if data is None:
+                data = self._recover_truncated_findings(content)
+                recovered = data is not None
         if data is None:
             logger.warning(f"{self.name}: invalid JSON output")
             if self._events:

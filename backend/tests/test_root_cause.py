@@ -848,3 +848,45 @@ def test_orchestrator_fails_open(monkeypatch: pytest.MonkeyPatch) -> None:
     assert state.get_finding("only").status == "candidate"
     assert events[-1].event_type == "root_cause_cluster.failed"
     assert events[-1].data["phase"] == "pre-evidence"
+
+
+@pytest.mark.parametrize(
+    "difference",
+    [
+        "none",
+        "trigger",
+        "exception",
+        "two-calls",
+        "unverified",
+        "no-scope",
+        "no-callee",
+        "multiple",
+        "overlap",
+        "nonliteral",
+    ],
+)
+def test_final_dedup_uses_concrete_reproducer_and_failure(difference):
+    line = "return lookup(key) + 3" if difference != "two-calls" else "return lookup(key) + fallback(key)"
+    filename = "demo.py"
+    scope = "def resolve(key):" if difference != "no-scope" else "def other(key):"
+    state = StateStore(file_diffs={filename: _patch(scope, "    " + line)})
+    for index in range(2):
+        trigger = "resolve(0)" if index and difference == "trigger" else "resolve(-2)"
+        if difference == "multiple" or (difference == "overlap" and index):
+            trigger = "resolve(-2)` or `resolve(0)" if index else "resolve(0)` or `resolve(-2)"
+        if difference == "nonliteral":
+            trigger = "resolve(key)"
+        error = "ValueError: invalid range" if index and difference == "exception" else "LookupError: missing entry"
+        callee = "fallback" if index and difference == "no-callee" else "lookup"
+        f = _finding(
+            str(index),
+            file=filename,
+            category=f"variant-{index}",
+            message=f"`{callee}` fails for `{trigger}` with `{error}`.",
+            verified_by="" if index and difference == "unverified" else "publication-gate",
+        )
+        f.status = "reported" if index == 0 else "confirmed"
+        state.add_finding(f)
+    stats = _orchestrator_with_events([])._apply_publication_global_dedup(state, phase="test")
+    assert stats["collapsed"] == int(difference in {"none", "multiple"})
+    assert state.get_finding("0").status == "reported"

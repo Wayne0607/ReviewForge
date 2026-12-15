@@ -28,7 +28,7 @@ from reviewforge.engine.detectors.dependency import is_deterministic_dependency_
 from reviewforge.engine.detectors.quality import is_deterministic_quality_finding
 from reviewforge.engine.detectors.security import _rust_dynamic_path_sinks, is_auto_confirmable_security_finding
 from reviewforge.engine.detectors.unified_diff import iter_added_lines, iter_right_lines
-from reviewforge.engine.related_source import select_links
+from reviewforge.engine.related_source import links_for_findings
 from reviewforge.engine.security_categories import is_security_category, normalize_category
 
 logger = logging.getLogger(__name__)
@@ -409,27 +409,7 @@ class CalibrationContext:
         return cls(state.head_sha, state.related_source, manifest, wiki)
 
     def render(self, findings: list[Finding]) -> str:
-        eligible = [f for f in findings if f.reviewer == "correctness_reviewer" and f.line > 0]
-        links = []
-        for item in self.links:
-            if item["head"] != self.head:
-                continue
-            call, definition = item["call"], item["definition"]
-            ids = [
-                f.id
-                for f in eligible
-                if f.file in item["anchors"]
-                and (
-                    (f.file == call["path"] and f.line == call["start"])
-                    or (
-                        f.file == definition["path"]
-                        and definition["start"] <= f.line <= (item["definition_end"] or definition["start"])
-                    )
-                )
-            ]
-            if ids:
-                links.append({**item, "finding_ids": ids})
-        selected = select_links(links, list(dict.fromkeys(f.file for f in eligible)), self.head)
+        selected = links_for_findings(self.links, self.head, findings)
         if not selected:
             return self.wiki
         # Reuse the exact wiki-only projection when it fits. Under pressure,

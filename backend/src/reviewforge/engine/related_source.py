@@ -12,6 +12,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
+from reviewforge.core.state import Finding
 from reviewforge.engine.cross_pr_analyzer import _import_source_matches_file, _relative_import_matches_file
 from reviewforge.engine.symbol_extractor import (
     CallInfo,
@@ -146,3 +147,30 @@ def select_links(links: list[dict[str, Any]], files: list[str], head: str) -> li
                     break
         if len(result) == previous:
             return result
+
+
+def links_for_findings(source: list[dict[str, Any]], head: str, findings: list[Finding]) -> list[dict[str, Any]]:
+    """Use identical revision, anchor and line checks in calibration and verification."""
+    if not head or not source:
+        return []
+    eligible = [f for f in findings if f.reviewer == "correctness_reviewer" and f.line > 0]
+    links = []
+    for item in source:
+        if item["head"] != head:
+            continue
+        call, definition = item["call"], item["definition"]
+        ids = [
+            f.id
+            for f in eligible
+            if f.file in item["anchors"]
+            and (
+                (f.file == call["path"] and f.line == call["start"])
+                or (
+                    f.file == definition["path"]
+                    and definition["start"] <= f.line <= (item["definition_end"] or definition["start"])
+                )
+            )
+        ]
+        if ids:
+            links.append({**item, "finding_ids": ids})
+    return select_links(links, list(dict.fromkeys(f.file for f in eligible)), head)

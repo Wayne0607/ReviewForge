@@ -82,7 +82,7 @@ def wiki_rows(payload):
     }
 
 
-async def measure(root, slot, data, workload):
+async def measure(root, slot, data, workload, *, gate_sessions=None):
     pr = data["pr"]
     head = pr["head"]["sha"]
     fork = (pr["head"]["repo"] or pr["base"]["repo"])["full_name"]
@@ -154,7 +154,11 @@ async def measure(root, slot, data, workload):
                     complete[judge].add(ident)
     if linked[0] != linked[1] or complete[0] != complete[1]:
         raise ValueError("inconsistent handoff")
+    gate_counts = {}
+    if gate_sessions is not None:
+        gate_counts = replay_gate(state, sources, raw, probes, gate_sessions)
     return dict(
+        **gate_counts,
         prs=1,
         probes=len(probes),
         coordinates=len({(f.file, f.line) for f in probes}),
@@ -175,7 +179,48 @@ async def measure(root, slot, data, workload):
     )
 
 
-async def main(root: Path, output: Path):
+def replay_gate(state, sources, raw, probes, sessions):
+    from reviewforge.engine.escalation import PublicationGateReviewer
+
+    gate = PublicationGateReviewer(Mock(), Mock())
+    by_id = {f["id"]: (i, f) for i, f in enumerate(raw)}
+    eligible = {f.id: f for f in probes}
+    count = routed = missing_source = 0
+    for session in sessions:
+        index, finding = by_id[session["finding_id"]]
+        if (finding["file"], finding["line"]) != (session["file"], session["line"]):
+            raise ValueError("Gate coordinate mismatch")
+        probe = eligible.get(f"probe_{index}")
+        if not probe:
+            continue
+        count += 1
+        missing_source += probe.file not in sources
+        base = gate._build_prompt(probe)[1].content
+        message = gate._build_prompt(probe, state)[1].content
+        if message == base:
+            continue
+        targets = json.loads(message.splitlines()[-1])
+        for target in targets:
+            path = target["path"]
+            if path == probe.file or not 1 <= target["start"] <= len(sources[path].splitlines()):
+                raise ValueError("Invalid gate navigation")
+        routed += bool(targets)
+    return dict(
+        gate_sessions=len(sessions),
+        gate_correctness=count,
+        gate_missing_source=missing_source,
+        gate_routed=routed,
+        gate_prs=int(bool(routed)),
+    )
+
+
+async def main(root: Path, output: Path, *, gate=False):
+    ledger = None
+    if gate:
+        entries = json.loads((root / "retrospective/gate-evidence-ledger.json").read_bytes())
+        ledger = [r for r in entries if r["arm"] == "optimized"]
+        if len(ledger) != 219 or len({(r["slot"], r["finding_id"]) for r in ledger}) != len(ledger):
+            raise ValueError("Incomplete or repeated gate sessions")
     frozen = json.loads((root / "input-audit.json").read_bytes())["inputs"]
     workload = {row["index"]: row for row in json.loads((root / "workload.json").read_bytes())}
     rows = []
@@ -185,9 +230,12 @@ async def main(root: Path, output: Path):
         body = path.read_bytes()
         if hashlib.sha256(body).hexdigest() != digest:
             raise ValueError("input digest mismatch")
-        counts = await measure(root, path.stem, json.loads(body), workload)
+        sessions = None if ledger is None else [r for r in ledger if r["slot"] == int(path.stem)]
+        counts = await measure(root, path.stem, json.loads(body), workload, gate_sessions=sessions)
         totals.update(counts)
         rows.append(dict(slot=path.stem, **counts))
+    if ledger is not None and totals["gate_sessions"] != len(ledger):
+        raise ValueError("Unmatched gate sessions")
     if len(rows) != len(workload) or not rows:
         raise ValueError("incomplete workload")
     with output.open("w", encoding="utf-8", newline="") as stream:
@@ -201,5 +249,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--gate", action="store_true", help="Replay final gate navigation from the legacy 50 PR ledger")
     args = parser.parse_args()
-    asyncio.run(main(args.root, args.output))
+    asyncio.run(main(args.root, args.output, gate=args.gate))

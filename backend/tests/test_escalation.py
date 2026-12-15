@@ -877,3 +877,44 @@ class TestApplyVerdict:
         result = esc._apply_verdict(f, {"verdict": "false_positive", "confidence": 0.1, "reason": "safe code"})
         assert result.status == "false_positive"
         assert result.confidence == 0.1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [True, False])
+async def test_gate_routes_to_current_counterpart_without_approving_navigation(gateway, state, monkeypatch, caller):
+    gate = PublicationGateReviewer(MockChatLLM(), gateway)
+    link = dict(
+        head=state.head_sha,
+        anchors=["app.py", "totals.py"],
+        partial_definition=True,
+        definition_end=25,
+        call=dict(path="app.py", start=5, text="x = aggregate(items)"),
+        definition=dict(path="totals.py", start=19, text="def aggregate(items):"),
+    )
+    state.related_source = [
+        link,
+        {**link, "head": "old", "definition": dict(path="old.py", start=1)},
+        {**link, "call": dict(path="app.py", start=9), "definition": dict(path="else.py", start=19)},
+    ]
+    finding = _make_finding(
+        file="app.py" if caller else "totals.py",
+        line=5 if caller else 22,
+        category="bug",
+        reviewer="correctness_reviewer",
+        status="confirmed",
+        message="Empty cart fails",
+    )
+    monkeypatch.setattr(gate, "_ensure_tools", lambda _state: ([], {}, None))
+    sent = []
+
+    async def verdict(chat, *args, **kwargs):
+        sent.append(chat[1].content)
+        return gate._attach_tool_evidence(dict(verdict="confirmed", evidence_quote=sent[0], confidence=0.95), chat)
+
+    monkeypatch.setattr(gate, "_run_tool_loop", verdict)
+    result = await gate.escalate(finding, state)
+    assert ("totals.py" if caller else "app.py") in sent[0]
+    assert ('"start":19' if caller else '"start":5') in sent[0]
+    assert all(s not in sent[0] for s in ("old.py", "else.py", "aggregate(items)"))
+    assert result.verified_by == "publication-gate-ungrounded"
+    assert result.status != "confirmed"

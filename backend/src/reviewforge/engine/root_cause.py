@@ -8,6 +8,7 @@ not call an LLM, mutate findings, or treat proximity/category equality as proof.
 
 from __future__ import annotations
 
+import ast
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -148,6 +149,7 @@ class RootCauseClaim:
     type_guard_key: str = ""
     type_guard_actions: frozenset[str] = frozenset()
     repair_fragments: frozenset[str] = frozenset()
+    reproduced_failure: tuple[str, frozenset[str], str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,6 +480,44 @@ def _semantic_markers(text: str) -> frozenset[str]:
     return frozenset(markers)
 
 
+def _reproduced_failure(finding: Finding, patch: str, scope: str) -> tuple[str, frozenset[str], str] | None:
+    """Conservative identity for independently approved Python failure examples."""
+    if (
+        finding.verified_by != "publication-gate"
+        or finding.status not in {"confirmed", "reported"}
+        or not finding.file.endswith(".py")
+        or not scope
+    ):
+        return None
+    quoted = re.findall(r"`([^`\n]+)`", finding.message)
+    errors = [q for q in quoted if re.fullmatch(r"[A-Za-z_]\w*(?:Error|Exception): \S.+", q)]
+    triggers = [q for q in quoted if q.startswith(scope + "(") and q.endswith(")")]
+    if len(errors) != 1 or not triggers or sum(map(len, triggers)) > 256:
+        return None
+    line = next((text.strip() for n, text in iter_right_lines(patch) if n == finding.line), "")
+    if not line or len(line) > 512:
+        return None
+    try:
+        for trigger in triggers:
+            example = ast.parse(trigger, mode="eval").body
+            if not isinstance(example, ast.Call) or not example.args or example.keywords:
+                return None
+            if not isinstance(example.func, ast.Name) or example.func.id != scope:
+                return None
+            for arg in example.args:
+                ast.literal_eval(arg)
+        tree = ast.parse(line)
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return None
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    if len(tree.body) != 1 or len(calls) != 1 or not isinstance(calls[0].func, ast.Name):
+        return None
+    callee = calls[0].func.id
+    if not any(q == callee or q.startswith(callee + "(") for q in quoted):
+        return None
+    return callee, frozenset(triggers), errors[0]
+
+
 def _build_claim(
     finding: Finding,
     diff_summary: str,
@@ -513,6 +553,7 @@ def _build_claim(
         hunk_id=_hunk_for_line(patch, finding.line),
         is_detector=finding.verified_by.startswith("detector"),
         confidence=finding.confidence,
+        reproduced_failure=_reproduced_failure(finding, patch, scope_identifier),
         type_guard_key=type_guard_key,
         type_guard_actions=type_guard_actions,
         repair_fragments=frozenset(
@@ -629,6 +670,14 @@ def _are_duplicates(left: RootCauseClaim, right: RootCauseClaim) -> bool:
     # Independent deterministic findings remain independent evidence.
     if left.is_detector and right.is_detector:
         return False
+    if (
+        left.reproduced_failure is not None
+        and left.reproduced_failure == right.reproduced_failure
+        and left.file == right.file
+        and left.line == right.line > 0
+        and left.anchor_text == right.anchor_text
+    ):
+        return True
     # Category aliases need not be enumerated when two descriptions target
     # the exact same source occurrence and quote the same concrete repair.
     # Similar prose, nearby lines, and a common suggested API are insufficient.
@@ -711,7 +760,7 @@ def cluster_root_causes(
     groups: list[list[int]] = []
 
     for index, claim in enumerate(claims):
-        if not claim.causal_family and not claim.type_guard_key and not claim.repair_fragments:
+        if not (claim.causal_family or claim.type_guard_key or claim.repair_fragments or claim.reproduced_failure):
             groups.append([index])
             continue
         for group in groups:

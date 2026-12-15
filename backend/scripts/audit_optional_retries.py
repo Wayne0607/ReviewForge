@@ -15,7 +15,7 @@ def records(path):
     return [json.loads(line) for line in path.read_bytes().splitlines()]
 
 
-def audit_slot(folder):
+def audit_slot(folder, *, replies=None):
     binding = json.loads((folder / "binding.json").read_bytes())
     if binding["pipeline"] != "legacy" or not binding["v3"]["enabled"] or binding["v3"]["coverage_max_attempts"] != 2:
         raise ValueError(f"Unexpected policy in {folder}")
@@ -58,6 +58,9 @@ def audit_slot(folder):
         # Broad passes count as attempts in the ledger. Only count *repeated targeted* prompts here.
         location, dim = focus.groups()
         key = (location, dim)
+        if replies is not None:
+            body = json.loads((folder / "wire-bodies" / f"{request_id}-response.json").read_bytes())
+            replies.append((request_id, dim, key in focuses, body["choices"][0]["message"]["content"] or ""))
         wire[dim, key in focuses] += 1
         if key in focuses:
             tokens[dim] += response["usage"]["total_tokens"]

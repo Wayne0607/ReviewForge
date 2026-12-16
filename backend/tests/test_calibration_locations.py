@@ -152,3 +152,38 @@ async def test_independent_verdicts_survive_shared_locations_and_static_hint_is_
     assert state.get_finding("consumer").status == "confirmed"
     assert state.get_finding("producer").status == "confirmed"
     assert prompt(state).count("checkout.py") == 1
+
+
+@pytest.mark.parametrize("case", ["same-site", "cross-file", "unrelated", "failed"])
+async def test_joint_judgment_compares_possible_aliases_without_merging_by_position(case):
+    from reviewforge.engine.calibrator import _CALIBRATION_FAIL_CLOSED_SOURCE, ChallengeResult
+
+    state = setup_batch()
+    a, b = [state.get_finding(key) for key in ("producer", "consumer")]
+    a.message = "The `price(items)` result breaks summation in checkout.py."
+    b.message = "The `price(items)` operation in invoice.py also drops currency metadata."
+    if case == "same-site":
+        b.file, b.line = a.file, a.line
+    if case == "unrelated":
+        b.message = "Another `price(items)` call has a different caller."
+    model = Mock()
+    both = judgments([])
+    both[1].update(verdict="confirmed", reason="A distinct consequence.")
+    model.ainvoke = AsyncMock(return_value=AIMessage(content=json.dumps(both)))
+    engine = DynamicCalibrator(model, build_registry())
+    challenges = [ChallengeResult(f.id, "confirmed", f.confidence, "Visible impact") for f in (a, b)]
+    if case == "cross-file":
+        challenges[1].verdict = "false_positive"
+    if case == "failed":
+        challenges[1].verified_by = _CALIBRATION_FAIL_CLOSED_SOURCE
+        challenges[1].verdict = "false_positive"
+    engine._adversarial_round = AsyncMock(return_value=challenges)
+    result = await engine.calibrate([a, b], "", CalibrationContext.from_state(state))
+    if case in ("failed", "unrelated"):
+        model.ainvoke.assert_not_awaited()
+        assert result[1].status == challenges[1].verdict
+    else:
+        model.ainvoke.assert_awaited_once()
+        text = model.ainvoke.call_args.args[0][1].content
+        assert "[producer]" in text and "[consumer]" in text
+        assert [f.status for f in result] == ["confirmed", "confirmed"]

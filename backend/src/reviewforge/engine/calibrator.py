@@ -488,6 +488,35 @@ def _finding_batches(findings: list[Finding]) -> list[list[Finding]]:
     return batches
 
 
+def _joint_judgment_batches(updated: list[Finding], disputed: list[Finding]) -> list[list[Finding]]:
+    """Compare potential aliases together. Routing hints never suppress a finding."""
+    required = {f.id for f in disputed}
+    batches = []
+    expanded = False
+    for batch in _finding_batches(updated):
+        eligible = [f for f in batch if f.verified_by != _CALIBRATION_FAIL_CLOSED_SOURCE and f.line > 0]
+        quotes = {
+            f.id: set(re.findall(r"`([^`\n]{4,})`", f.message[:_CALIBRATION_MAX_MESSAGE_CHARS])) for f in eligible
+        }
+        selected = set()
+        for i, left in enumerate(eligible):
+            for right in eligible[i + 1 :]:
+                if not quotes[left.id].intersection(quotes[right.id]):
+                    continue
+                if left.file == right.file:
+                    related = left.line == right.line
+                else:
+                    related = left.file in right.message and right.file in left.message
+                if related:
+                    selected.update((left.id, right.id))
+        expanded |= bool(selected - required)
+        pending = [f for f in batch if f.id in required or f.id in selected]
+        if pending:
+            batches.append(pending)
+    # Keep ordinary dispute packing unchanged unless a consensus peer was added.
+    return batches if expanded else _finding_batches(disputed)
+
+
 def _focused_patch(patch: str, line_numbers: list[int], budget: int) -> str:
     """Bound a large patch while retaining context around every finding line."""
 
@@ -1425,10 +1454,13 @@ class DynamicCalibrator:
                 disputed.append(f)
 
         # Round 3（条件触发）：裁决有争议的
-        if disputed:
-            logger.info(f"Judge {len(disputed)} disputed findings")
-            judged = await self._judge_round(disputed, code_diff, context_evidence)
-            judged_map = {jf.id: jf for jf in judged}
+        batches = _joint_judgment_batches(updated, disputed)
+        if batches:
+            logger.info("Judge %d disputed or overlapping findings", sum(map(len, batches)))
+            judged_map = {}
+            for batch in batches:
+                judged = await self._judge_round(batch, code_diff, context_evidence)
+                judged_map.update((jf.id, jf) for jf in judged)
             updated = [judged_map.get(f.id, f) for f in updated]
         else:
             logger.info("Consensus reached, skip judge round")

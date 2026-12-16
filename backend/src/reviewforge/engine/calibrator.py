@@ -491,27 +491,42 @@ def _finding_batches(findings: list[Finding]) -> list[list[Finding]]:
 def _joint_judgment_batches(updated: list[Finding], disputed: list[Finding]) -> list[list[Finding]]:
     """Compare potential aliases together. Routing hints never suppress a finding."""
     required = {f.id for f in disputed}
-    batches = []
-    expanded = False
+    groups: dict[tuple[str, int], list[Finding]] = {}
+    for f in updated:
+        if f.verified_by == _CALIBRATION_FAIL_CLOSED_SOURCE:
+            continue
+        groups.setdefault((f.file, f.line), []).append(f)
+
+    # Collect sites before imposing the batch boundary. Compare mutual file
+    # references in the same round without treating them as proof of a duplicate.
+    selected = set(required)
+    for (path, line), group in groups.items():
+        if line > 0 and len(group) > 1:
+            selected.update(f.id for f in group)
     for batch in _finding_batches(updated):
-        eligible = [f for f in batch if f.verified_by != _CALIBRATION_FAIL_CLOSED_SOURCE and f.line > 0]
-        # Markdown punctuation is not a stable part of a finding. Same-site
-        # findings and reciprocal cross-file references warrant comparison.
-        selected = set()
-        for i, left in enumerate(eligible):
-            for right in eligible[i + 1 :]:
-                if left.file == right.file:
-                    related = left.line == right.line
-                else:
-                    related = left.file in right.message and right.file in left.message
-                if related:
+        peers = [f for f in batch if f.verified_by != _CALIBRATION_FAIL_CLOSED_SOURCE and f.line > 0]
+        for i, left in enumerate(peers):
+            for right in peers[i + 1 :]:
+                if left.file != right.file and left.file in right.message and right.file in left.message:
                     selected.update((left.id, right.id))
-        expanded |= bool(selected - required)
-        pending = [f for f in batch if f.id in required or f.id in selected]
-        if pending:
+
+    if selected == required and len(disputed) <= _CALIBRATION_BATCH_SIZE:
+        return _finding_batches(disputed)
+    batches: list[list[Finding]] = []
+    pending: list[Finding] = []
+    for group in groups.values():
+        members = [f for f in group if f.id in selected]
+        if pending and len(pending) + len(members) > _CALIBRATION_BATCH_SIZE:
             batches.append(pending)
-    # Keep ordinary dispute packing unchanged unless a consensus peer was added.
-    return batches if expanded else _finding_batches(disputed)
+            pending = []
+        for f in members:
+            pending.append(f)
+            if len(pending) == _CALIBRATION_BATCH_SIZE:
+                batches.append(pending)
+                pending = []
+    if pending:
+        batches.append(pending)
+    return batches
 
 
 def _focused_patch(patch: str, line_numbers: list[int], budget: int) -> str:

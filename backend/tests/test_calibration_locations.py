@@ -189,3 +189,16 @@ async def test_joint_judgment_compares_possible_aliases_without_merging_by_posit
         text = model.ainvoke.call_args.args[0][1].content
         assert "[producer]" in text and "[consumer]" in text
         assert [f.status for f in result] == ["confirmed", "confirmed"]
+
+
+@pytest.mark.parametrize("size", [2, 17])
+def test_judgment_boundary_keeps_a_site_together_when_it_fits_and_never_drops_the_tail(size):
+    from reviewforge.engine.calibrator import _joint_judgment_batches
+
+    ordinary = [Finding(file="main.py", line=i + 1, message="dispute") for i in range(15)]
+    peers = [Finding(file="other.py", line=200, message="same line", status="confirmed") for _ in range(size)]
+    batches = _joint_judgment_batches(ordinary + peers, ordinary)
+    assert all(len(batch) <= 16 for batch in batches)
+    assert [f.id for batch in batches for f in batch] == [f.id for f in ordinary + peers]
+    if size == 2:
+        assert batches[-1] == peers

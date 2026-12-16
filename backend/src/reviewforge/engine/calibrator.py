@@ -14,7 +14,7 @@ import json
 import logging
 import math
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
@@ -389,6 +389,9 @@ class CalibrationContext:
     links: list[dict]
     manifest: dict
     wiki: str
+    locations: dict[tuple[str, str], tuple[tuple[str, int], ...]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     @classmethod
     def from_state(cls, state: StateStore) -> str | CalibrationContext:
@@ -404,9 +407,9 @@ class CalibrationContext:
         wiki = (
             render_impact_manifest(manifest, max_chars=_CALIBRATION_MAX_CONTEXT_CHARS) if manifest["wiki_pages"] else ""
         )
-        if not state.head_sha or not state.related_source:
+        if not state.head_sha:
             return wiki
-        return cls(state.head_sha, state.related_source, manifest, wiki)
+        return cls(state.head_sha, state.related_source, manifest, wiki, state.calibration_locations)
 
     def render(self, findings: list[Finding]) -> str:
         selected = links_for_findings(self.links, self.head, findings)
@@ -1307,6 +1310,11 @@ class DynamicCalibrator:
         if len(set(input_ids)) != len(input_ids):
             raise CalibrationResponseError("Calibration input contains duplicate finding ids")
 
+        if isinstance(context_evidence, CalibrationContext):
+            # A later pass may reach consensus without ever invoking the judge.
+            for finding_id in input_ids:
+                context_evidence.locations.pop((context_evidence.head, finding_id), None)
+
         need_actionability, evidence_rejected = apply_actionability_gate(findings, code_diff)
         need_actionability, code_evidence_rejected = apply_code_evidence_gate(need_actionability, code_diff)
         evidence_rejected.extend(code_evidence_rejected)
@@ -1612,8 +1620,8 @@ Dependency and manifest evidence rules:
   `==1.2.3`, Cargo `=1.2.3`, or a literal Maven version.
 - GitHub expressions such as `${{{{ secrets.NAME }}}}` and `${{{{ github.event.* }}}}` are references, not
   hardcoded secret values. Suppress hardcoded-secret findings that have no literal credential.
-- If several candidates describe the same manifest entry or source expression, keep only the most
-  specific independently evidenced defect. Suppress generic duplicate labels such as
+- If several candidates describe the same cause, trigger and consequence, keep the most specific
+  independently evidenced defect. Suppress generic duplicate labels such as
   unmaintained-dependency or unsafe-script when a more specific finding already covers the same
   changed value and there is no separate evidence.
 - The reported line must contain the risky value, call, or sink. A parent object key, XML groupId,
@@ -1818,9 +1826,12 @@ Dependency and duplicate-finding rules:
   because the ecosystem commonly permits such ranges.
 - `${{{{ secrets.NAME }}}}` and `${{{{ github.event.* }}}}` are GitHub expression references, not literal
   hardcoded secrets.
-- Publish one finding per concrete defect. When multiple candidates cover the same manifest entry,
-  call, source-to-sink path, or expression, retain the best anchored and most specific category and
-  mark redundant aliases or broader labels false_positive.
+- Publish one finding per concrete defect. Merge aliases only when the cause, trigger and consequence
+  agree. Retain the best anchored, most specific candidate and mark redundant aliases false_positive.
+  Judge distinct failure modes separately even when they share an expression or data flow.
+- When a finding in this batch locates a relevant caller, definition or consumer in another file, include its
+  ID in an optional related_finding_ids array on the confirmed finding, even if the other finding
+  is redundant. These are navigation hints only. Do not infer a verdict from the association.
 - Require the finding line to identify the changed risky value/call/sink rather than a nearby block
   header or metadata line.
 - Do not require `aria-busy`/`aria-disabled` on an ordinary native button solely because its click
@@ -1852,7 +1863,7 @@ Dependency and duplicate-finding rules:
             ]
         )
 
-        return self._parse_judgment(response.content, disputed)
+        return self._parse_judgment(response.content, disputed, context_evidence)
 
     def _parse_challenges(self, content: str, findings: list[Finding]) -> list[ChallengeResult]:
         """Parse a complete adversarial verdict set or fail closed."""
@@ -1906,7 +1917,9 @@ Dependency and duplicate-finding rules:
             raise CalibrationResponseError("Adversarial verifier omitted findings: " + ", ".join(sorted(missing_ids)))
         return results
 
-    def _parse_judgment(self, content: str, findings: list[Finding]) -> list[Finding]:
+    def _parse_judgment(
+        self, content: str, findings: list[Finding], context_evidence: str | CalibrationContext = ""
+    ) -> list[Finding]:
         """Parse a complete final verdict set or fail closed."""
         if not isinstance(content, str):
             raise CalibrationResponseError("Judge returned non-text content")
@@ -1941,6 +1954,25 @@ Dependency and duplicate-finding rules:
         missing_ids = expected_ids - judged_map.keys()
         if missing_ids:
             raise CalibrationResponseError("Judge omitted findings: " + ", ".join(sorted(missing_ids)))
+
+        # A malformed retry must never seed another batch. Resolve IDs only after
+        # every verdict has been validated, and take coordinates from local findings.
+        if isinstance(context_evidence, CalibrationContext):
+            peers = {f.id: f for f in findings}
+            for item in data:
+                owner = peers[item["finding_id"]]
+                key = (context_evidence.head, owner.id)
+                context_evidence.locations.pop(key, None)
+                ids = item.get("related_finding_ids")
+                if judged_map[owner.id][0] != "confirmed" or not isinstance(ids, list):
+                    continue
+                sites = dict.fromkeys(
+                    (peers[i].file, peers[i].line)
+                    for i in ids
+                    if isinstance(i, str) and i in peers and peers[i].file != owner.file
+                )
+                if sites:
+                    context_evidence.locations[key] = tuple(sites)
 
         updated = []
         for f in findings:

@@ -216,6 +216,11 @@ class StateStore:
     # Ephemeral head excerpts for the correctness task only, excluded from snapshots.
     related_source: list[dict[str, Any]] = field(default_factory=list, repr=False, kw_only=True)
 
+    # Ephemeral navigation from a validated judge batch. Never persisted as evidence.
+    calibration_locations: dict[tuple[str, str], tuple[tuple[str, int], ...]] = field(
+        default_factory=dict, repr=False, kw_only=True
+    )
+
     # Runtime state
     findings: dict[str, Finding] = field(default_factory=dict)
     tasks: dict[str, ReviewTask] = field(default_factory=dict)

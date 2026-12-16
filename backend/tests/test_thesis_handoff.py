@@ -38,3 +38,88 @@ def test_execution_oracle(number, expression, expected, error, tmp_path):
             assert result.returncode and result.stderr.splitlines()[-1].startswith(error + ":")
         else:
             assert not result.returncode and result.stdout.strip() == expected
+
+
+@pytest.mark.parametrize("number", range(1, 7))
+async def test_changed_receiver_selects_method_from_annotated_class(number):
+    from scripts.thesis_handoff import prepare
+
+    item = method_fixture(number)
+    state, _, _ = await prepare(item)
+    (link,) = state.related_source
+    assert link["head"] == item["input_sha256"]
+    assert link["call"]["start"] == 4
+    assert link["definition"] == dict(
+        path="service.py", start=10, text="\n".join(item["sources"]["service.py"].splitlines()[-2:])
+    )
+    assert link["symbol"].split(".")[0] in item["sources"]["change.py"].splitlines()[0]
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "shadow",
+        "rebound",
+        "ambiguous",
+        "decorator",
+        "nested",
+        "inherited",
+        "untyped",
+        "monkey_patch",
+        "wildcard",
+        "local_import",
+        "overwritten_member",
+        "unrelated_change",
+        "conditional",
+        "unrelated_owner",
+        "complex_type",
+    ],
+)
+def test_skip_uncertain_receiver(variant):
+    from reviewforge.engine.related_source import IndexedSource, collect_links
+    from reviewforge.engine.symbol_extractor import extract_calls, extract_definitions, extract_imports
+
+    sources = method_fixture(1)["sources"]
+    caller, service = sources.values()
+    caller = {
+        "shadow": caller.replace("    return", "    store = alternate\n    return"),
+        "rebound": caller.replace("def stock", "Warehouse = alternate\ndef stock"),
+        "nested": caller.replace("    return", "    def inner(store):\n        return"),
+        "untyped": caller.replace(": Warehouse", ""),
+        "local_import": caller.replace("    return", "    from other import store\n    return"),
+        "conditional": "if enabled:\n    " + caller,
+        "wildcard": "from another import *\n" + caller,
+        "complex_type": caller.replace(": Warehouse", ": Warehouse | Archive"),
+    }.get(variant, caller)
+    service = {
+        "decorator": service.replace("    def bins", "    @property\n    def bins"),
+        "inherited": service.replace("class Warehouse:", "class Warehouse(Base):"),
+        "monkey_patch": service + "Warehouse.bins = other\n",
+        "overwritten_member": service + "    bins = other\n",
+        "ambiguous": service + "class Warehouse:\n    pass\n",
+        "unrelated_owner": service.replace("class Warehouse:", "class Store:"),
+    }.get(variant, service)
+    index = {}
+    for path, text in [("change.py", caller), ("service.py", service)]:
+        changed = set() if path == "service.py" else {1} if variant == "unrelated_change" else set(range(1, 12))
+        index[path] = IndexedSource(
+            text, extract_definitions(text, path), extract_imports(text, path), extract_calls(text, path), changed
+        )
+    assert not collect_links(index, "head")
+
+
+async def test_method_navigation_reaches_calibration_and_gate_only_on_matching_head():
+    from unittest.mock import Mock
+
+    from reviewforge.core.state import Finding
+    from reviewforge.engine.calibrator import CalibrationContext
+    from reviewforge.engine.escalation import PublicationGateReviewer
+    from scripts.thesis_handoff import prepare
+
+    state, _, gateway = await prepare(method_fixture(3))
+    candidate = Finding(file="change.py", line=4, reviewer="correctness_reviewer", message="Unpacking fails")
+    assert "Planner.bounds" in CalibrationContext.from_state(state).render([candidate])
+    gate = PublicationGateReviewer(Mock(), gateway)
+    assert '"path":"service.py","start":10' in gate._build_prompt(candidate, state)[1].content
+    state.head_sha = "new"
+    assert "service.py" not in gate._build_prompt(candidate, state)[1].content

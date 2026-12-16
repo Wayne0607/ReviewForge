@@ -130,7 +130,167 @@ def collect_links(index: dict[str, IndexedSource], head: str) -> list[dict[str, 
             )
             if len(seen) >= 8:
                 break
+    # Preserve direct-call ordering. Member calls need the owning class as well
+    # as the method name because unrelated classes may define the same method.
+    links.extend(_typed_method_links(index, lines, head))
     return links
+
+
+def _plain_module(text: str) -> ast.Module | None:
+    try:
+        module = ast.parse(text)
+    except (SyntaxError, RecursionError, ValueError):
+        return None
+    for node in ast.walk(module):
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+            return None
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"exec", "eval", "globals", "locals", "vars"}
+        ):
+            return None
+    return module
+
+
+def _plain_member(module: ast.Module, owner: str, name: str) -> ast.FunctionDef | None:
+    classes = [n for n in module.body if isinstance(n, ast.ClassDef) and n.name == owner]
+    if len(classes) != 1:
+        return None
+    cls = classes[0]
+    if cls.bases or cls.keywords or cls.decorator_list:
+        return None
+    if any(
+        isinstance(n, ast.Attribute)
+        and isinstance(n.ctx, (ast.Store, ast.Del))
+        and isinstance(n.value, ast.Name)
+        and n.value.id in {owner, "self"}
+        and n.attr == name
+        for n in ast.walk(module)
+    ):
+        return None
+    others = ast.Module(body=[n for n in module.body if n is not cls], type_ignores=[])
+    imports, bindings, _, _ = _python_scope_bindings(others)
+    if owner in imports or owner in bindings:
+        return None
+    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name]
+    if len(methods) != 1 or methods[0].decorator_list:
+        return None
+    others = ast.Module(body=[n for n in cls.body if n is not methods[0]], type_ignores=[])
+    imports, bindings, _, _ = _python_scope_bindings(others)
+    if name in imports or name in bindings or "__getattribute__" in bindings:
+        return None
+    return methods[0]
+
+
+def _typed_method_links(index: dict[str, IndexedSource], lines: dict[str, list[str]], head: str):
+    """Locate direct calls on an unreassigned, annotated Python parameter.
+
+    The annotation suggests a declaration, never a runtime dispatch guarantee.
+    Reuse the head sources already retrieved for this PR.
+    """
+    modules = {}
+    methods = {}
+    for caller, source in sorted(index.items()):
+        if not caller.endswith(".py") or not source.added or not source.imports:
+            continue
+        calls = {(c.line, c.receiver, c.callee) for c in source.calls if c.receiver and c.line in source.added}
+        if not calls:
+            continue
+        tree = _plain_module(source.text)
+        if tree is None:
+            continue
+        imports, bindings, _, _ = _python_scope_bindings(tree)
+        direct = {n.lineno for n in tree.body if isinstance(n, ast.ImportFrom)}
+        known = {
+            imp.local_name or imp.name: imp
+            for imp in source.imports
+            if imp.import_type == "named"
+            and imp.line in direct
+            and imports.count(imp.local_name or imp.name) == 1
+            and (imp.local_name or imp.name) not in bindings
+        }
+        if not known:
+            continue
+        for fn in tree.body:
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or fn.decorator_list:
+                continue
+            body = ast.Module(body=fn.body, type_ignores=[])
+            local, assigned, glob, nonlocal_ = _python_scope_bindings(body)
+            shadowed = set(local) | assigned | glob | nonlocal_
+            params = {
+                arg.arg: known[arg.annotation.id]
+                for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)
+                if isinstance(arg.annotation, ast.Name)
+                and arg.annotation.id in known
+                and arg.arg not in shadowed
+                and known[arg.annotation.id].line < fn.lineno
+            }
+            if not params:
+                continue
+            for node in _local_calls(body):
+                attr = node.func
+                if not isinstance(attr, ast.Attribute) or not isinstance(attr.value, ast.Name):
+                    continue
+                receiver = attr.value.id
+                if receiver not in params or (node.lineno, receiver, attr.attr) not in calls:
+                    continue
+                imp = params[receiver]
+                targets = [p for p in index if matches_module(imp.source, caller, p)]
+                if len(targets) != 1:
+                    continue
+                path = targets[0]
+                if path not in modules:
+                    modules[path] = _plain_module(index[path].text)
+                module = modules[path]
+                method_key = (path, imp.name, attr.attr)
+                if method_key not in methods:
+                    methods[method_key] = _plain_member(module, imp.name, attr.attr) if module else None
+                method = methods[method_key]
+                if not method or not method.end_lineno:
+                    continue
+                site = _excerpt(lines[caller], caller, node.lineno, node.lineno, 300)
+                definition = _excerpt(lines[path], path, method.lineno, method.end_lineno, 780)
+                if not site or not definition or attr.attr not in site["text"]:
+                    continue
+                anchors = [caller]
+                if any(method.lineno <= n <= method.end_lineno for n in index[path].added):
+                    anchors.append(path)
+                yield dict(
+                    head=head,
+                    anchors=anchors,
+                    symbol=f"{imp.name}.{attr.attr}",
+                    local=f"{receiver}.{attr.attr}",
+                    module=imp.source,
+                    call=site,
+                    definition=definition,
+                    partial_definition=False,
+                    definition_end=method.end_lineno,
+                    binding="parameter_annotation",
+                )
+
+
+def _local_calls(body: ast.Module):
+    pending = list(reversed(body.body))
+    while pending:
+        node = pending.pop()
+        if isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.Lambda,
+                ast.ListComp,
+                ast.SetComp,
+                ast.DictComp,
+                ast.GeneratorExp,
+            ),
+        ):
+            continue
+        if isinstance(node, ast.Call):
+            yield node
+        pending.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
 def _unique_export(text: str, name: str) -> ast.FunctionDef | None:
@@ -154,7 +314,7 @@ def _unique_export(text: str, name: str) -> ast.FunctionDef | None:
 
 def forwarded_import(source: IndexedSource, link: dict[str, Any]) -> ImportInfo | None:
     """Find a single direct return through an unconditional Python import."""
-    if link["partial_definition"] or not link["definition"]["path"].endswith(".py"):
+    if link.get("binding") or link["partial_definition"] or not link["definition"]["path"].endswith(".py"):
         return None
     function = _unique_export(source.text, link["symbol"])
     if not function or function.lineno != link["definition"]["start"]:

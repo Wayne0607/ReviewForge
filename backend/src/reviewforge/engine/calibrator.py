@@ -495,14 +495,11 @@ def _joint_judgment_batches(updated: list[Finding], disputed: list[Finding]) -> 
     expanded = False
     for batch in _finding_batches(updated):
         eligible = [f for f in batch if f.verified_by != _CALIBRATION_FAIL_CLOSED_SOURCE and f.line > 0]
-        quotes = {
-            f.id: set(re.findall(r"`([^`\n]{4,})`", f.message[:_CALIBRATION_MAX_MESSAGE_CHARS])) for f in eligible
-        }
+        # Markdown punctuation is not a stable part of a finding. Same-site
+        # findings and reciprocal cross-file references warrant comparison.
         selected = set()
         for i, left in enumerate(eligible):
             for right in eligible[i + 1 :]:
-                if not quotes[left.id].intersection(quotes[right.id]):
-                    continue
                 if left.file == right.file:
                     related = left.line == right.line
                 else:

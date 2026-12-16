@@ -154,7 +154,7 @@ async def test_independent_verdicts_survive_shared_locations_and_static_hint_is_
     assert prompt(state).count("checkout.py") == 1
 
 
-@pytest.mark.parametrize("case", ["same-site", "cross-file", "unrelated", "failed"])
+@pytest.mark.parametrize("case", ["same-site", "plain-text", "cross-file", "unrelated", "failed"])
 async def test_joint_judgment_compares_possible_aliases_without_merging_by_position(case):
     from reviewforge.engine.calibrator import _CALIBRATION_FAIL_CLOSED_SOURCE, ChallengeResult
 
@@ -162,7 +162,9 @@ async def test_joint_judgment_compares_possible_aliases_without_merging_by_posit
     a, b = [state.get_finding(key) for key in ("producer", "consumer")]
     a.message = "The `price(items)` result breaks summation in checkout.py."
     b.message = "The `price(items)` operation in invoice.py also drops currency metadata."
-    if case == "same-site":
+    if case == "plain-text":
+        a.message = a.message.replace("`", "")
+    if case in ("same-site", "plain-text"):
         b.file, b.line = a.file, a.line
     if case == "unrelated":
         b.message = "Another `price(items)` call has a different caller."

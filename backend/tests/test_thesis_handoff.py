@@ -123,3 +123,38 @@ async def test_method_navigation_reaches_calibration_and_gate_only_on_matching_h
     assert '"path":"service.py","start":10' in gate._build_prompt(candidate, state)[1].content
     state.head_sha = "new"
     assert "service.py" not in gate._build_prompt(candidate, state)[1].content
+
+
+@pytest.mark.parametrize("annotation", ["Note | None", "None | Note", "Note"])
+@pytest.mark.parametrize(
+    "decorator,valid",
+    [
+        ("@record(frozen=True)", True),
+        ("@record", True),
+        ("@external", False),
+        ("@record()\n@external", False),
+        ("record = external\n@record", False),
+    ],
+)
+def test_dataclass_navigation_requires_unambiguous_standard_import(annotation, decorator, valid):
+    from reviewforge.engine.related_source import IndexedSource, collect_links
+    from reviewforge.engine.symbol_extractor import extract_calls, extract_definitions, extract_imports
+
+    sources = {
+        "service.py": f"from dataclasses import dataclass as record\n{decorator}\nclass Entry:\n"
+        "    value: str\n    def render(self):\n        return self.value\n",
+        "change.py": f"from service import Entry as Note\n"
+        f"def show(entry: {annotation}):\n    return entry.render() if entry else ''\n",
+    }
+    index = {
+        path: IndexedSource(
+            text,
+            extract_definitions(text, path),
+            extract_imports(text, path),
+            extract_calls(text, path),
+            {3} if path == "change.py" else set(),
+        )
+        for path, text in sources.items()
+    }
+    links = collect_links(index, "current")
+    assert [link["symbol"] for link in links] == (["Entry.render"] if valid else [])

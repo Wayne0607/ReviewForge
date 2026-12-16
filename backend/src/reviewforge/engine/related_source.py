@@ -153,12 +153,45 @@ def _plain_module(text: str) -> ast.Module | None:
     return module
 
 
+def _dataclass_decorator(module: ast.Module, cls: ast.ClassDef) -> bool:
+    if len(cls.decorator_list) != 1:
+        return False
+    decorator = cls.decorator_list[0]
+    if isinstance(decorator, ast.Call):
+        decorator = decorator.func
+    if not isinstance(decorator, ast.Name):
+        return False
+    imports, bindings, _, _ = _python_scope_bindings(module)
+    return (
+        imports.count(decorator.id) == 1
+        and decorator.id not in bindings
+        and any(
+            isinstance(n, ast.ImportFrom)
+            and not n.level
+            and n.module == "dataclasses"
+            and n.lineno < cls.lineno
+            and any(a.name == "dataclass" and (a.asname or a.name) == decorator.id for a in n.names)
+            for n in module.body
+        )
+    )
+
+
+def _parameter_type(annotation: ast.expr | None) -> str | None:
+    # A nullable reference still has only one declared non-None receiver.
+    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+        if isinstance(annotation.right, ast.Constant) and annotation.right.value is None:
+            annotation = annotation.left
+        elif isinstance(annotation.left, ast.Constant) and annotation.left.value is None:
+            annotation = annotation.right
+    return annotation.id if isinstance(annotation, ast.Name) else None
+
+
 def _plain_member(module: ast.Module, owner: str, name: str) -> ast.FunctionDef | None:
     classes = [n for n in module.body if isinstance(n, ast.ClassDef) and n.name == owner]
     if len(classes) != 1:
         return None
     cls = classes[0]
-    if cls.bases or cls.keywords or cls.decorator_list:
+    if cls.bases or cls.keywords or (cls.decorator_list and not _dataclass_decorator(module, cls)):
         return None
     if any(
         isinstance(n, ast.Attribute)
@@ -218,14 +251,11 @@ def _typed_method_links(index: dict[str, IndexedSource], lines: dict[str, list[s
             body = ast.Module(body=fn.body, type_ignores=[])
             local, assigned, glob, nonlocal_ = _python_scope_bindings(body)
             shadowed = set(local) | assigned | glob | nonlocal_
-            params = {
-                arg.arg: known[arg.annotation.id]
-                for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)
-                if isinstance(arg.annotation, ast.Name)
-                and arg.annotation.id in known
-                and arg.arg not in shadowed
-                and known[arg.annotation.id].line < fn.lineno
-            }
+            params = {}
+            for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs):
+                binding = known.get(_parameter_type(arg.annotation))
+                if binding and arg.arg not in shadowed and binding.line < fn.lineno:
+                    params[arg.arg] = binding
             if not params:
                 continue
             for node in _local_calls(body):

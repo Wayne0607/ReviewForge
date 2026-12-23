@@ -259,7 +259,9 @@ class Verifier:
     def __init__(self, confidence_floor: float = 0.0) -> None:
         self._floor = confidence_floor
 
-    def verify(self, findings: list[Finding]) -> tuple[list[Finding], list[str]]:
+    def verify(
+        self, findings: list[Finding], *, preserve_claim_ids: frozenset[str] = frozenset()
+    ) -> tuple[list[Finding], list[str]]:
         """Return (survivors, dropped_ids).
 
         - Findings below the confidence floor are dropped.
@@ -289,6 +291,10 @@ class Verifier:
                     index
                     for index, existing in enumerate(survivors)
                     if (existing.file, existing.line, existing.category) == (f.file, f.line, f.category)
+                    and (
+                        not (existing.id in preserve_claim_ids or f.id in preserve_claim_ids)
+                        or existing.message.strip() == f.message.strip()
+                    )
                     and self._can_merge_exact(existing, f)
                 ),
                 None,
@@ -318,6 +324,10 @@ class Verifier:
         for finding in out:
             if not self._is_detector(finding):
                 for detector in detector_findings:
+                    if (
+                        finding.id in preserve_claim_ids or detector.id in preserve_claim_ids
+                    ) and finding.message.strip() != detector.message.strip():
+                        continue
                     quality = self._nearby_duplicate_quality(detector, finding)
                     if quality is not None:
                         pair_candidates.append(

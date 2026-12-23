@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS review_task_checkpoints (
     files_json    TEXT NOT NULL DEFAULT '[]',
     task_signature TEXT NOT NULL,
     task_kind     TEXT NOT NULL DEFAULT 'reviewer',
+    behavior_json TEXT,
     rationale     TEXT NOT NULL DEFAULT '',
     status        TEXT NOT NULL DEFAULT 'pending',
     error         TEXT NOT NULL DEFAULT '',
@@ -289,6 +290,8 @@ class Database:
 
         cursor = await self._db.execute("PRAGMA table_info(review_task_checkpoints)")
         checkpoint_columns = {row["name"] for row in await cursor.fetchall()}
+        if "behavior_json" not in checkpoint_columns:
+            await self._db.execute("ALTER TABLE review_task_checkpoints ADD COLUMN behavior_json TEXT")
         if "round_id" not in checkpoint_columns:
             await self._db.execute("ALTER TABLE review_task_checkpoints ADD COLUMN round_id TEXT NOT NULL DEFAULT ''")
 
@@ -736,6 +739,7 @@ class Database:
         rationale: str = "",
         task_kind: str = "reviewer",
         round_id: str = "",
+        behavior_receipt: dict[str, Any] | None = None,
     ) -> int:
         """Persist one task transition and return its current attempt number.
 
@@ -828,6 +832,16 @@ class Database:
                         "WHERE run_id=? AND task_id=? AND attempt=?",
                         (status, error, now, run_id, task_id, attempt),
                     )
+            if behavior_receipt is not None:
+                if task_kind != "behavior" or status != "completed":
+                    raise ValueError("Only completed behavior checkpoints can carry an assessment")
+                encoded = json.dumps(behavior_receipt, ensure_ascii=False, sort_keys=True)
+                if row is not None and previous.get("behavior_json") not in (None, encoded):
+                    raise ValueError("Behavior checkpoint receipt drift")
+                await self._db.execute(
+                    "UPDATE review_task_checkpoints SET behavior_json=? WHERE run_id=? AND task_id=? AND attempt=?",
+                    (encoded, run_id, task_id, attempt),
+                )
             await self._db.commit()
             return attempt
         except Exception:
@@ -879,6 +893,9 @@ class Database:
             expected_signature = self.task_signature(str(checkpoint["reviewer_name"]), files)
             if checkpoint["task_signature"] != expected_signature:
                 raise ValueError(f"invalid task checkpoint signature for {run_id}/{checkpoint['task_id']}")
+            encoded = checkpoint.pop("behavior_json", None)
+            if encoded is not None:
+                checkpoint["behavior_receipt"] = json.loads(encoded)
             checkpoint["files"] = files
             checkpoints.append(checkpoint)
         return checkpoints

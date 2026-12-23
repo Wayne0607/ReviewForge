@@ -393,6 +393,8 @@ class CalibrationContext:
         default_factory=dict, repr=False, compare=False
     )
 
+    behavior_bindings: dict = field(default_factory=dict, repr=False, compare=False)
+
     @classmethod
     def from_state(cls, state: StateStore) -> str | CalibrationContext:
         manifest = {
@@ -409,16 +411,36 @@ class CalibrationContext:
         )
         if not state.head_sha:
             return wiki
-        return cls(state.head_sha, state.related_source, manifest, wiki, state.calibration_locations)
+        return cls(
+            state.head_sha, state.related_source, manifest, wiki, state.calibration_locations, state.behavior_bindings
+        )
 
     def render(self, findings: list[Finding]) -> str:
         selected = links_for_findings(self.links, self.head, findings)
-        if not selected:
+        packets = []
+        for finding in findings:
+            for question in self.behavior_bindings.get((self.head, finding.id), ()):
+                if question.head != self.head:
+                    continue
+                packets.append(
+                    {
+                        "finding_id": finding.id,
+                        "head": self.head,
+                        "sites": [
+                            {"role": s.role, "path": s.path, "start": s.start, "partial": s.partial, "text": s.text}
+                            for s in question.sites
+                        ],
+                    }
+                )
+        if not selected and not packets:
             return self.wiki
         # Reuse the exact wiki-only projection when it fits. Under pressure,
         # preserve the revision, path, line and text before retrieval metadata.
         payload = json.loads(self.wiki) if self.wiki else {"version": self.manifest["version"]}
-        payload["related_source"] = selected
+        if selected:
+            payload["related_source"] = selected
+        if packets:
+            payload["behavior_source"] = packets
         text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         if len(text) <= _CALIBRATION_MAX_CONTEXT_CHARS:
             return text
@@ -436,6 +458,11 @@ class CalibrationContext:
             if facts:
                 pages.append({"source": {"path": source["path"], "sha": source["sha"]}, "facts": facts})
         compact["wiki_pages"] = pages
+        if packets:
+            _fit_behavior_sources(compact, packets)
+            text = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+            if len(text) <= _CALIBRATION_MAX_CONTEXT_CHARS:
+                return text
         while pages:
             text = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
             if len(text) <= _CALIBRATION_MAX_CONTEXT_CHARS:
@@ -444,6 +471,47 @@ class CalibrationContext:
             if not pages[-1]["facts"]:
                 pages.pop()
         return render_impact_manifest(self.manifest, related_source=selected, max_chars=_CALIBRATION_MAX_CONTEXT_CHARS)
+
+
+def _fit_behavior_sources(payload: dict, packets: list[dict]) -> None:
+    """Keep wiki facts and related links; share the remainder across complete source lines.
+
+    This mutates only the newly projected dictionaries. Measure encoded JSON, not
+    raw text: a quote or newline takes more than one character on the wire.
+    """
+
+    def available():
+        return _CALIBRATION_MAX_CONTEXT_CHARS - len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+    if available() >= 0:
+        return
+    originals = [(site, site.pop("text"), site["partial"]) for packet in packets for site in packet["sites"]]
+    for site, _, _ in originals:
+        site["partial"] = True
+    keep = len(originals)
+    while packets and available() < 0:
+        keep -= len(packets.pop()["sites"])
+    if not packets:
+        payload.pop("behavior_source")
+        return
+    # Short sites release unused space to longer ones. Never splice a line,
+    # silently move its start, or promote a partial declaration to a full one.
+    remaining = available()
+    for count, (site, text, partial) in enumerate(sorted(originals[:keep], key=lambda entry: len(entry[1])), 1):
+        share = remaining // (keep - count + 1)
+        lines = text.split("\n")
+        cost = len(',"text":""')
+        included = 0
+        for line in lines:
+            size = len(json.dumps(line, ensure_ascii=False)) - 2 + (2 if included else 0)
+            if cost + size + int(not partial and included + 1 == len(lines)) > share:
+                break
+            cost += size
+            included += 1
+        if included and (excerpt := "\n".join(lines[:included])).strip():
+            site["text"] = excerpt
+            site["partial"] = partial or included < len(lines)
+            remaining -= cost + int(not site["partial"])
 
 
 def _context_block(evidence: str | CalibrationContext, findings: list[Finding]) -> str:
@@ -455,6 +523,11 @@ def _context_block(evidence: str | CalibrationContext, findings: list[Finding]) 
         guidance = (
             "related_source 按 finding_ids 提供本次提交的静态线索。核对输入、返回值、异常和已有保护条件。"
             "片段不完整时不能推断缺失行为，静态配对本身不能证明缺陷。\n"
+        )
+    if isinstance(evidence, CalibrationContext) and evidence.behavior_bindings and '"behavior_source":' in text:
+        guidance += (
+            "核对行为各端原文。位置和静态关系只供导航。分别判断触发条件、失败阶段和后果，"
+            "不能只因同一数据或位置合并不同阶段的失败。\n"
         )
     return (
         "## Repository Wiki 证据（带来源锚点）\n\n"

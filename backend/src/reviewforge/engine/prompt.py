@@ -141,6 +141,24 @@ def _output_contract(ctx: dict[str, Any]) -> str | None:
     contract = registry.agents[agent_name].output_contract
     if not contract:
         return None
+    if ctx.get("behavior_review") and isinstance(contract, dict):
+        # Extend only this request, never the shared agent specification.
+        assessment = {
+            "type": "object",
+            "properties": {
+                "status": {"enum": ["candidate", "needs_evidence", "no_issue", "unresolved"]},
+                "missing": {"type": "string"},
+                "request_context": {"type": "boolean"},
+                "reason": {"type": "string"},
+                "quotes": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["status"],
+        }
+        contract = {
+            **contract,
+            "properties": {**contract["properties"], "assessment": assessment},
+            "required": [*contract["required"], "assessment"],
+        }
     return f"## Output Contract\n\nYou MUST respond with valid JSON matching this schema:\n```json\n{contract}\n```"
 
 

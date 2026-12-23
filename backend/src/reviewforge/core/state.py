@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 from reviewforge.core.change_manifest import FileChange
 
 if TYPE_CHECKING:
+    from reviewforge.engine.behavior import Question
     from reviewforge.engine.hypothesis import HypothesisLedger
 
 TASK_RATIONALE_MAX_LENGTH = 500
@@ -215,6 +216,11 @@ class StateStore:
 
     # Ephemeral head excerpts for the correctness task only, excluded from snapshots.
     related_source: list[dict[str, Any]] = field(default_factory=list, repr=False, kw_only=True)
+
+    # Transient relation packets. Only the per-task receipt is checkpointed.
+    behavior_questions: list[Question] = field(default_factory=list, repr=False, kw_only=True)
+    behavior_receipts: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False, kw_only=True)
+    behavior_bindings: dict[tuple[str, str], list[Question]] = field(default_factory=dict, repr=False, kw_only=True)
 
     # Ephemeral navigation from a validated judge batch. Never persisted as evidence.
     calibration_locations: dict[tuple[str, str], tuple[tuple[str, int], ...]] = field(

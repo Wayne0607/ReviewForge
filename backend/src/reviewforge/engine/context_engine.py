@@ -18,6 +18,7 @@ from typing import Any
 
 from reviewforge.core.database import Database
 from reviewforge.core.state import StateStore
+from reviewforge.engine.behavior import questions
 from reviewforge.engine.declarations_v4 import extract_code_definitions
 from reviewforge.engine.detectors.unified_diff import iter_added_lines
 from reviewforge.engine.related_source import (
@@ -92,16 +93,27 @@ class ImpactFile:
 class ContextEngine:
     """Create a small, evidence-oriented Impact Manifest for one PR."""
 
-    def __init__(self, gateway: ToolGateway, db: Database | None = None, *, v4_declarations: bool = False) -> None:
+    def __init__(
+        self,
+        gateway: ToolGateway,
+        db: Database | None = None,
+        *,
+        v4_declarations: bool = False,
+        behavior_review: bool = False,
+    ) -> None:
         self._gateway = gateway
         self._db = db
         self._v4_declarations = v4_declarations
+        self._behavior_review = behavior_review
 
     def _definitions(self, content: str, path: str) -> list[SymbolInfo]:
         return extract_code_definitions(content, path) if self._v4_declarations else extract_definitions(content, path)
 
     async def build(self, state: StateStore) -> dict[str, Any]:
         state.related_source = []
+        state.behavior_questions.clear()
+        state.behavior_bindings.clear()
+        state.behavior_receipts.clear()
         index: dict[str, IndexedSource] = {}
         await self._gateway.ensure_file_diffs(state)
         selected = [path for path in state.files_changed if detect_language(path) in _SUPPORTED_LANGUAGES][:_MAX_FILES]
@@ -158,6 +170,8 @@ class ContextEngine:
         if not self._v4_declarations:
             state.related_source = collect_links(index, state.head_sha)
             await self._follow_returns(state, index, references, {p for p, _ in direct_reads})
+            if self._behavior_review:
+                state.behavior_questions = questions(index, state.related_source, state.head_sha, state.files_changed)
         state.impact_manifest = manifest
         return manifest
 

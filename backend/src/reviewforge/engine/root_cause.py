@@ -743,6 +743,7 @@ def cluster_root_causes(
     file_diffs: Mapping[str, str] | None = None,
     extended_families: bool = True,
     preferred_representative_ids: frozenset[str] | set[str] | None = None,
+    preserve_claim_ids: frozenset[str] = frozenset(),
 ) -> RootCauseClusterResult:
     """Collapse only high-confidence duplicate descriptions of one code defect."""
 
@@ -766,7 +767,14 @@ def cluster_root_causes(
         for group in groups:
             # Complete-link clustering prevents a vague bridge claim from
             # joining two otherwise distinct call sites.
-            if all(_are_duplicates(claim, claims[member]) for member in group):
+            if all(
+                (
+                    not (source[index].id in preserve_claim_ids or source[member].id in preserve_claim_ids)
+                    or source[index].message.strip() == source[member].message.strip()
+                )
+                and _are_duplicates(claim, claims[member])
+                for member in group
+            ):
                 group.append(index)
                 break
         else:

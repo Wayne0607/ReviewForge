@@ -1,0 +1,9 @@
+slot,sources_sha256,available,repeat_slots,delivered,sites,kinds,routes,remaining,probe_excerpts,probe_nonpartial,probe_gate_paths
+05,603db63297b4ca3e44f872000d28fb909ea7c889f5816760f3d8e9fa9a2a2bb8,0,3,0,0,,,3,0,0,0
+16,21f78325da6b600493a6aee21aafb07f26f1f2d7587eed501b0e3d61c4ad29e0,0,14,0,0,,,14,0,0,0
+20,58026623a9a01724c4b04acc8baf71bd8d0157cfc9ad6e7248fb497b367ce5fe,2,2,2,4,call|call,deep|deep,0,4,2,2
+21,eca17cb1db4a32b80dcdb938c88bd2b33433edb608afea497de89147642d7afd,3,7,3,7,dispatch|call|call,deep|standard|standard,4,7,4,3
+29,4d4fdf4f12f907e71b6cffdbfc040b20eda74fb9e566badfdedd73e817d3024b,1,1,1,2,synchronization,deep,0,2,2,1
+34,71d18a7029f0687829d61ac94d0f4d509f367faeee925df995627315dc363fd6,0,,0,0,,,,0,0,0
+41,c84f1771b08d7a5c8e7a0e1264f53a1350a236b043767a6a59e495b0f6b9a12e,0,3,0,0,,,3,0,0,0
+45,087d3bec7201241634eec2d103aec024d9d2493a187839cfdd73c3490b45b6c4,0,0,0,0,,,0,0,0,0

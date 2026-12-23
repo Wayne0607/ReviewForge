@@ -205,6 +205,7 @@ class BaseReviewer:
             if self.reviewer_type == "correctness"
             else [],
             "review_focus": getattr(self, "_review_focus", ""),
+            "behavior_review": getattr(self, "_behavior_question", None) is not None,
             "planner_lead": task.rationale,
             "output_language": resolve_output_language(state, {"output_language": self._output_language}),
         }
@@ -230,9 +231,12 @@ class BaseReviewer:
                 ),
             ]
             repaired = await self._llm.ainvoke(repair_messages)
+            response = repaired
             findings, valid = self._parse_findings_result(repaired.content)
             if not valid:
                 raise ReviewerOutputError(f"{self.name}: invalid JSON output after bounded retry")
+        if question := getattr(self, "_behavior_question", None):
+            self.behavior_assessment = question.assessment(strip_reasoning_blocks(response.content), findings)
         for f in findings:
             f.reviewer = self.name
         return self._merge_detector_findings(findings, diffs)

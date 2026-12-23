@@ -571,6 +571,12 @@ class PublicationGateReviewer(EscalationReviewer):
                     target = {"role": "forwarded", "path": downstream["path"], "start": downstream["start"]}
                     if target not in targets:
                         targets.append(target)
+            for question in state.behavior_bindings.get((state.head_sha, finding.id), ()):
+                for site in question.sites:
+                    if question.head != state.head_sha or not valid_path(site.path) or site.path == finding.file:
+                        continue
+                    if not any(t["path"] == site.path and t["start"] == site.start for t in targets):
+                        targets.append({"role": site.role, "path": site.path, "start": site.start})
             if targets:
                 locations = json.dumps(targets, ensure_ascii=False, separators=(",", ":"))
                 user += (

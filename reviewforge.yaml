@@ -194,5 +194,7 @@ v3:
   coverage_min_risk_score: 0.15
   coverage_max_cells_per_round: 24
   coverage_max_attempts: 2
+  # Thesis v5.2. Set false for the frozen scheduler comparison.
+  behavior_review: true
   evidence_mode: "off"
   evidence_max_candidates: 5

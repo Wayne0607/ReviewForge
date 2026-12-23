@@ -25,6 +25,7 @@ from reviewforge.core.reviewer_catalog import REVIEWER_CATALOG
 from reviewforge.core.scheduler import Scheduler
 from reviewforge.core.specs import SpecRegistry
 from reviewforge.core.state import Finding, Note, ReviewTask, StateStore
+from reviewforge.engine import behavior
 from reviewforge.engine.calibrator import (
     CalibrationContext,
     DynamicCalibrator,
@@ -40,7 +41,7 @@ from reviewforge.engine.coverage_ledger import (
     CoverageStatus,
 )
 from reviewforge.engine.cross_pr_analyzer import CrossPRAnalyzer
-from reviewforge.engine.detectors.unified_diff import iter_right_lines
+from reviewforge.engine.detectors.unified_diff import iter_added_lines, iter_right_lines
 from reviewforge.engine.escalation import EscalationReviewer, PublicationGateReviewer
 from reviewforge.engine.evidence_verifier import (
     EvidenceItem,
@@ -300,6 +301,7 @@ class Orchestrator:
         output_language: str = "zh-CN",
         pipeline_v4_config: PipelineV4Config | None = None,
         v3_limit_optional_retries: bool = False,
+        v3_behavior_review: bool = False,
     ) -> None:
         self._registry = registry
         self._gateway = gateway
@@ -345,6 +347,7 @@ class Orchestrator:
 
         # V3 coverage-driven pipeline config
         self._v3_enabled = v3_enabled
+        self._behavior_review = v3_enabled and v3_behavior_review
         self._v3_limit_optional_retries = v3_limit_optional_retries
         self._v3_coverage_min_risk_score = min(1.0, max(0.0, v3_coverage_min_risk_score))
         self._v3_coverage_max_cells_per_round = max(1, v3_coverage_max_cells_per_round)
@@ -390,7 +393,7 @@ class Orchestrator:
             self._reviewer_llm = reviewer_llm
 
         self._cross_pr = CrossPRAnalyzer(db, cross_pr_llm, github_client) if db else None
-        self._context_engine = ContextEngine(gateway, db)
+        self._context_engine = ContextEngine(gateway, db, behavior_review=self._behavior_review)
         self._verifier = Verifier()  # #5: 纯逻辑去重/合并阶段（在 LLM 校准之前）
         self._escalation_reviewer: EscalationReviewer | None = None
         # B4: LoopDetector 每 run 新建，避免跨 run 状态污染
@@ -559,6 +562,8 @@ class Orchestrator:
 
     @staticmethod
     def _task_checkpoint_kind(task: ReviewTask) -> str:
+        if task.id.startswith("task_behavior_") and task.rationale.startswith(behavior.PREFIX):
+            return "behavior"
         if task.rationale.startswith("v3 targeted closure:"):
             return "v3_closure"
         if task.reviewer == "coverage_gap_reviewer":
@@ -570,7 +575,7 @@ class Orchestrator:
         identity = "\x00".join((kind, *identity_parts))
         return f"task_{kind}_{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}"
 
-    async def _checkpoint_task(self, run_id: str, task: ReviewTask) -> None:
+    async def _checkpoint_task(self, run_id: str, task: ReviewTask, receipt: dict | None = None) -> None:
         """Persist one task state without using reviewer metrics as recovery data."""
 
         if not self._db:
@@ -584,6 +589,7 @@ class Orchestrator:
             error=task.error,
             rationale=task.rationale,
             task_kind=self._task_checkpoint_kind(task),
+            **({"behavior_receipt": receipt} if receipt else {}),
         )
 
     async def _add_task_checkpointed(self, state: StateStore, run_id: str, task: ReviewTask) -> None:
@@ -639,7 +645,9 @@ class Orchestrator:
         """
 
         for task in state.list_tasks():
-            await self._checkpoint_task(run_id, task)
+            await self._checkpoint_task(
+                run_id, task, state.behavior_receipts.get(task.id) if task.status == "completed" else None
+            )
 
     def _evaluation_coverage(self, *, available: bool) -> dict[str, Any]:
         """Return a bounded, explicit coverage snapshot for evaluation."""
@@ -1273,7 +1281,12 @@ class Orchestrator:
                 self._events.emit("anchors.repaired", {"count": len(reanchored)})
             if unsupported_redirects:
                 self._events.emit("anchors.rejected", {"count": len(unsupported_redirects)})
-            candidates, dropped_ids = self._verifier.verify(raw_candidates)
+            if state.behavior_bindings:
+                candidates, dropped_ids = self._verifier.verify(
+                    raw_candidates, preserve_claim_ids=behavior.claim_ids(state)
+                )
+            else:
+                candidates, dropped_ids = self._verifier.verify(raw_candidates)
             for fid in dropped_ids:
                 state.update_finding(
                     fid, status="false_positive", verified_by="verifier", verify_reason="重复/低置信，已合并"
@@ -1529,6 +1542,8 @@ class Orchestrator:
                 v3_cov = self._build_v3_coverage_summary()
                 if v3_cov:
                     summary["v3_coverage"] = v3_cov
+                if self._behavior_review:
+                    summary["behavior_review"] = behavior.summary(state)
                 if self._v3_evidence_summary:
                     summary["v3_evidence"] = self._v3_evidence_summary
             if publication_gate_stats is not None:
@@ -1624,6 +1639,11 @@ class Orchestrator:
                 state.diff_summary,
                 file_diffs=state.file_diffs or {},
                 extended_families=getattr(self, "_root_cause_extended_families", True),
+                **(
+                    {"preserve_claim_ids": behavior.claim_ids(state)}
+                    if phase == "pre-evidence" and state.behavior_bindings
+                    else {}
+                ),
             )
         except Exception as exc:
             logger.warning("Root-cause clustering failed; passing candidates through: %s", exc, exc_info=True)
@@ -1661,6 +1681,7 @@ class Orchestrator:
         publication_evidence["root_cause_clusters"] = cluster_evidence[-500:]
         for absorbed in result.absorbed:
             representative_id = representative_by_id[absorbed.id]
+            behavior.transfer(state, absorbed.id, representative_id)
             state.update_finding(
                 absorbed.id,
                 status="false_positive",
@@ -2486,7 +2507,7 @@ class Orchestrator:
     def _can_limit_optional_retries(self, state: StateStore, wave_cells: list[CoverageCell]) -> bool:
         """Only trim repeat probes after an uneventful first wave on a small, resolved change."""
         changes = self._v3_change_set
-        if not self._v3_limit_optional_retries or not changes or not self._v3_ledger:
+        if not (self._v3_limit_optional_retries or self._behavior_review) or not changes or not self._v3_ledger:
             return False
         if changes.unresolved_files or len(changes.units) != 1 or state.findings:
             return False
@@ -2516,6 +2537,169 @@ class Orchestrator:
             if cell.mandatory
         )
 
+    async def _route_behavior_reviews(self, state, run_id, wave_cells, durable, phase0_keys):
+        """Review each relation independently, then merge in stable order after the wave barrier."""
+
+        def old_task(cell):
+            return self._stable_specialized_task_id("v3_closure", cell.unit_id, cell.dimension.value, "1")
+
+        def identity(q):
+            return self._stable_specialized_task_id("behavior", state.base_sha or "", q.key)
+
+        # A saved finding can change cell selection. Recover by revision-bound
+        # question, not by the new ordering or availability of optional slots.
+        saved_jobs = {tid: row for tid, row in durable.items() if row.get("task_kind") == "behavior"}
+        reserved = {}
+        plan = []
+        if saved_jobs:
+            questions = {identity(q): q for q in state.behavior_questions if q.head == state.head_sha}
+            for tid, row in saved_jobs.items():
+                q = questions.get(tid)
+                prefix, _, slot_id = row["rationale"].rpartition(" replaces ")
+                if (
+                    not q
+                    or not set(q.files) <= set(state.files_changed)
+                    or row["files"] != list(q.files)
+                    or row["reviewer_name"] != "correctness_reviewer"
+                    or prefix != behavior.PREFIX + q.kind + " " + q.key
+                    or not slot_id.startswith("task_v3_closure_")
+                    or slot_id in durable
+                    or slot_id in reserved
+                ):
+                    raise ValueError("Behavior checkpoint no longer matches its revision, sources or slot")
+                reserved[slot_id] = q.key
+                if tid not in state.behavior_receipts:
+                    plan.append((None, q))
+            wave_cells = [c for c in wave_cells if old_task(c) not in reserved]
+        plan.extend(behavior.plan(state, wave_cells, durable, old_task, reserved_keys=set(reserved.values())))
+        if not plan:
+            return wave_cells
+        jobs = {}
+        results = {}
+        tasks = []
+        for slot, q in plan:
+            tid = identity(q)
+            task = ReviewTask(
+                id=tid,
+                reviewer="correctness_reviewer",
+                files=list(q.files),
+                rationale=(
+                    durable[tid]["rationale"]
+                    if slot is None
+                    else behavior.PREFIX + q.kind + " " + q.key + " replaces " + old_task(slot)
+                ),
+                status="claimed",
+            )
+            jobs[tid] = (slot, q, task)
+            checkpoint = durable.get(tid)
+            if checkpoint and checkpoint["status"] == "completed":
+                saved = checkpoint.get("behavior_receipt")
+                if saved and saved.get("followup"):
+                    q = q.expanded()
+                if (
+                    not saved
+                    or saved["key"] != jobs[tid][1].key
+                    or saved["version"] != behavior.VERSION
+                    or saved["sites"] != [s.reference() for s in q.sites]
+                    or not set(saved["finding_ids"]) <= set(state.findings)
+                ):
+                    raise ValueError("Inconsistent behavior review checkpoint")
+                task.status = "completed"
+                state.add_task(task)
+                state.behavior_receipts[tid] = saved
+                behavior.bind(state, q, saved["finding_ids"])
+                self._events.emit("behavior.restored", {"task_id": tid, "key": q.key})
+                continue
+            await self._add_task_checkpointed(state, run_id, task)
+            tasks.append(task)
+            self._events.emit(
+                "behavior.assigned",
+                {
+                    "task_id": tid,
+                    "key": q.key,
+                    "head": q.head,
+                    "route": q.route,
+                    "unit_id": slot.unit_id if slot else None,
+                    "dimension": slot.dimension.value if slot else None,
+                    "recovery": slot is None,
+                    "sites": [s.reference() for s in q.sites],
+                },
+            )
+
+        gaps = {}
+
+        async def review(task):
+            _, q, _ = jobs[task.id]
+            try:
+                reviewer = self._create_reviewer(task.reviewer, force_agentic=False)
+                if reviewer is None:
+                    raise RuntimeError("Missing correctness reviewer")
+                lang = self._detect_task_language(task)
+                fw = self._detect_task_framework(task)
+                self._attach_skill(reviewer, lang, fw)
+                reviewer._target_language = lang or ""
+                reviewer._target_framework = fw or ""
+                reviewer._behavior_question = q
+                reviewer._review_focus = q.prompt()
+                findings = await reviewer.execute(task, state)
+                assessment = reviewer.behavior_assessment
+                if q.followup and not findings and assessment.get("request_context") is True:
+                    # No history or prior verdict is injected. Re-check the question with actual new lines only.
+                    gaps[task.id] = assessment["missing"]
+                    expanded = q.expanded()
+                    reviewer._behavior_question = expanded
+                    reviewer._review_focus = expanded.prompt()
+                    findings = await reviewer.execute(task, state)
+                    assessment = {
+                        **reviewer.behavior_assessment,
+                        "followup": True,
+                        "initial_gap": assessment["missing"],
+                    }
+                results[task.id] = (findings, assessment)
+            except Exception as exc:
+                results[task.id] = exc
+
+        if tasks:
+            await Scheduler(concurrency=4).dispatch(tasks, review)
+        known = {(finding_identity(f), f.message.strip()): f.id for f in state.list_findings()}
+        for task in tasks:
+            _, q, _ = jobs[task.id]
+            result = results.get(task.id, RuntimeError("Behavior reviewer returned no result"))
+            if isinstance(result, Exception):
+                await self._update_task_checkpointed(state, run_id, task.id, status="failed", error=str(result)[:500])
+                record = behavior.receipt(q, {"status": "failed"}, [])
+                if task.id in gaps:
+                    record.update(followup=True, initial_gap=gaps[task.id])
+            else:
+                findings, assessment = result
+                ids = []
+                allowed = {
+                    path: {n for n, _ in iter_added_lines((state.file_diffs or {}).get(path, ""))} for path in q.files
+                }
+                for finding in findings:
+                    if finding.line not in allowed.get(finding.file, set()):
+                        continue
+                    key = (finding_identity(finding), finding.message.strip())
+                    if key not in known:
+                        if key[0] in phase0_keys:
+                            continue
+                        state.add_finding(finding)
+                        known[key] = finding.id
+                    if known[key] not in ids:
+                        ids.append(known[key])
+                if findings and not ids:
+                    assessment = {**assessment, "status": "unresolved"}
+                delivered = q.expanded() if assessment.get("followup") else q
+                record = behavior.receipt(delivered, assessment, ids)
+                record["key"] = q.key
+                behavior.bind(state, delivered, ids)
+                # The ordinary flush seals the receipt only after findings are durable.
+                state.update_task(task.id, status="completed")
+            state.behavior_receipts[task.id] = record
+            self._events.emit("behavior.result", {"task_id": task.id, **record})
+        # No behavior result is allowed to resolve the unrelated original coverage dimension.
+        return [cell for cell in wave_cells if not any(cell is slot for slot, _ in plan)]
+
     async def _v3_run_targeted_closure(
         self,
         state: StateStore,
@@ -2523,6 +2707,16 @@ class Orchestrator:
         phase0_keys: set[tuple[Any, ...]],
     ) -> None:
         """Run bounded targeted coverage closure for unresolved mandatory cells."""
+        durable_checkpoints = (
+            {checkpoint["task_id"]: checkpoint for checkpoint in await self._db.get_task_checkpoints(run_id)}
+            if self._db
+            else {}
+        )
+
+        if any(row.get("task_kind") == "behavior" for row in durable_checkpoints.values()):
+            if not self._behavior_review:
+                raise ValueError("Resume behavior checkpoints with behavior_review enabled")
+            await self._route_behavior_reviews(state, run_id, [], durable_checkpoints, phase0_keys)
         if not self._v3_ledger or not self._v3_change_set:
             return
 
@@ -2543,24 +2737,29 @@ class Orchestrator:
 
         existing_keys = {finding_identity(f) for f in state.list_findings()}
         scheduler = Scheduler(concurrency=4)
-        durable_checkpoints = (
-            {checkpoint["task_id"]: checkpoint for checkpoint in await self._db.get_task_checkpoints(run_id)}
-            if self._db
-            else {}
-        )
-
         # Run one attempt per eligible cell in each wave. Reviewer calls are
         # independent and expensive, so they may overlap; all shared-state
         # integration stays below, in the stable ``selected`` order.
+        rerouted = set()
         for _wave in range(self._v3_coverage_max_attempts):
             wave_cells = [
                 cell
                 for cell in selected
-                if cell.status in (CoverageStatus.PENDING, CoverageStatus.ABSTAINED, CoverageStatus.FAILED)
+                if (cell.unit_id, cell.dimension) not in rerouted
+                and cell.status in (CoverageStatus.PENDING, CoverageStatus.ABSTAINED, CoverageStatus.FAILED)
                 and len(cell.assigned_task_ids) < self._v3_coverage_max_attempts
             ]
             if not wave_cells:
                 break
+            if _wave == 1 and self._behavior_review:
+                original_wave = wave_cells
+                wave_cells = await self._route_behavior_reviews(
+                    state, run_id, wave_cells, durable_checkpoints, phase0_keys
+                )
+                rerouted = {(c.unit_id, c.dimension) for c in original_wave if c not in wave_cells}
+                existing_keys.update(finding_identity(f) for f in state.list_findings())
+                if not wave_cells:
+                    break
             if _wave and self._can_limit_optional_retries(state, wave_cells):
                 # Respect existing checkpoints when resuming under a new policy.
                 if not any(
